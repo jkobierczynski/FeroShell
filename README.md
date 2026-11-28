@@ -8,9 +8,11 @@ macOS**, written in Rust with a single UI codebase. It is a sibling of
 AppContainer); both share the [`fero-core`](https://github.com/jkobierczynski/fero-core)
 library.
 
-> **Status:** phase 3 (MVP): tabs, saved sessions, host key checks, key,
-> agent, password and keyboard-interactive login, OS keychain for key
-> passphrases. SFTP and tmux integration follow in phases 4 and 5.
+> **Status:** phase 5: tabs, saved sessions, host key checks, key, agent,
+> password and keyboard-interactive login, OS keychain for key passphrases,
+> an SFTP browser with resumable transfers and drag-and-drop upload, and
+> tmux integration (windows as tabs, panes as splits, reattach after a
+> reconnect).
 > UI toolkit: egui ([decision](docs/ui-decision.md)).
 
 ![FeroShell with two tabs and the session manager](docs/screenshots/tabs-sidepane.png)

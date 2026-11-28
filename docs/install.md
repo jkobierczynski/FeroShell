@@ -69,10 +69,12 @@ Passwords are never stored.
 |---|---|
 | Ctrl+Shift+T | Quick connect |
 | Ctrl+Shift+N | New saved session |
-| Ctrl+Shift+W | Close tab |
+| Ctrl+Shift+W | Close tab (in a tmux window: close the pane) |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste (Shift+Insert also pastes) |
 | Ctrl+Shift+A | Select all |
 | Ctrl+Shift+B | Side pane |
+| Ctrl+Shift+F | Files (SFTP) of the current tab |
+| Ctrl+Shift+E / Ctrl+Shift+O | tmux: split the pane to the right / below |
 | Ctrl+Shift+R | Reconnect |
 | Ctrl+Shift+Plus / Minus / 0 | Font size |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
@@ -82,10 +84,41 @@ Plain Ctrl+C, Ctrl+V and every other Ctrl/Alt combination go to the server.
 Double-click selects a word, triple-click a line. When a program uses the
 mouse (htop, vim, tmux), hold Shift to select text or open the context menu.
 
+## Files (SFTP)
+
+View › Files (Ctrl+Shift+F) browses the current tab's server over SFTP, on
+the same connection (no second login). Double-click a file to download it to
+the download folder (Settings › Files; by default your Downloads folder).
+Use Upload… or drop files onto the window to upload them into the folder
+shown. Transfers can be cancelled and resumed; an unfinished download is kept
+as `name.feroshell-part` and never overwrites an existing file.
+
+## tmux
+
+FeroShell shows tmux sessions natively: tmux windows become tabs and panes
+become splits, laid out as tmux lays them out. It uses tmux's control mode,
+so tmux 3.0 or later is needed on the server.
+
+- **By hand:** type `tmux -CC` (new session) or `tmux -CC attach` in a tab.
+- **Per saved session:** Advanced › tmux session. FeroShell then attaches to
+  that session on connect, creating it if needed.
+
+The tab you started from shows the connection (`· tmux`); its windows follow
+it in the tab bar. Click a pane to type in it. Split with Ctrl+Shift+E (right)
+or Ctrl+Shift+O (below), open windows with the `+` next to them, and find
+the rest under Session › tmux. tmux's own key bindings (Ctrl+B …) work too.
+
+**Detach** (Session › tmux) leaves the tmux session running on the server.
+If the connection drops, Reconnect attaches to the same session again, with
+its windows, panes and screen contents. Closing a tmux window or pane ends
+the programs in it, so FeroShell asks first.
+
+![tmux windows as tabs, panes as splits](screenshots/tmux-splits.png)
+
 ## Screenshots
 
 | | |
 |---|---|
 | ![Tabs and session manager](screenshots/tabs-sidepane.png) | ![Session editor](screenshots/session-editor.png) |
 | ![Unknown host key](screenshots/hostkey-unknown.png) | ![Changed host key: blocked](screenshots/hostkey-changed.png) |
-| ![Settings](screenshots/settings.png) | |
+| ![Settings](screenshots/settings.png) | ![tmux: windows as tabs, panes as splits](screenshots/tmux-splits.png) |
