@@ -23,6 +23,7 @@ mod selection;
 mod session;
 mod settings;
 mod sidepane;
+mod tmux_ui;
 mod view;
 
 use std::sync::Arc;

@@ -397,6 +397,7 @@ impl Editor {
         p.host = p.host.trim().to_owned();
         p.user = p.user.trim().to_owned();
         p.group = p.group.trim().to_owned();
+        p.tmux_session = p.tmux_session.trim().to_owned();
         if p.name.trim().is_empty() {
             p.name = p.destination();
         }
@@ -444,6 +445,15 @@ impl Editor {
                     "Allow RSA keys (rsa-sha2-256/512)",
                 );
                 ui.weak("Only for older servers that have no Ed25519 or ECDSA key. ssh-rsa with SHA-1 is never used.");
+                ui.horizontal(|ui| {
+                    ui.label("tmux session");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.tmux_session)
+                            .hint_text("none")
+                            .desired_width(140.0),
+                    );
+                });
+                ui.weak("Attach to this tmux session (created if needed) on connect: its windows become tabs and its panes splits, and a reconnect reattaches. Needs tmux 3.0 or later on the server.");
                 if self.auth_kind == 1
                     && !self.key_path.trim().is_empty()
                     && ui.button("Forget saved passphrase").clicked()
@@ -581,11 +591,19 @@ pub fn shortcut_list() -> Vec<(String, &'static str)> {
     vec![
         (format!("{m}T"), "New connection (quick connect)"),
         (format!("{m}N"), "New saved session"),
-        (format!("{m}W"), "Close tab"),
+        (
+            format!("{m}W"),
+            "Close tab (in a tmux window: close the pane)",
+        ),
         (format!("{m}C / {m}V"), "Copy / paste"),
         (format!("{m}A"), "Select all"),
         (format!("{m}B"), "Show or hide the side pane"),
         (format!("{m}F"), "Files (SFTP) of the current tab"),
+        (
+            format!("{m}E"),
+            "tmux: split the pane, new pane to the right",
+        ),
+        (format!("{m}O"), "tmux: split the pane, new pane below"),
         (format!("{m}R"), "Reconnect"),
         (
             format!("{m}+ / {m}- / {m}0"),

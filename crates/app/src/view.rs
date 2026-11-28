@@ -17,10 +17,25 @@ use crate::input::{
 };
 use crate::render::{CURSOR, CursorKind, Frame, Rgb, TermMode, snapshot};
 use crate::selection::{GridPoint, Selection};
-use crate::session::SessionHandle;
 
 fn color(c: Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
+}
+
+/// A terminal the view draws and types into: an SSH shell or a tmux pane.
+pub trait TermIo {
+    /// The terminal screen. Hold the lock only while drawing.
+    fn terminal(&self) -> std::sync::MutexGuard<'_, fero_core::term::Terminal>;
+    /// Send keyboard input or a paste.
+    fn send(&self, bytes: Vec<u8>);
+    /// The view's size in cells and pixels changed.
+    fn resize(&self, cols: u16, rows: u16, pixel_width: u32, pixel_height: u32);
+    /// A non-text key, with its encoding for this terminal. A tmux pane
+    /// sends special keys by name instead, so tmux encodes them for the
+    /// program in the pane.
+    fn send_key(&self, _key: Key, _mods: Mods, encoded: Vec<u8>) {
+        self.send(encoded);
+    }
 }
 
 /// What the view asks the app to do after a frame.
@@ -28,6 +43,8 @@ fn color(c: Rgb) -> Color32 {
 pub struct ViewOutput {
     /// Put this text on the clipboard.
     pub copy: Option<String>,
+    /// The user clicked into the view (it takes the keyboard).
+    pub clicked: bool,
 }
 
 /// Per-tab view state: selection, scrolling and mouse tracking.
@@ -89,14 +106,14 @@ impl TerminalView {
 
     /// The selected text, if any.
     #[must_use]
-    pub fn selected_text(&self, session: &SessionHandle) -> Option<String> {
+    pub fn selected_text(&self, session: &dyn TermIo) -> Option<String> {
         let sel = self.selection.as_ref()?;
         let text = sel.text(&session.terminal());
         (!text.is_empty()).then_some(text)
     }
 
     /// Select everything (scrollback and screen).
-    pub fn select_all(&mut self, session: &SessionHandle) {
+    pub fn select_all(&mut self, session: &dyn TermIo) {
         self.selection = Some(Selection::all(&session.terminal()));
     }
 
@@ -107,7 +124,7 @@ impl TerminalView {
         &mut self,
         ui: &mut egui::Ui,
         area: Rect,
-        session: &SessionHandle,
+        session: &dyn TermIo,
         font: &FontId,
         keyboard: bool,
         copy_on_select: bool,
@@ -121,6 +138,7 @@ impl TerminalView {
         // has it (`keyboard` is false then), or when clicked.
         if response.clicked() || response.drag_started() {
             response.request_focus();
+            out.clicked = true;
         }
         let keyboard = keyboard || response.has_focus();
         if keyboard {
@@ -180,7 +198,7 @@ impl TerminalView {
     fn keyboard(
         &mut self,
         ctx: &egui::Context,
-        session: &SessionHandle,
+        session: &dyn TermIo,
         frame: &Frame,
         out: &mut ViewOutput,
     ) {
@@ -249,7 +267,12 @@ impl TerminalView {
                             alt: modifiers.alt,
                         };
                         if let Some(b) = encode_key(k, m, mode) {
-                            bytes.extend(b);
+                            // Keep the order: text so far, then the key.
+                            if !bytes.is_empty() {
+                                session.send(std::mem::take(&mut bytes));
+                            }
+                            self.selection = None;
+                            session.send_key(k, m, b);
                         }
                     }
                 }
@@ -266,7 +289,7 @@ impl TerminalView {
     fn pointer(
         &mut self,
         ctx: &egui::Context,
-        session: &SessionHandle,
+        session: &dyn TermIo,
         frame: &Frame,
         area: Rect,
         cell: Vec2,
@@ -429,7 +452,7 @@ impl TerminalView {
     fn context_menu(
         &mut self,
         response: &egui::Response,
-        session: &SessionHandle,
+        session: &dyn TermIo,
         out: &mut ViewOutput,
     ) {
         // With mouse reporting on, the right button belongs to the
