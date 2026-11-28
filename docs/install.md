@@ -79,7 +79,7 @@ Passwords are never stored.
 | Ctrl+Shift+arrows (macOS: ⌘⌥ arrows) | Move to the pane that way, in a split tab |
 | Ctrl+Shift+I | Broadcast input to all panes of the tab, or stop |
 | Ctrl+Shift+R | Reconnect |
-| Ctrl+Shift+Plus / Minus / 0 | Font size |
+| Ctrl+Shift+Plus / Minus / 0 | Font size of the current terminal (0: back to the default) |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Shift+PageUp / Shift+PageDown | Scroll back / forward |
 
@@ -109,6 +109,13 @@ tab. The same moves are in the right-click menus: a pane's title strip has
 into separate tabs*. A moved pane keeps its connection.
 Each pane reconnects, transfers files and forwards ports on its own; the
 side pane's Files and Forwards pages follow the focused pane.
+
+Each terminal has its own font size: Ctrl+Shift+Plus / Minus change the
+pane (or single-pane tab) you are typing in, Ctrl+Shift+0 puts it back to
+the default from the settings. A pane with its own size shows it in its
+title strip (click it to reset); a split starts at the size of the pane
+it came from. **View › Use this font size everywhere** makes the current
+size the default for all terminals.
 
 **Broadcast input** (Ctrl+Shift+I, or **Session › Broadcast input**) types
 what you type into every pane of the tab, or with *All terminals in all
