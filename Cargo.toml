@@ -12,7 +12,7 @@ repository = "https://github.com/jkobierczynski/FeroShell"
 [workspace.dependencies]
 # Pinned to a reviewed fero-core commit. PHASE 6: hermes/jump; re-pin to main
 # once merged.
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "05ca28e6a90a11bd0af39b48477e24691cbfafab" }
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "19c829c3f76f8f5e48f30982469c6fb338647647" }
 feroshell-platform = { path = "crates/platform" }
 tokio = { version = "1", default-features = false }
 
