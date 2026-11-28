@@ -1,0 +1,1036 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! The FeroShell window: menu bar, optional tab bar and side pane, one
+//! terminal per tab, and the dialogs.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, FontId, Key, KeyboardShortcut, Modifiers, RichText};
+use fero_core::config::{AuthPreference, Profile};
+use fero_core::term::TerminalSettings;
+use fero_core::traits::{SecretId, Secrets};
+use feroshell_platform::{Keychain, Paths};
+
+use crate::dialogs::{
+    self, Editor, EditorResult, FailedChoice, PromptState, QuickConnect, QuickResult,
+};
+use crate::fonts;
+use crate::profiles::ProfileStore;
+use crate::session::{SessionConfig, SessionHandle, Status};
+use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
+use crate::sidepane::{FileInfo, PaneAction, SidePane};
+use crate::view::{TerminalView, app_mods};
+
+/// Everything the app needs from `main`.
+pub struct Startup {
+    /// Where files live.
+    pub paths: Paths,
+    /// Loaded settings (plus a warning to show, if any).
+    pub settings: (SettingsFile, Option<String>),
+    /// Loaded profiles (plus a warning).
+    pub profiles: (ProfileStore, Option<String>),
+    /// Connect to this at start (from the command line).
+    pub connect: Option<Profile>,
+}
+
+struct Tab {
+    id: u64,
+    profile: Profile,
+    session: SessionHandle,
+    view: TerminalView,
+    prompt: PromptState,
+    activity: bool,
+}
+
+impl Tab {
+    fn title(&self) -> String {
+        let t = self
+            .session
+            .title()
+            .unwrap_or_else(|| self.profile.name.clone());
+        let mut s: String = t.chars().take(32).collect();
+        if t.chars().count() > 32 {
+            s.push('…');
+        }
+        s
+    }
+
+    fn connected(&self) -> bool {
+        !self.session.status().is_finished()
+    }
+}
+
+enum Modal {
+    About,
+    Shortcuts,
+    ConfirmQuit,
+    ConfirmCloseTab(u64),
+    ConfirmDelete(String),
+}
+
+/// Commands from menus, shortcuts, buttons and the side pane, applied at
+/// the end of the frame.
+enum Action {
+    QuickConnect,
+    NewProfile,
+    EditProfile(String),
+    DuplicateProfile(String),
+    DeleteProfile(String),
+    Connect(Profile),
+    CloseTab(u64),
+    ForceCloseTab(u64),
+    Reconnect(u64),
+    Copy,
+    Paste,
+    SelectAll,
+    ToggleSidePane,
+    NextTab(isize),
+    Zoom(f32),
+    ZoomReset,
+    ShowModal(Modal),
+    Quit,
+    ForceQuit,
+    ForgetPassphrase(String),
+}
+
+struct Toast {
+    text: String,
+    until: Instant,
+}
+
+/// The application.
+pub struct App {
+    runtime: tokio::runtime::Runtime,
+    paths: Paths,
+    keychain: Arc<dyn Secrets>,
+    settings: SettingsFile,
+    profiles: ProfileStore,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_id: u64,
+    side_pane: SidePane,
+    side_pane_open: bool,
+    editor: Option<Editor>,
+    quick: Option<QuickConnect>,
+    modal: Option<Modal>,
+    toasts: Vec<Toast>,
+    font_family: String,
+    window_title: String,
+    last_save: Instant,
+    actions: Vec<Action>,
+    quitting: bool,
+    default_user: String,
+}
+
+impl App {
+    /// Create the app (called by eframe once the window exists).
+    ///
+    /// # Panics
+    /// If the tokio runtime cannot be created.
+    #[must_use]
+    pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("feroshell-ssh")
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let (settings, settings_warning) = startup.settings;
+        let (profiles, profiles_warning) = startup.profiles;
+        let font_family = settings.settings.font_family().to_owned();
+        if let Err(e) = fonts::install(&cc.egui_ctx, &font_family) {
+            eprintln!("{e}");
+        }
+        let mut app = Self {
+            runtime,
+            paths: startup.paths,
+            keychain: Arc::new(Keychain::new()),
+            side_pane_open: settings.settings.side_pane_open,
+            settings,
+            profiles,
+            tabs: Vec::new(),
+            active: 0,
+            next_tab_id: 1,
+            side_pane: SidePane::default(),
+            editor: None,
+            quick: None,
+            modal: None,
+            toasts: Vec::new(),
+            font_family,
+            window_title: String::new(),
+            last_save: Instant::now(),
+            actions: Vec::new(),
+            quitting: false,
+            default_user: feroshell_platform::user_name().unwrap_or_else(|| "user".into()),
+        };
+        for w in [settings_warning, profiles_warning].into_iter().flatten() {
+            app.toast(w);
+        }
+        if let Some(p) = startup.connect {
+            app.actions.push(Action::Connect(p));
+        }
+        app
+    }
+
+    fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            until: Instant::now() + Duration::from_secs(6),
+        });
+    }
+
+    fn font(&self) -> FontId {
+        FontId::monospace(self.settings.settings.font_size)
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    fn session_config(&self, profile: Profile) -> SessionConfig {
+        let s = &self.settings.settings;
+        SessionConfig {
+            profile,
+            known_hosts: self.paths.known_hosts.clone(),
+            terminal: TerminalSettings::default()
+                .with_scrollback_lines(s.scrollback_lines)
+                .with_clipboard_write(s.allow_clipboard_write)
+                .with_title_change(s.allow_title_change),
+            offer_keychain: s.offer_keychain,
+        }
+    }
+
+    fn start_session(
+        &self,
+        ctx: &egui::Context,
+        profile: Profile,
+        reuse: Option<&SessionHandle>,
+    ) -> SessionHandle {
+        let wake_ctx = ctx.clone();
+        let (cols, rows) = reuse.map_or((80, 24), SessionHandle::size);
+        SessionHandle::start(
+            self.runtime.handle(),
+            self.session_config(profile),
+            self.keychain.clone(),
+            reuse.map(SessionHandle::terminal_arc),
+            cols,
+            rows,
+            move || wake_ctx.request_repaint(),
+        )
+    }
+
+    fn open_tab(&mut self, ctx: &egui::Context, profile: Profile) {
+        let session = self.start_session(ctx, profile.clone(), None);
+        self.tabs.push(Tab {
+            id: self.next_tab_id,
+            profile,
+            session,
+            view: TerminalView::default(),
+            prompt: PromptState::default(),
+            activity: false,
+        });
+        self.next_tab_id += 1;
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    /// App-level keyboard shortcuts. They are consumed, so the terminal
+    /// never sees them.
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let m = app_mods();
+        let take = |mods: Modifiers, key: Key| {
+            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(mods, key)))
+        };
+        let map = [
+            (Key::T, 0),
+            (Key::N, 1),
+            (Key::W, 2),
+            (Key::C, 3),
+            (Key::V, 4),
+            (Key::A, 5),
+            (Key::B, 6),
+            (Key::R, 7),
+            (Key::Plus, 8),
+            (Key::Equals, 8),
+            (Key::Minus, 9),
+            (Key::Num0, 10),
+        ];
+        for (key, what) in map {
+            if take(m, key) {
+                self.actions.push(match what {
+                    0 => Action::QuickConnect,
+                    1 => Action::NewProfile,
+                    2 => match self.active_tab() {
+                        Some(t) => Action::CloseTab(t.id),
+                        None => continue,
+                    },
+                    3 => Action::Copy,
+                    4 => Action::Paste,
+                    5 => Action::SelectAll,
+                    6 => Action::ToggleSidePane,
+                    7 => match self.active_tab() {
+                        Some(t) => Action::Reconnect(t.id),
+                        None => continue,
+                    },
+                    8 => Action::Zoom(1.0),
+                    9 => Action::Zoom(-1.0),
+                    _ => Action::ZoomReset,
+                });
+            }
+        }
+        if take(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
+            self.actions.push(Action::NextTab(-1));
+        } else if take(Modifiers::CTRL, Key::Tab) {
+            self.actions.push(Action::NextTab(1));
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        let mac = cfg!(target_os = "macos");
+        let key = |k: &str| {
+            if mac {
+                format!("⌘{k}")
+            } else {
+                format!("Ctrl+Shift+{k}")
+            }
+        };
+        let has_tab = !self.tabs.is_empty();
+        let mut act =
+            |ui: &mut egui::Ui, label: &str, shortcut: Option<String>, enabled: bool, a: Action| {
+                let mut b = egui::Button::new(label);
+                if let Some(s) = shortcut {
+                    b = b.shortcut_text(s);
+                }
+                if ui.add_enabled(enabled, b).clicked() {
+                    self.actions.push(a);
+                    ui.close();
+                }
+            };
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Session", |ui| {
+                act(
+                    ui,
+                    "Quick connect…",
+                    Some(key("T")),
+                    true,
+                    Action::QuickConnect,
+                );
+                act(
+                    ui,
+                    "New saved session…",
+                    Some(key("N")),
+                    true,
+                    Action::NewProfile,
+                );
+                ui.separator();
+                let active = self.tabs.get(self.active).map(|t| t.id);
+                act(
+                    ui,
+                    "Reconnect",
+                    Some(key("R")),
+                    has_tab,
+                    Action::Reconnect(active.unwrap_or(0)),
+                );
+                act(
+                    ui,
+                    "Close tab",
+                    Some(key("W")),
+                    has_tab,
+                    Action::CloseTab(active.unwrap_or(0)),
+                );
+                ui.separator();
+                act(
+                    ui,
+                    "Quit",
+                    if mac { Some("⌘Q".into()) } else { None },
+                    true,
+                    Action::Quit,
+                );
+            });
+            ui.menu_button("Edit", |ui| {
+                act(ui, "Copy", Some(key("C")), has_tab, Action::Copy);
+                act(ui, "Paste", Some(key("V")), has_tab, Action::Paste);
+                act(ui, "Select all", Some(key("A")), has_tab, Action::SelectAll);
+            });
+            ui.menu_button("View", |ui| {
+                act(
+                    ui,
+                    if self.side_pane_open {
+                        "Hide side pane"
+                    } else {
+                        "Show side pane"
+                    },
+                    Some(key("B")),
+                    true,
+                    Action::ToggleSidePane,
+                );
+                ui.separator();
+                act(ui, "Larger font", Some(key("+")), true, Action::Zoom(1.0));
+                act(ui, "Smaller font", Some(key("-")), true, Action::Zoom(-1.0));
+                act(
+                    ui,
+                    "Default font size",
+                    Some(key("0")),
+                    true,
+                    Action::ZoomReset,
+                );
+                ui.separator();
+                act(
+                    ui,
+                    "Next tab",
+                    Some("Ctrl+Tab".into()),
+                    self.tabs.len() > 1,
+                    Action::NextTab(1),
+                );
+                act(
+                    ui,
+                    "Previous tab",
+                    Some("Ctrl+Shift+Tab".into()),
+                    self.tabs.len() > 1,
+                    Action::NextTab(-1),
+                );
+            });
+            ui.menu_button("Help", |ui| {
+                act(
+                    ui,
+                    "Keyboard shortcuts",
+                    None,
+                    true,
+                    Action::ShowModal(Modal::Shortcuts),
+                );
+                act(
+                    ui,
+                    "About FeroShell",
+                    None,
+                    true,
+                    Action::ShowModal(Modal::About),
+                );
+            });
+            if let Some(t) = self.tabs.get(self.active) {
+                let (text, color) = match t.session.status() {
+                    Status::Connected(algs) => {
+                        (format!("{} · {algs}", t.profile.destination()), None)
+                    }
+                    Status::Connecting => ("connecting…".into(), None),
+                    Status::Authenticating => ("authenticating…".into(), None),
+                    Status::Closed(m) => (m, None),
+                    Status::Failed(f) => (f.summary(), Some(Color32::from_rgb(0xe0, 0x60, 0x50))),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut rt = RichText::new(text).small();
+                    rt = match color {
+                        Some(c) => rt.color(c),
+                        None => rt.weak(),
+                    };
+                    ui.label(rt);
+                });
+            }
+        });
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (i, t) in self.tabs.iter().enumerate() {
+                let dot = match t.session.status() {
+                    Status::Connected(_) => Color32::from_rgb(0x50, 0xc0, 0x70),
+                    Status::Connecting | Status::Authenticating => {
+                        Color32::from_rgb(0xe0, 0xb0, 0x40)
+                    }
+                    Status::Closed(_) => Color32::GRAY,
+                    Status::Failed(_) => Color32::from_rgb(0xe0, 0x60, 0x50),
+                };
+                let selected = i == self.active;
+                egui::Frame::NONE
+                    .fill(if selected {
+                        ui.visuals().selection.bg_fill.gamma_multiply(0.5)
+                    } else {
+                        ui.visuals().faint_bg_color
+                    })
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .corner_radius(4)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").color(dot).small());
+                            let mut title = RichText::new(t.title());
+                            if t.activity && !selected {
+                                title = title.color(Color32::from_rgb(0xe0, 0xa0, 0x40));
+                            }
+                            let r = ui.add(egui::Label::new(title).sense(egui::Sense::click()));
+                            if r.clicked() {
+                                self.actions
+                                    .push(Action::NextTab(i as isize - self.active as isize));
+                            }
+                            if r.middle_clicked() {
+                                self.actions.push(Action::CloseTab(t.id));
+                            }
+                            r.on_hover_text(t.profile.destination());
+                            if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                                self.actions.push(Action::CloseTab(t.id));
+                            }
+                        });
+                    });
+            }
+            if ui
+                .small_button("+")
+                .on_hover_text("Quick connect")
+                .clicked()
+            {
+                self.actions.push(Action::QuickConnect);
+            }
+        });
+    }
+
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.2);
+            ui.heading(RichText::new("FeroShell").size(28.0));
+            ui.weak("Secure connections. Forged in Rust.");
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let w = 3.0 * 130.0;
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                if ui.button("Quick connect…").clicked() {
+                    self.actions.push(Action::QuickConnect);
+                }
+                if ui.button("New saved session…").clicked() {
+                    self.actions.push(Action::NewProfile);
+                }
+                if ui.button("Session manager").clicked() {
+                    self.side_pane.page = crate::sidepane::Page::Sessions;
+                    if !self.side_pane_open {
+                        self.actions.push(Action::ToggleSidePane);
+                    }
+                }
+            });
+            if !self.profiles.list.profiles.is_empty() {
+                ui.add_space(16.0);
+                ui.weak("Saved sessions");
+                for p in self.profiles.list.profiles.iter().take(10) {
+                    if ui.button(&p.name).on_hover_text(p.destination()).clicked() {
+                        self.actions.push(Action::Connect(p.clone()));
+                    }
+                }
+            }
+        });
+    }
+
+    fn terminal_area(&mut self, ui: &mut egui::Ui, keyboard: bool) {
+        let font = self.font();
+        let copy_on_select = self.settings.settings.copy_on_select;
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            self.welcome(ui);
+            return;
+        };
+        tab.activity = false;
+        let area = ui.available_rect_before_wrap();
+        let status = tab.session.status();
+        let out = tab.view.show(
+            ui,
+            area,
+            &tab.session,
+            &font,
+            keyboard && !status.is_finished(),
+            copy_on_select,
+        );
+        if let Some(text) = out.copy {
+            ui.ctx().copy_text(text);
+        }
+        match status {
+            Status::Failed(f) => {
+                let choice = egui::Area::new(egui::Id::unique(("failed", tab.id)))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| dialogs::failure_panel(ui, &f))
+                    })
+                    .inner
+                    .inner;
+                match choice {
+                    Some(FailedChoice::Reconnect) => self.actions.push(Action::Reconnect(tab.id)),
+                    Some(FailedChoice::Close) => self.actions.push(Action::ForceCloseTab(tab.id)),
+                    None => {}
+                }
+            }
+            Status::Closed(msg) => {
+                let id = tab.id;
+                egui::Area::new(egui::Id::unique(("closed", id)))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Disconnected: {msg}"));
+                                if ui.button("Reconnect").clicked() {
+                                    self.actions.push(Action::Reconnect(id));
+                                }
+                                if ui.button("Close tab").clicked() {
+                                    self.actions.push(Action::ForceCloseTab(id));
+                                }
+                            });
+                        });
+                    });
+            }
+            Status::Connecting | Status::Authenticating if tab.session.prompt().is_none() => {
+                let text = if matches!(status, Status::Connecting) {
+                    format!("Connecting to {}…", tab.profile.destination())
+                } else {
+                    "Authenticating…".into()
+                };
+                egui::Area::new(egui::Id::unique(("connecting", tab.id)))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(text);
+                            });
+                        });
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    /// Collect per-tab events: notices, clipboard writes, bells, and the
+    /// open prompt of the active tab.
+    fn tab_events(&mut self, ctx: &egui::Context) {
+        let keychain_name = Keychain::backend_name();
+        let mut toasts = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            for n in tab.session.take_notices() {
+                toasts.push(format!("{}: {n}", tab.profile.name));
+            }
+            if let Some(text) = tab.session.take_clipboard() {
+                ctx.copy_text(text);
+                toasts.push(format!("{} wrote to the clipboard", tab.profile.name));
+            }
+            if tab.session.take_bell() && i != self.active {
+                tab.activity = true;
+            }
+        }
+        for t in toasts {
+            self.toast(t);
+        }
+        // Prompts of background tabs wait until the tab is shown.
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && let Some((id, prompt)) = tab.session.prompt()
+        {
+            let title = tab.title();
+            if let Some(answer) =
+                dialogs::prompt(ctx, &title, id, &prompt, &mut tab.prompt, keychain_name)
+            {
+                tab.session.answer(id, answer);
+            }
+        }
+        // Mark background tabs that are waiting for the user.
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i != self.active && tab.session.prompt().is_some() {
+                tab.activity = true;
+            }
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(ed) = &mut self.editor {
+            match ed.show(ctx) {
+                Some(EditorResult::Save { profile, connect }) => {
+                    self.editor = None;
+                    if let Err(e) = self.profiles.upsert(profile.clone()) {
+                        self.toast(e);
+                    }
+                    if connect {
+                        self.actions.push(Action::Connect(profile));
+                    }
+                }
+                Some(EditorResult::ForgetPassphrase(path)) => {
+                    self.actions.push(Action::ForgetPassphrase(path));
+                }
+                Some(EditorResult::Cancel) => self.editor = None,
+                None => {}
+            }
+        }
+        if let Some(q) = &mut self.quick {
+            match q.show(ctx, &self.default_user) {
+                Some(QuickResult::Connect { profile, save }) => {
+                    self.quick = None;
+                    if save && let Err(e) = self.profiles.upsert(profile.clone()) {
+                        self.toast(e);
+                    }
+                    self.actions.push(Action::Connect(profile));
+                }
+                Some(QuickResult::Cancel) => self.quick = None,
+                None => {}
+            }
+        }
+        let Some(modal) = &self.modal else { return };
+        let done = match modal {
+            Modal::About => dialogs::info(ctx, "about", |ui| {
+                ui.heading("FeroShell");
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.weak("Secure connections. Forged in Rust.");
+                ui.add_space(6.0);
+                ui.label(format!("fero-core {}", fero_core::VERSION));
+                ui.label("Licensed under the Apache License 2.0.");
+                ui.hyperlink("https://github.com/jkobierczynski/FeroShell");
+            }),
+            Modal::Shortcuts => dialogs::info(ctx, "shortcuts", |ui| {
+                ui.heading("Keyboard shortcuts");
+                egui::Grid::new("keys").striped(true).show(ui, |ui| {
+                    for (k, what) in dialogs::shortcut_list() {
+                        ui.monospace(k);
+                        ui.label(what);
+                        ui.end_row();
+                    }
+                });
+            }),
+            Modal::ConfirmQuit => {
+                let n = self.tabs.iter().filter(|t| t.connected()).count();
+                match dialogs::confirm(
+                    ctx,
+                    "quit",
+                    "Quit FeroShell?",
+                    &format!("{n} session(s) are still connected."),
+                    "Quit",
+                ) {
+                    Some(true) => {
+                        self.actions.push(Action::ForceQuit);
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Modal::ConfirmCloseTab(id) => {
+                let id = *id;
+                match dialogs::confirm(
+                    ctx,
+                    "close-tab",
+                    "Close this tab?",
+                    "The session is still connected.",
+                    "Close",
+                ) {
+                    Some(true) => {
+                        self.actions.push(Action::ForceCloseTab(id));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Modal::ConfirmDelete(id) => {
+                let id = id.clone();
+                let name = self
+                    .profiles
+                    .list
+                    .get(&id)
+                    .map_or_else(String::new, |p| p.name.clone());
+                match dialogs::confirm(
+                    ctx,
+                    "delete",
+                    "Delete saved session?",
+                    &format!("\"{name}\" will be removed. Open tabs stay open."),
+                    "Delete",
+                ) {
+                    Some(true) => {
+                        if let Err(e) = self.profiles.remove(&id) {
+                            self.toast(e);
+                        }
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+        };
+        if done {
+            self.modal = None;
+        }
+    }
+
+    fn forget_passphrase(&mut self, path: &str) {
+        let full = feroshell_platform::expand_home(path);
+        let info = std::fs::read_to_string(&full)
+            .map_err(|e| e.to_string())
+            .and_then(|t| {
+                let t = zeroize::Zeroizing::new(t);
+                fero_core::ssh::inspect_private_key(&t).map_err(|e| e.to_string())
+            });
+        let fingerprint = match info {
+            Ok(i) => i.fingerprint,
+            Err(e) => {
+                self.toast(format!("cannot read {path}: {e}"));
+                return;
+            }
+        };
+        let Some(fingerprint) = fingerprint else {
+            self.toast("this key format has no visible fingerprint; nothing is saved for it");
+            return;
+        };
+        // Rare, user-initiated: a short block of the UI (D-Bus round trip or
+        // keychain prompt) is acceptable here.
+        match self
+            .keychain
+            .delete(&SecretId::KeyPassphrase { fingerprint })
+        {
+            Ok(()) => self.toast("saved passphrase removed (if there was one)"),
+            Err(e) => self.toast(format!("keychain: {e}")),
+        }
+    }
+
+    fn apply_actions(&mut self, ctx: &egui::Context) {
+        let actions = std::mem::take(&mut self.actions);
+        for a in actions {
+            match a {
+                Action::QuickConnect => self.quick = Some(QuickConnect::default()),
+                Action::NewProfile => {
+                    let p = Profile::new("", "", self.default_user.clone());
+                    self.editor = Some(Editor::new(p, true));
+                }
+                Action::EditProfile(id) => {
+                    if let Some(p) = self.profiles.list.get(&id) {
+                        self.editor = Some(Editor::new(p.clone(), false));
+                    }
+                }
+                Action::DuplicateProfile(id) => {
+                    if let Some(p) = self.profiles.list.get(&id) {
+                        let mut copy = p.clone();
+                        copy.id = Profile::new_id();
+                        copy.name = format!("{} (copy)", p.name);
+                        self.editor = Some(Editor::new(copy, true));
+                    }
+                }
+                Action::DeleteProfile(id) => self.modal = Some(Modal::ConfirmDelete(id)),
+                Action::Connect(p) => self.open_tab(ctx, p),
+                Action::CloseTab(id) => {
+                    let connected = self.tab_index(id).is_some_and(|i| self.tabs[i].connected());
+                    if connected && self.settings.settings.confirm_close {
+                        self.modal = Some(Modal::ConfirmCloseTab(id));
+                    } else {
+                        self.actions.push(Action::ForceCloseTab(id));
+                        // Applied on the next frame.
+                        ctx.request_repaint();
+                    }
+                }
+                Action::ForceCloseTab(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.tabs.remove(i);
+                        if self.active >= self.tabs.len() {
+                            self.active = self.tabs.len().saturating_sub(1);
+                        } else if i < self.active {
+                            self.active -= 1;
+                        }
+                    }
+                }
+                Action::Reconnect(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        let profile = self.tabs[i].profile.clone();
+                        let session = self.start_session(ctx, profile, Some(&self.tabs[i].session));
+                        let tab = &mut self.tabs[i];
+                        tab.session = session;
+                        tab.view.clear_selection();
+                        tab.prompt = PromptState::default();
+                    }
+                }
+                Action::Copy => {
+                    if let Some(t) = self.tabs.get(self.active)
+                        && let Some(text) = t.view.selected_text(&t.session)
+                    {
+                        ctx.copy_text(text);
+                    }
+                }
+                Action::Paste => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.view.request_paste(ctx);
+                    }
+                }
+                Action::SelectAll => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.view.select_all(&t.session);
+                    }
+                }
+                Action::ToggleSidePane => self.side_pane_open = !self.side_pane_open,
+                Action::NextTab(d) => {
+                    if !self.tabs.is_empty() {
+                        let n = self.tabs.len().cast_signed();
+                        self.active = (self.active.cast_signed() + d)
+                            .rem_euclid(n)
+                            .cast_unsigned();
+                    }
+                }
+                Action::Zoom(d) => {
+                    let s = &mut self.settings.settings;
+                    s.font_size =
+                        (s.font_size + d).clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
+                }
+                Action::ZoomReset => {
+                    self.settings.settings.font_size =
+                        crate::settings::Settings::default().font_size;
+                }
+                Action::ShowModal(m) => self.modal = Some(m),
+                Action::Quit => {
+                    if self.settings.settings.confirm_close && self.tabs.iter().any(Tab::connected)
+                    {
+                        self.modal = Some(Modal::ConfirmQuit);
+                    } else {
+                        self.actions.push(Action::ForceQuit);
+                        ctx.request_repaint();
+                    }
+                }
+                Action::ForceQuit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Action::ForgetPassphrase(path) => self.forget_passphrase(&path),
+            }
+        }
+    }
+
+    fn housekeeping(&mut self, ctx: &egui::Context) {
+        // Window close button: confirm while sessions are connected.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            if self.settings.settings.confirm_close && self.tabs.iter().any(Tab::connected) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.modal = Some(Modal::ConfirmQuit);
+            } else {
+                self.quitting = true;
+            }
+        }
+        // Font family changed in the settings.
+        let family = self.settings.settings.font_family().to_owned();
+        if family != self.font_family {
+            self.font_family = family;
+            if let Err(e) = fonts::install(ctx, &self.font_family) {
+                self.toast(e);
+            }
+        }
+        // Window title.
+        let title = match self.active_tab() {
+            Some(t) => format!("{} — FeroShell", t.title()),
+            None => "FeroShell".into(),
+        };
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+        // Remember the window size and side pane, saved at most every 2 s.
+        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+            self.settings.settings.window_size = [r.width().round(), r.height().round()];
+        }
+        if self.last_save.elapsed() > Duration::from_secs(2) {
+            self.last_save = Instant::now();
+            if let Err(e) = self.settings.save_if_changed() {
+                self.toast(e);
+            }
+        }
+        // Toasts.
+        let now = Instant::now();
+        self.toasts.retain(|t| t.until > now);
+        if !self.toasts.is_empty() {
+            egui::Area::new(egui::Id::unique("toasts"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -12.0])
+                .show(ctx, |ui| {
+                    for t in &self.toasts {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.set_max_width(360.0);
+                            ui.label(&t.text);
+                        });
+                    }
+                });
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let modal_open = self.editor.is_some()
+            || self.quick.is_some()
+            || self.modal.is_some()
+            || self
+                .active_tab()
+                .is_some_and(|t| t.session.prompt().is_some());
+        if !modal_open {
+            self.shortcuts(&ctx);
+        }
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        let show_tabs = match self.settings.settings.tab_bar {
+            TabBar::Always => true,
+            TabBar::Auto => self.tabs.len() > 1,
+        };
+        if show_tabs {
+            egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+        }
+        if self.side_pane_open {
+            let paths = self.paths.clone();
+            let files = FileInfo {
+                config_dir: &paths.config_dir,
+                known_hosts: &paths.known_hosts,
+                keychain: Keychain::backend_name(),
+            };
+            let r = egui::Panel::left("side")
+                .resizable(true)
+                .default_size(self.settings.settings.side_pane_width)
+                .size_range(160.0..=800.0)
+                .show(ui, |ui| {
+                    self.side_pane.show(
+                        ui,
+                        &self.profiles.list,
+                        &mut self.settings.settings,
+                        &files,
+                    )
+                });
+            self.settings.settings.side_pane_width = r.response.rect.width().round();
+            match r.inner {
+                Some(PaneAction::Connect(id)) => {
+                    if let Some(p) = self.profiles.list.get(&id) {
+                        self.actions.push(Action::Connect(p.clone()));
+                    }
+                }
+                Some(PaneAction::Edit(id)) => self.actions.push(Action::EditProfile(id)),
+                Some(PaneAction::Duplicate(id)) => self.actions.push(Action::DuplicateProfile(id)),
+                Some(PaneAction::Delete(id)) => self.actions.push(Action::DeleteProfile(id)),
+                Some(PaneAction::New) => self.actions.push(Action::NewProfile),
+                Some(PaneAction::QuickConnect) => self.actions.push(Action::QuickConnect),
+                None => {}
+            }
+        }
+        // The terminal gets the keyboard unless a text field or dialog has it.
+        let keyboard = !modal_open && !ctx.text_edit_focused();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.terminal_area(ui, keyboard));
+        self.tab_events(&ctx);
+        self.dialogs(&ctx);
+        self.apply_actions(&ctx);
+        self.housekeeping(&ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(e) = self.settings.save_if_changed() {
+            eprintln!("{e}");
+        }
+    }
+}
+
+/// Resolve a command-line destination: the name of a saved session, or
+/// `user@host[:port]`.
+#[must_use]
+pub fn resolve_destination(arg: &str, profiles: &ProfileStore, default_user: &str) -> Profile {
+    if let Some(p) = profiles.list.profiles.iter().find(|p| p.name == arg) {
+        return p.clone();
+    }
+    let mut p = Profile::parse_destination(arg, default_user);
+    p.name = p.destination();
+    p.auth = AuthPreference::Agent;
+    p
+}

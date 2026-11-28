@@ -24,12 +24,6 @@ impl Rgb {
         let f = |c: u8| u8::try_from(u16::from(c) * 2 / 3).unwrap_or(c);
         Rgb(f(self.0), f(self.1), f(self.2))
     }
-
-    /// As `0xRRGGBB`.
-    #[must_use]
-    pub fn hex(self) -> u32 {
-        (u32::from(self.0) << 16) | (u32::from(self.1) << 8) | u32::from(self.2)
-    }
 }
 
 /// Default foreground.

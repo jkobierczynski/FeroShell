@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FeroShell
+GenericName=SSH Client
+Comment=Secure connections. Forged in Rust.
+Exec=feroshell %U
+Icon=feroshell
+Terminal=false
+Categories=Network;RemoteAccess;System;TerminalEmulator;
+Keywords=ssh;terminal;remote;
+StartupWMClass=feroshell

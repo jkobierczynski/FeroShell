@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! Modal dialogs: the session's questions (host key, passphrase, password,
+//! keyboard-interactive), the changed-host-key warning, quick connect, the
+//! profile editor, and small confirmations.
+//!
+//! Every string that came from a server is already sanitised by fero-core
+//! (keyboard-interactive text, titles); host names come from the profile.
+
+use eframe::egui::{self, Color32, Key, RichText};
+use fero_core::config::{AuthPreference, Profile};
+use zeroize::Zeroizing;
+
+use crate::session::{Answer, Failure, Prompt};
+
+const WARN: Color32 = Color32::from_rgb(0xe0, 0x60, 0x50);
+const DIALOG_WIDTH: f32 = 460.0;
+
+/// Text field contents of the open prompt. Reset when the prompt changes.
+#[derive(Debug, Default)]
+pub struct PromptState {
+    id: u64,
+    secret: Zeroizing<String>,
+    remember: bool,
+    responses: Vec<Zeroizing<String>>,
+    focus_requested: bool,
+}
+
+impl PromptState {
+    fn reset(&mut self, id: u64, fields: usize) {
+        if self.id != id {
+            *self = Self {
+                id,
+                responses: (0..fields).map(|_| Zeroizing::new(String::new())).collect(),
+                ..Self::default()
+            };
+        }
+    }
+}
+
+fn enter_pressed(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+fn buttons(ui: &mut egui::Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
+    let mut res = (false, false);
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        res.0 = ui.add_enabled(ok_enabled, egui::Button::new(ok)).clicked();
+        res.1 = ui.button("Cancel").clicked();
+    });
+    res
+}
+
+fn secret_field(ui: &mut egui::Ui, value: &mut String, focus: &mut bool) -> egui::Response {
+    let r = ui.add(
+        egui::TextEdit::singleline(value)
+            .password(true)
+            .desired_width(f32::INFINITY),
+    );
+    if !*focus {
+        r.request_focus();
+        *focus = true;
+    }
+    r
+}
+
+/// Show the session's open question. Returns the answer once the user
+/// decided.
+#[allow(clippy::too_many_lines)]
+pub fn prompt(
+    ctx: &egui::Context,
+    tab_title: &str,
+    id: u64,
+    prompt: &Prompt,
+    state: &mut PromptState,
+    keychain_name: &str,
+) -> Option<Answer> {
+    let fields = match prompt {
+        Prompt::KeyboardInteractive(r) => r.prompts.len(),
+        _ => 0,
+    };
+    state.reset(id, fields);
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::unique(("prompt", id))).show(ctx, |ui| {
+        ui.set_width(DIALOG_WIDTH);
+        ui.weak(tab_title);
+        match prompt {
+            Prompt::HostKey(k) => {
+                ui.heading("Unknown host key");
+                ui.add_space(4.0);
+                let target = if k.port == 22 {
+                    k.host.clone()
+                } else {
+                    format!("{} (port {})", k.host, k.port)
+                };
+                ui.label(format!(
+                    "FeroShell has no record of {target}. Check that this fingerprint \
+                     matches the one you expect before you trust it:"
+                ));
+                ui.add_space(4.0);
+                ui.label(&k.algorithm);
+                ui.add(egui::Label::new(RichText::new(&k.fingerprint).monospace().strong()).selectable(true));
+                ui.add_space(4.0);
+                ui.weak("If you accept, the key is saved in known_hosts and checked on every connection.");
+                // No Enter shortcut: accepting must be a deliberate click.
+                let (ok, cancel) = buttons(ui, "Accept and save", true);
+                if ok {
+                    answer = Some(Answer::HostKey(true));
+                } else if cancel {
+                    answer = Some(Answer::HostKey(false));
+                }
+            }
+            Prompt::Passphrase {
+                key_path,
+                fingerprint,
+                retry,
+                can_remember,
+            } => {
+                ui.heading("Key passphrase");
+                ui.label(format!("The key {key_path} is protected by a passphrase."));
+                if let Some(fp) = fingerprint {
+                    ui.add(egui::Label::new(RichText::new(fp).monospace().weak()).selectable(true));
+                }
+                if *retry {
+                    ui.colored_label(WARN, "That passphrase did not work. Try again.");
+                }
+                let r = secret_field(ui, &mut state.secret, &mut state.focus_requested);
+                if *can_remember {
+                    ui.checkbox(&mut state.remember, format!("Remember in {keychain_name}"));
+                }
+                let (ok, cancel) = buttons(ui, "Unlock", !state.secret.is_empty());
+                if ok || (r.lost_focus() && enter_pressed(ui) && !state.secret.is_empty()) {
+                    answer = Some(Answer::Secret {
+                        value: std::mem::take(&mut state.secret),
+                        remember: state.remember && *can_remember,
+                    });
+                } else if cancel {
+                    answer = Some(Answer::Cancel);
+                }
+            }
+            Prompt::Password { destination, retry } => {
+                ui.heading("Password");
+                ui.label(format!("Password for {destination}"));
+                if *retry {
+                    ui.colored_label(WARN, "Permission denied. Try again.");
+                }
+                let r = secret_field(ui, &mut state.secret, &mut state.focus_requested);
+                ui.weak("Passwords are never saved.");
+                let (ok, cancel) = buttons(ui, "Log in", true);
+                if ok || (r.lost_focus() && enter_pressed(ui)) {
+                    answer = Some(Answer::Secret {
+                        value: std::mem::take(&mut state.secret),
+                        remember: false,
+                    });
+                } else if cancel {
+                    answer = Some(Answer::Cancel);
+                }
+            }
+            Prompt::KeyboardInteractive(req) => {
+                ui.heading(if req.name.is_empty() {
+                    "Authentication"
+                } else {
+                    req.name.as_str()
+                });
+                if !req.instructions.is_empty() {
+                    ui.label(&req.instructions);
+                }
+                let mut submit = false;
+                for (i, (p, value)) in req.prompts.iter().zip(&mut state.responses).enumerate() {
+                    ui.label(&p.prompt);
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut **value)
+                            .password(!p.echo)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if i == 0 && !state.focus_requested {
+                        r.request_focus();
+                        state.focus_requested = true;
+                    }
+                    if r.lost_focus() && enter_pressed(ui) && i + 1 == req.prompts.len() {
+                        submit = true;
+                    }
+                }
+                let (ok, cancel) = buttons(ui, "Continue", true);
+                if ok || submit {
+                    answer = Some(Answer::Responses(std::mem::take(&mut state.responses)));
+                } else if cancel {
+                    answer = Some(Answer::Cancel);
+                }
+            }
+        }
+    });
+    if answer.is_none() && modal.should_close() {
+        answer = Some(match prompt {
+            Prompt::HostKey(_) => Answer::HostKey(false),
+            _ => Answer::Cancel,
+        });
+    }
+    if answer.is_some() {
+        state.id = 0;
+    }
+    answer
+}
+
+/// What the user chose on a failed session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedChoice {
+    /// Try again.
+    Reconnect,
+    /// Close the tab.
+    Close,
+}
+
+/// The panel shown in place of a terminal that ended badly. Changed and
+/// revoked host keys get a full warning without any way to connect anyway.
+pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoice> {
+    let mut choice = None;
+    egui::Frame::group(ui.style())
+        .inner_margin(16.0)
+        .show(ui, |ui| {
+            ui.set_max_width(560.0);
+            match failure {
+                Failure::HostKeyChanged {
+                    host,
+                    presented,
+                    expected,
+                    known_hosts,
+                } => {
+                    ui.heading(RichText::new("WARNING: the host key has changed").color(WARN));
+                    ui.add_space(4.0);
+                    ui.label(format!(
+                        "The server {host} presented a different key than the one recorded. \
+                         Someone could be intercepting the connection (a man-in-the-middle \
+                         attack), or the server was reinstalled. The connection was blocked."
+                    ));
+                    ui.add_space(4.0);
+                    ui.label("Presented now:");
+                    ui.add(egui::Label::new(RichText::new(presented).monospace()).selectable(true));
+                    ui.label("On record:");
+                    for e in expected {
+                        ui.add(egui::Label::new(RichText::new(e).monospace()).selectable(true));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        "Only if you have confirmed the new key with the server's administrator: \
+                         remove the old entry, then reconnect to review and accept the new key.",
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "ssh-keygen -R '{host}' -f '{}'",
+                                known_hosts.display()
+                            ))
+                            .monospace(),
+                        )
+                        .selectable(true),
+                    );
+                }
+                Failure::HostKeyRevoked { host, fingerprint } => {
+                    ui.heading(RichText::new("The host key is revoked").color(WARN));
+                    ui.label(format!(
+                        "The key {fingerprint} presented by {host} is marked @revoked in \
+                         known_hosts. The connection was blocked."
+                    ));
+                }
+                Failure::Other(msg) => {
+                    ui.heading("Connection failed");
+                    ui.add(egui::Label::new(msg).wrap().selectable(true));
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Reconnect").clicked() {
+                    choice = Some(FailedChoice::Reconnect);
+                }
+                if ui.button("Close tab").clicked() {
+                    choice = Some(FailedChoice::Close);
+                }
+            });
+        });
+    choice
+}
+
+fn wide<'a>(s: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(s)
+        .hint_text(hint.to_owned())
+        .desired_width(f32::INFINITY)
+}
+
+/// Authentication choices in editors, in display order.
+const AUTH_KINDS: [&str; 4] = ["SSH agent", "Key file", "Password", "Keyboard-interactive"];
+
+fn auth_index(a: &AuthPreference) -> usize {
+    match a {
+        AuthPreference::KeyFile { .. } => 1,
+        AuthPreference::Password => 2,
+        AuthPreference::KeyboardInteractive => 3,
+        _ => 0,
+    }
+}
+
+fn auth_from(index: usize, key_path: &str) -> AuthPreference {
+    match index {
+        1 => AuthPreference::KeyFile {
+            path: key_path.trim().to_owned(),
+        },
+        2 => AuthPreference::Password,
+        3 => AuthPreference::KeyboardInteractive,
+        _ => AuthPreference::Agent,
+    }
+}
+
+fn auth_editor(ui: &mut egui::Ui, kind: &mut usize, key_path: &mut String) {
+    egui::ComboBox::from_id_salt("auth-kind")
+        .selected_text(AUTH_KINDS[*kind])
+        .show_ui(ui, |ui| {
+            for (i, name) in AUTH_KINDS.iter().enumerate() {
+                ui.selectable_value(kind, i, *name);
+            }
+        });
+    ui.end_row();
+    if *kind == 1 {
+        ui.label("Key file");
+        ui.add(
+            egui::TextEdit::singleline(key_path)
+                .hint_text("~/.ssh/id_ed25519")
+                .desired_width(f32::INFINITY),
+        );
+        ui.end_row();
+    }
+}
+
+/// State of the profile editor.
+#[derive(Debug, Clone)]
+pub struct Editor {
+    /// The profile being edited (the id stays the same on save).
+    pub profile: Profile,
+    port: String,
+    keepalive: String,
+    auth_kind: usize,
+    key_path: String,
+    error: Option<String>,
+    /// A new profile (not yet in the list).
+    pub is_new: bool,
+}
+
+/// What the editor wants done.
+#[derive(Debug)]
+pub enum EditorResult {
+    /// Save (and maybe connect).
+    Save {
+        /// The edited profile.
+        profile: Profile,
+        /// Connect right away.
+        connect: bool,
+    },
+    /// Forget the saved passphrase of this key path.
+    ForgetPassphrase(String),
+    /// Closed without saving.
+    Cancel,
+}
+
+impl Editor {
+    /// Edit `profile`.
+    #[must_use]
+    pub fn new(profile: Profile, is_new: bool) -> Self {
+        let key_path = match &profile.auth {
+            AuthPreference::KeyFile { path } => path.clone(),
+            _ => String::new(),
+        };
+        Self {
+            port: profile.port.to_string(),
+            keepalive: profile.keepalive_secs.to_string(),
+            auth_kind: auth_index(&profile.auth),
+            key_path,
+            error: None,
+            profile,
+            is_new,
+        }
+    }
+
+    fn collect(&mut self) -> Result<Profile, String> {
+        let mut p = self.profile.clone();
+        p.port = self
+            .port
+            .trim()
+            .parse()
+            .map_err(|_| "the port must be a number between 1 and 65535".to_owned())?;
+        p.keepalive_secs = self
+            .keepalive
+            .trim()
+            .parse()
+            .map_err(|_| "the keepalive must be a number of seconds (0 = off)".to_owned())?;
+        p.auth = auth_from(self.auth_kind, &self.key_path);
+        p.host = p.host.trim().to_owned();
+        p.user = p.user.trim().to_owned();
+        p.group = p.group.trim().to_owned();
+        if p.name.trim().is_empty() {
+            p.name = p.destination();
+        }
+        p.validate().map_err(|e| e.to_string())?;
+        Ok(p)
+    }
+
+    /// Show the editor.
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<EditorResult> {
+        let mut result = None;
+        let modal = egui::Modal::new(egui::Id::unique("profile-editor")).show(ctx, |ui| {
+            ui.set_width(DIALOG_WIDTH);
+            ui.heading(if self.is_new { "New session" } else { "Edit session" });
+            ui.add_space(4.0);
+            egui::Grid::new("profile-grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(wide(&mut self.profile.name, "defaults to user@host"));
+                    ui.end_row();
+                    ui.label("Group");
+                    ui.add(wide(&mut self.profile.group, "optional folder"));
+                    ui.end_row();
+                    ui.label("Host");
+                    ui.add(wide(&mut self.profile.host, "server.example.org"));
+                    ui.end_row();
+                    ui.label("Port");
+                    ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
+                    ui.end_row();
+                    ui.label("User");
+                    ui.add(wide(&mut self.profile.user, ""));
+                    ui.end_row();
+                    ui.label("Authentication");
+                    auth_editor(ui, &mut self.auth_kind, &mut self.key_path);
+                });
+            ui.weak("If this method fails and the server offers them, FeroShell asks for a one-time code or password next.");
+            ui.collapsing("Advanced", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Keepalive (seconds, 0 = off)");
+                    ui.add(egui::TextEdit::singleline(&mut self.keepalive).desired_width(60.0));
+                });
+                ui.checkbox(
+                    &mut self.profile.allow_rsa_sha2,
+                    "Allow RSA keys (rsa-sha2-256/512)",
+                );
+                ui.weak("Only for older servers that have no Ed25519 or ECDSA key. ssh-rsa with SHA-1 is never used.");
+                if self.auth_kind == 1
+                    && !self.key_path.trim().is_empty()
+                    && ui.button("Forget saved passphrase").clicked()
+                {
+                    result = Some(EditorResult::ForgetPassphrase(self.key_path.trim().to_owned()));
+                }
+            });
+            if let Some(e) = &self.error {
+                ui.colored_label(WARN, e);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let save = ui.button("Save").clicked();
+                let connect = ui.button("Save and connect").clicked();
+                if save || connect {
+                    match self.collect() {
+                        Ok(profile) => result = Some(EditorResult::Save { profile, connect }),
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    result = Some(EditorResult::Cancel);
+                }
+            });
+        });
+        if result.is_none() && modal.should_close() {
+            result = Some(EditorResult::Cancel);
+        }
+        result
+    }
+}
+
+/// Quick connect: `user@host[:port]`.
+#[derive(Debug, Default)]
+pub struct QuickConnect {
+    destination: String,
+    auth_kind: usize,
+    key_path: String,
+    save: bool,
+    error: Option<String>,
+    focused: bool,
+}
+
+/// What quick connect produced.
+#[derive(Debug)]
+pub enum QuickResult {
+    /// Connect to this (and save it if `save`).
+    Connect {
+        /// The parsed destination.
+        profile: Profile,
+        /// Also add it to the saved sessions.
+        save: bool,
+    },
+    /// Closed.
+    Cancel,
+}
+
+impl QuickConnect {
+    /// Show the dialog. `default_user` fills in a missing `user@`.
+    pub fn show(&mut self, ctx: &egui::Context, default_user: &str) -> Option<QuickResult> {
+        let mut result = None;
+        let modal = egui::Modal::new(egui::Id::unique("quick-connect")).show(ctx, |ui| {
+            ui.set_width(DIALOG_WIDTH);
+            ui.heading("Quick connect");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.destination)
+                    .hint_text(format!("{default_user}@host:port"))
+                    .desired_width(f32::INFINITY),
+            );
+            if !self.focused {
+                r.request_focus();
+                self.focused = true;
+            }
+            egui::Grid::new("quick-grid").num_columns(2).show(ui, |ui| {
+                ui.label("Authentication");
+                auth_editor(ui, &mut self.auth_kind, &mut self.key_path);
+            });
+            ui.checkbox(&mut self.save, "Add to saved sessions");
+            if let Some(e) = &self.error {
+                ui.colored_label(WARN, e);
+            }
+            let (ok, cancel) = buttons(ui, "Connect", !self.destination.trim().is_empty());
+            if ok || (r.lost_focus() && enter_pressed(ui) && !self.destination.trim().is_empty()) {
+                let mut p = Profile::parse_destination(&self.destination, default_user);
+                p.auth = auth_from(self.auth_kind, &self.key_path);
+                p.name = p.destination();
+                match p.validate() {
+                    Ok(()) => {
+                        result = Some(QuickResult::Connect {
+                            profile: p,
+                            save: self.save,
+                        });
+                    }
+                    Err(e) => self.error = Some(e.to_string()),
+                }
+            } else if cancel {
+                result = Some(QuickResult::Cancel);
+            }
+        });
+        if result.is_none() && modal.should_close() {
+            result = Some(QuickResult::Cancel);
+        }
+        result
+    }
+}
+
+/// A yes/no question. Returns `Some(true)` for the confirm button.
+pub fn confirm(ctx: &egui::Context, id: &str, title: &str, text: &str, yes: &str) -> Option<bool> {
+    let mut result = None;
+    let modal = egui::Modal::new(egui::Id::unique(("confirm", id))).show(ctx, |ui| {
+        ui.set_width(380.0);
+        ui.heading(title);
+        ui.label(text);
+        let (ok, cancel) = buttons(ui, yes, true);
+        if ok {
+            result = Some(true);
+        } else if cancel {
+            result = Some(false);
+        }
+    });
+    if result.is_none() && modal.should_close() {
+        result = Some(false);
+    }
+    result
+}
+
+/// Keyboard shortcuts, for the help dialog: (keys, action).
+#[must_use]
+pub fn shortcut_list() -> Vec<(String, &'static str)> {
+    let m = if cfg!(target_os = "macos") {
+        "Cmd+"
+    } else {
+        "Ctrl+Shift+"
+    };
+    vec![
+        (format!("{m}T"), "New connection (quick connect)"),
+        (format!("{m}N"), "New saved session"),
+        (format!("{m}W"), "Close tab"),
+        (format!("{m}C / {m}V"), "Copy / paste"),
+        (format!("{m}A"), "Select all"),
+        (format!("{m}B"), "Show or hide the side pane"),
+        (format!("{m}R"), "Reconnect"),
+        (
+            format!("{m}+ / {m}- / {m}0"),
+            "Larger / smaller / default font",
+        ),
+        ("Ctrl+Tab / Ctrl+Shift+Tab".into(), "Next / previous tab"),
+        ("Shift+PageUp / PageDown".into(), "Scroll back / forward"),
+        (
+            "Shift+drag, Shift+right-click".into(),
+            "Select or open the menu while an app uses the mouse",
+        ),
+    ]
+}
+
+/// Show something until the user closes it.
+pub fn info(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique(("info", id))).show(ctx, |ui| {
+        ui.set_width(DIALOG_WIDTH);
+        content(ui);
+        ui.add_space(8.0);
+        close = ui.button("Close").clicked();
+    });
+    close || modal.should_close()
+}
