@@ -23,8 +23,9 @@ jobs:
   ci:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # Nothing may hang for GitHub's 6-hour default (jobs take ~1 min).
-    timeout-minutes: 10
+    # Nothing may hang for GitHub's 6-hour default. 60 minutes (Jurgen's
+    # choice) leaves room for cold GUI builds.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -50,7 +51,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          missing=$(git ls-files '*.rs' | while read -r f; do
+          missing=$(git ls-files '*.rs' ':!:patches/**' | while read -r f; do
             head -n 3 "$f" | grep -q 'SPDX-License-Identifier: Apache-2.0' || echo "$f"
           done)
           if [ -n "$missing" ]; then

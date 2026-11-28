@@ -1,0 +1,17 @@
+# cargo-audit configuration.
+#
+# Every ignore is an "unmaintained" notice (no known vulnerability), with the
+# reason and a review date. Most come from egui's Linux
+# dependencies (the toolkit chosen in phase 2).
+[advisories]
+ignore = [
+    # chrono: via fero-core -> russh -> russh-util. Affects fero-core's own CI
+    # too; to be fixed there (russh upgrade or upstream). Review 2027-01-31.
+    "RUSTSEC-2026-0543",
+    # egui: paste (proc-macro, compile time only) and the zbus
+    # D-Bus stack (Linux portals / accessibility). Review 2027-01-31.
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+]

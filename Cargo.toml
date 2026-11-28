@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/platform"]
+members = [
+    "crates/app",
+    "crates/platform",
+    "crates/spike-common",
+    "crates/spike-egui",
+]
 
 [workspace.package]
 version = "0.0.0"
@@ -8,6 +13,13 @@ edition = "2024"
 license = "Apache-2.0"
 authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
+
+[workspace.dependencies]
+# Pinned to a reviewed fero-core commit (main after phase 1).
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "e6bca2cf606fb87d8e3d7462902a04bcc4491a26" }
+feroshell-platform = { path = "crates/platform" }
+feroshell-spike-common = { path = "crates/spike-common" }
+tokio = { version = "1", default-features = false }
 
 [workspace.lints.rust]
 # Unsafe needs a local #[allow(unsafe_code)] plus a written justification.
