@@ -11,7 +11,7 @@ name: Release builds
 
 on:
   push:
-    branches: ["main", "hermes/release-publish"]
+    branches: ["main"]
     tags: ["v*"]
   workflow_dispatch:
 
