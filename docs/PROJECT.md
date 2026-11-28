@@ -196,3 +196,9 @@ Include Linux screenshots made with Xvfb, and the CI release artifacts for all t
 
 1. Should `fero-core` be seeded from code that already exists in FeroSSH, or start fresh and have FeroSSH migrate to it later?
 2. Minimum supported OS versions (for example Windows 10 22H2+, macOS 13+, Ubuntu 22.04+)?
+
+### Answers (from Jurgen, 2026-11-28)
+
+1. **Start `fero-core` fresh.** FeroSSH will migrate to it later. FeroSSH may be
+   read for reference, but no code is copied from it.
+2. **Minimum supported OS versions:** Windows 10 22H2+, macOS 13+, Ubuntu 22.04+.
