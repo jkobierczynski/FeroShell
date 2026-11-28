@@ -36,6 +36,10 @@ pub trait TermIo {
     fn send_key(&self, _key: Key, _mods: Mods, encoded: Vec<u8>) {
         self.send(encoded);
     }
+    /// Mouse reports (never broadcast).
+    fn send_mouse(&self, bytes: Vec<u8>) {
+        self.send(bytes);
+    }
 }
 
 /// What the view asks the app to do after a frame.
@@ -445,7 +449,7 @@ impl TerminalView {
             }
         }
         if !bytes.is_empty() {
-            session.send(bytes);
+            session.send_mouse(bytes);
         }
     }
 

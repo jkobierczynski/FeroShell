@@ -13,6 +13,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod broadcast;
 mod dialogs;
 mod files;
 mod fonts;
@@ -25,6 +26,7 @@ mod selection;
 mod session;
 mod settings;
 mod sidepane;
+mod splits;
 mod ssh_hosts;
 mod tmux_ui;
 mod view;

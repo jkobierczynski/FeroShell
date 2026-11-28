@@ -4,15 +4,17 @@
 //! The FeroShell window: menu bar, optional tab bar and side pane, one
 //! terminal per tab, and the dialogs.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, FontId, Key, KeyboardShortcut, Modifiers, RichText};
+use eframe::egui::{self, Color32, FontId, Key, KeyboardShortcut, Modifiers, Rect, RichText, Vec2};
 use fero_core::config::{AuthPreference, Profile};
 use fero_core::term::TerminalSettings;
 use fero_core::traits::{SecretId, Secrets};
 use feroshell_platform::{Keychain, Paths};
 
+use crate::broadcast::{Fanout, Scope};
 use crate::dialogs::{
     self, Editor, EditorResult, FailedChoice, PromptState, QuickConnect, QuickResult,
 };
@@ -24,8 +26,10 @@ use crate::reconnect::{Retry, Seen, Step};
 use crate::session::{Failure, SessionConfig, SessionHandle, Status, TmuxCmd};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
 use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
+use crate::splits::{Dir, Divider, Layout, MAX_PANES, Toward};
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
+use crate::view::TermIo;
 use crate::view::{TerminalView, app_mods};
 use fero_core::tmux::{PaneId, Split, WindowId};
 
@@ -55,6 +59,11 @@ struct Tab {
     generation: u64,
     /// Reconnecting by itself after a drop.
     retry: Option<Retry>,
+    /// The tab (in the tab bar) this terminal is a pane of; its layout
+    /// is `App::layouts[group]`.
+    group: u64,
+    /// Left out when input is broadcast.
+    no_broadcast: bool,
 }
 
 impl Tab {
@@ -88,6 +97,7 @@ enum Modal {
     Shortcuts,
     ConfirmQuit,
     ConfirmCloseTab(u64),
+    ConfirmClosePane(u64),
     ConfirmDelete(String),
     ConfirmKillPane(u64, PaneId),
     ConfirmKillWindow(u64, WindowId),
@@ -95,6 +105,9 @@ enum Modal {
 
 /// Amber: a dropped connection, maybe coming back.
 const LOST: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x40);
+
+/// Red: input goes to more than one terminal.
+const BROADCAST: Color32 = Color32::from_rgb(0xd0, 0x40, 0x40);
 
 fn retry_text(r: &Retry) -> String {
     let left = r.wait_left(Instant::now()).as_secs_f32().ceil();
@@ -137,8 +150,25 @@ enum Action {
     TmuxShow(u64, Option<WindowId>),
     /// Send a command to a tab's tmux.
     Tmux(u64, TmuxCmd),
-    /// Split the focused pane of the active tab.
-    TmuxSplit(Split),
+    /// Split the focused pane of the active tab: a tmux split in tmux
+    /// control mode, otherwise a new connection beside it.
+    Split(Split),
+    /// Connect in a split of the active tab.
+    ConnectSplit(Profile),
+    /// Connect all in one new tab, split.
+    ConnectGroup(Vec<Profile>),
+    /// Close one pane of a split tab (after confirmation if connected).
+    ClosePane(u64),
+    /// Close the tab `id` is a pane of, with all its panes.
+    ForceCloseGroup(u64),
+    /// Give the keyboard to this terminal (and show its tab).
+    Focus(u64),
+    /// Move the keyboard to the next pane that way.
+    FocusMove(Toward),
+    /// Where typed input goes.
+    Broadcast(Scope),
+    /// Leave a terminal out of broadcasts, or take it back.
+    ToggleReceive(u64),
     /// Show the active tab's port forwards in the side pane.
     ShowForwards,
 }
@@ -173,6 +203,12 @@ pub struct App {
     files: Files,
     forwards: ForwardsPage,
     ssh_config: SshConfig,
+    /// The split layout of each tab, by group id.
+    layouts: HashMap<u64, Layout>,
+    /// Where typed input goes.
+    broadcast: Scope,
+    /// A divider being dragged: the tab and the divider.
+    dragging: Option<(u64, Divider)>,
 }
 
 impl App {
@@ -219,6 +255,9 @@ impl App {
             files: Files::default(),
             forwards: ForwardsPage::default(),
             ssh_config: startup.ssh_config,
+            layouts: HashMap::new(),
+            broadcast: Scope::Off,
+            dragging: None,
         };
         for w in [settings_warning, profiles_warning].into_iter().flatten() {
             app.toast(w);
@@ -298,10 +337,12 @@ impl App {
         )
     }
 
-    fn open_tab(&mut self, ctx: &egui::Context, profile: Profile) {
+    fn new_terminal(&mut self, ctx: &egui::Context, profile: Profile, group: Option<u64>) -> Tab {
         let session = self.start_session(ctx, profile.clone(), None);
-        self.tabs.push(Tab {
-            id: self.next_tab_id,
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        Tab {
+            id,
             profile,
             session,
             view: TerminalView::default(),
@@ -310,9 +351,93 @@ impl App {
             tmux: TmuxTab::default(),
             generation: 0,
             retry: None,
-        });
-        self.next_tab_id += 1;
+            group: group.unwrap_or(id),
+            no_broadcast: false,
+        }
+    }
+
+    fn open_tab(&mut self, ctx: &egui::Context, profile: Profile) {
+        let tab = self.new_terminal(ctx, profile, None);
+        self.layouts.insert(tab.group, Layout::single(tab.id));
+        self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Open `profile` next to the focused terminal of the active tab (a
+    /// new tab if there is none).
+    fn split(&mut self, ctx: &egui::Context, profile: Profile, dir: Dir) {
+        let Some(cur) = self.tabs.get(self.active) else {
+            self.open_tab(ctx, profile);
+            return;
+        };
+        let (target, group) = (cur.id, cur.group);
+        if self
+            .layouts
+            .get(&group)
+            .is_some_and(|l| l.len() >= MAX_PANES)
+        {
+            self.toast(format!("A tab holds at most {MAX_PANES} panes"));
+            return;
+        }
+        let tab = self.new_terminal(ctx, profile, Some(group));
+        let id = tab.id;
+        let Some(layout) = self.layouts.get_mut(&group) else {
+            return;
+        };
+        if !layout.split(target, id, dir) {
+            return;
+        }
+        layout.focused = id;
+        // Keep a tab's panes together in the list.
+        let at = self
+            .tabs
+            .iter()
+            .rposition(|t| t.group == group)
+            .map_or(self.tabs.len(), |i| i + 1);
+        self.tabs.insert(at, tab);
+        self.active = at;
+    }
+
+    /// The panes of the tab that `id` belongs to.
+    fn group_of(&self, id: u64) -> Vec<u64> {
+        let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+            return Vec::new();
+        };
+        self.layouts
+            .get(&t.group)
+            .map_or_else(|| vec![id], Layout::ids)
+    }
+
+    /// Whether the active terminal shares its tab with others.
+    fn active_is_split(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .and_then(|t| self.layouts.get(&t.group))
+            .is_some_and(|l| l.len() > 1)
+    }
+
+    /// The terminals that receive the active terminal's input besides
+    /// it, for the current broadcast scope.
+    fn broadcast_targets(&self) -> Vec<Box<dyn TermIo>> {
+        let Some(active) = self.tabs.get(self.active) else {
+            return Vec::new();
+        };
+        self.tabs
+            .iter()
+            .filter(|t| t.id != active.id && !t.no_broadcast)
+            .filter(|t| match self.broadcast {
+                Scope::Off => false,
+                Scope::Tab => t.group == active.group,
+                Scope::All => true,
+            })
+            .filter_map(|t| -> Option<Box<dyn TermIo>> {
+                match t.tmux_focus() {
+                    Some((_, p)) => Some(Box::new(t.session.tmux_pane(p)?)),
+                    None if t.session.tmux().is_none() => Some(Box::new(t.session.shell_io())),
+                    None => None,
+                }
+            })
+            .collect()
     }
 
     fn tab_index(&self, id: u64) -> Option<usize> {
@@ -350,9 +475,11 @@ impl App {
                     0 => Action::QuickConnect,
                     1 => Action::NewProfile,
                     2 => match self.active_tab() {
-                        // In a tmux window: close the focused pane.
+                        // In a tmux window: close the focused tmux pane;
+                        // in a split tab: the focused pane.
                         Some(t) => match t.tmux_focus() {
                             Some((_, p)) => Action::ShowModal(Modal::ConfirmKillPane(t.id, p)),
+                            None if self.active_is_split() => Action::ClosePane(t.id),
                             None => Action::CloseTab(t.id),
                         },
                         None => continue,
@@ -369,10 +496,37 @@ impl App {
                     9 => Action::Zoom(-1.0),
                     11 => Action::ShowFiles,
                     14 => Action::ShowForwards,
-                    12 => Action::TmuxSplit(Split::Right),
-                    13 => Action::TmuxSplit(Split::Down),
+                    12 => Action::Split(Split::Right),
+                    13 => Action::Split(Split::Down),
                     _ => Action::ZoomReset,
                 });
+            }
+        }
+        if take(m, Key::I) {
+            self.actions
+                .push(Action::Broadcast(if self.broadcast == Scope::Off {
+                    Scope::Tab
+                } else {
+                    Scope::Off
+                }));
+        }
+        // Between the panes of a split tab (otherwise the keys are the
+        // shell's): Ctrl+Shift+arrows, Cmd+Option+arrows on macOS.
+        if self.active_is_split() {
+            let pane_mods = if cfg!(target_os = "macos") {
+                Modifiers::MAC_CMD | Modifiers::ALT
+            } else {
+                Modifiers::CTRL | Modifiers::SHIFT
+            };
+            for (key, toward) in [
+                (Key::ArrowLeft, Toward::Left),
+                (Key::ArrowRight, Toward::Right),
+                (Key::ArrowUp, Toward::Up),
+                (Key::ArrowDown, Toward::Down),
+            ] {
+                if take(pane_mods, key) {
+                    self.actions.push(Action::FocusMove(toward));
+                }
             }
         }
         if take(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
@@ -392,6 +546,9 @@ impl App {
             }
         };
         let has_tab = !self.tabs.is_empty();
+        let mut chosen_scope = None;
+        let split = self.active_is_split();
+        let in_tmux = self.tabs.get(self.active).is_some_and(|t| t.tmux.active);
         let mut act =
             |ui: &mut egui::Ui, label: &str, shortcut: Option<String>, enabled: bool, a: Action| {
                 let mut b = egui::Button::new(label);
@@ -431,10 +588,52 @@ impl App {
                 act(
                     ui,
                     "Close tab",
-                    Some(key("W")),
+                    (!split).then(|| key("W")),
                     has_tab,
                     Action::CloseTab(active.unwrap_or(0)),
                 );
+                if !in_tmux {
+                    ui.separator();
+                    act(
+                        ui,
+                        "Split right",
+                        Some(key("E")),
+                        has_tab,
+                        Action::Split(Split::Right),
+                    );
+                    act(
+                        ui,
+                        "Split below",
+                        Some(key("O")),
+                        has_tab,
+                        Action::Split(Split::Down),
+                    );
+                    act(
+                        ui,
+                        "Close pane",
+                        Some(key("W")),
+                        split,
+                        Action::ClosePane(active.unwrap_or(0)),
+                    );
+                }
+                ui.separator();
+                let current = self.broadcast;
+                ui.menu_button("Broadcast input", |ui| {
+                    for (scope, shortcut) in [
+                        (Scope::Off, None),
+                        (Scope::Tab, Some(key("I"))),
+                        (Scope::All, None),
+                    ] {
+                        let mut b = egui::Button::selectable(current == scope, scope.label());
+                        if let Some(s) = shortcut {
+                            b = b.shortcut_text(s);
+                        }
+                        if ui.add(b).clicked() {
+                            chosen_scope = Some(scope);
+                            ui.close();
+                        }
+                    }
+                });
                 let tmux_tab = self
                     .tabs
                     .get(self.active)
@@ -455,14 +654,14 @@ impl App {
                             "Split right",
                             Some(key("E")),
                             focus.is_some(),
-                            Action::TmuxSplit(Split::Right),
+                            Action::Split(Split::Right),
                         );
                         act(
                             ui,
                             "Split below",
                             Some(key("O")),
                             focus.is_some(),
-                            Action::TmuxSplit(Split::Down),
+                            Action::Split(Split::Down),
                         );
                         if let Some((w, p)) = focus {
                             act(
@@ -612,12 +811,27 @@ impl App {
                 });
             }
         });
+        if let Some(s) = chosen_scope {
+            self.actions.push(Action::Broadcast(s));
+        }
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let active_group = self.tabs.get(self.active).map(|t| t.group);
+        let mut shown = HashSet::new();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            for (i, t) in self.tabs.iter().enumerate() {
+            for t in &self.tabs {
+                // One entry per tab: its focused pane stands for it.
+                if !shown.insert(t.group) {
+                    continue;
+                }
+                let layout = self.layouts.get(&t.group);
+                let panes = layout.map_or(1, Layout::len);
+                let members = layout.map_or_else(|| vec![t.id], Layout::ids);
+                let rep_id = layout.map_or(t.id, |l| l.focused);
+                let t = self.tabs.iter().find(|x| x.id == rep_id).unwrap_or(t);
+                let activity = self.tabs.iter().any(|x| x.group == t.group && x.activity);
                 let dot = match t.session.status() {
                     Status::Connected(_) => Color32::from_rgb(0x50, 0xc0, 0x70),
                     Status::Connecting | Status::Authenticating => {
@@ -628,7 +842,7 @@ impl App {
                     Status::Failed(_) if t.retry.is_some() => LOST,
                     Status::Failed(_) => Color32::from_rgb(0xe0, 0x60, 0x50),
                 };
-                let selected = i == self.active;
+                let selected = active_group == Some(t.group);
                 let main_shown = selected && (!t.tmux.active || t.tmux.window.is_none());
                 egui::Frame::NONE
                     .fill(if main_shown {
@@ -643,27 +857,33 @@ impl App {
                             ui.label(RichText::new("●").color(dot).small());
                             let mut title = RichText::new(if t.tmux.active {
                                 format!("{} · tmux", t.title())
+                            } else if panes > 1 {
+                                format!("{} +{}", t.title(), panes - 1)
                             } else {
                                 t.title()
                             });
-                            if t.activity && !selected {
+                            if activity && !selected {
                                 title = title.color(Color32::from_rgb(0xe0, 0xa0, 0x40));
                             }
                             let r = ui.add(egui::Label::new(title).sense(egui::Sense::click()));
                             if r.clicked() {
-                                self.actions
-                                    .push(Action::NextTab(i as isize - self.active as isize));
+                                self.actions.push(Action::Focus(t.id));
                             }
                             if r.middle_clicked() {
                                 self.actions.push(Action::CloseTab(t.id));
                             }
-                            r.on_hover_text(t.profile.destination());
+                            let hover: Vec<String> = members
+                                .iter()
+                                .filter_map(|id| self.tabs.iter().find(|x| x.id == *id))
+                                .map(|x| x.profile.destination())
+                                .collect();
+                            r.on_hover_text(hover.join("\n"));
                             if ui.small_button("×").on_hover_text("Close tab").clicked() {
                                 self.actions.push(Action::CloseTab(t.id));
                             }
                         });
                     });
-                if let Some(view) = t.session.tmux() {
+                if let Some(view) = t.session.tmux().filter(|_| panes == 1) {
                     for w in &view.windows {
                         let shown = selected && t.tmux.window == Some(w.id);
                         egui::Frame::NONE
@@ -753,14 +973,220 @@ impl App {
     }
 
     fn terminal_area(&mut self, ui: &mut egui::Ui, keyboard: bool) {
-        let font = self.font();
-        let copy_on_select = self.settings.settings.copy_on_select;
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(active) = self.tabs.get(self.active) else {
             self.welcome(ui);
             return;
         };
-        tab.activity = false;
-        let area = ui.available_rect_before_wrap();
+        let active_id = active.id;
+        let group = active.group;
+        let layout = self
+            .layouts
+            .get(&active.group)
+            .cloned()
+            .unwrap_or_else(|| Layout::single(active_id));
+        let split = layout.len() > 1;
+        let mut area = ui.available_rect_before_wrap();
+        let targets = self.broadcast_targets();
+        if self.broadcast != Scope::Off {
+            area.min.y += self.broadcast_banner(ui, area, targets.len());
+        }
+        let gap = if split { 4.0 } else { 0.0 };
+        let header = if split { 20.0 } else { 0.0 };
+        let mut clicked = None;
+        for (id, rect) in layout.rects(area, gap) {
+            let Some(i) = self.tab_index(id) else {
+                continue;
+            };
+            let focused = id == active_id;
+            let receives = !focused
+                && !self.tabs[i].no_broadcast
+                && self.broadcast != Scope::Off
+                && self.tabs[i].connected();
+            if split {
+                let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header));
+                self.pane_header(ui, i, head, focused, receives);
+            }
+            let body = Rect::from_min_max(rect.min + Vec2::new(0.0, header), rect.max);
+            let fan: &[Box<dyn TermIo>] = if focused { &targets } else { &[] };
+            if self.pane_view(ui, i, body, keyboard && focused, split, fan) && !focused {
+                clicked = Some(id);
+            }
+            if split && (focused || receives) {
+                let color = if focused {
+                    ui.visuals().selection.stroke.color
+                } else {
+                    BROADCAST
+                };
+                ui.painter().rect_stroke(
+                    rect,
+                    0.0,
+                    egui::Stroke::new(1.5, color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        if let Some(id) = clicked {
+            self.actions.push(Action::Focus(id));
+        }
+        if split {
+            self.dividers(ui, group, &layout, area, gap);
+        }
+    }
+
+    /// The banner shown while input is broadcast; returns its height.
+    fn broadcast_banner(&mut self, ui: &mut egui::Ui, area: Rect, others: usize) -> f32 {
+        let h = 26.0;
+        let rect = Rect::from_min_size(area.min, Vec2::new(area.width(), h));
+        ui.painter()
+            .rect_filled(rect, 0.0, BROADCAST.gamma_multiply(0.35));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(8.0, 2.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let what = match self.broadcast {
+            Scope::All => "all tabs",
+            _ => "this tab",
+        };
+        child.label(
+            RichText::new(format!(
+                "Broadcasting input to {others} other terminal{} ({what})",
+                if others == 1 { "" } else { "s" }
+            ))
+            .strong()
+            .color(Color32::WHITE),
+        );
+        if child.small_button("Stop").clicked() {
+            self.actions.push(Action::Broadcast(Scope::Off));
+        }
+        h
+    }
+
+    /// The title strip of a pane in a split tab.
+    fn pane_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        rect: Rect,
+        focused: bool,
+        receives: bool,
+    ) {
+        let t = &self.tabs[i];
+        let id = t.id;
+        let bg = if focused {
+            ui.visuals().selection.bg_fill.gamma_multiply(0.5)
+        } else {
+            ui.visuals().faint_bg_color
+        };
+        ui.painter().rect_filled(rect, 0.0, bg);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(6.0, 1.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let dot = match t.session.status() {
+            Status::Connected(_) => Color32::from_rgb(0x50, 0xc0, 0x70),
+            Status::Connecting | Status::Authenticating => Color32::from_rgb(0xe0, 0xb0, 0x40),
+            Status::Closed(_) => Color32::GRAY,
+            Status::Lost(_) => LOST,
+            Status::Failed(_) if t.retry.is_some() => LOST,
+            Status::Failed(_) => Color32::from_rgb(0xe0, 0x60, 0x50),
+        };
+        child.label(RichText::new("●").color(dot).small());
+        let r = child.add(
+            egui::Label::new(RichText::new(t.title()).small())
+                .truncate()
+                .sense(egui::Sense::click()),
+        );
+        if r.clicked() {
+            self.actions.push(Action::Focus(id));
+        }
+        r.on_hover_text(t.profile.destination());
+        let no_broadcast = t.no_broadcast;
+        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("×").on_hover_text("Close pane").clicked() {
+                self.actions.push(Action::ClosePane(id));
+            }
+            if self.broadcast != Scope::Off && !focused {
+                let (label, tip) = if no_broadcast {
+                    (
+                        "left out",
+                        "Not receiving broadcast input: click to include",
+                    )
+                } else if receives {
+                    ("receiving", "Receives broadcast input: click to leave out")
+                } else {
+                    ("", "")
+                };
+                if !label.is_empty() {
+                    let mut text = RichText::new(label).small();
+                    if receives {
+                        text = text.color(BROADCAST);
+                    }
+                    if ui.small_button(text).on_hover_text(tip).clicked() {
+                        self.actions.push(Action::ToggleReceive(id));
+                    }
+                }
+            }
+        });
+    }
+
+    /// Draw and drag the dividers of a split tab.
+    fn dividers(&mut self, ui: &mut egui::Ui, group: u64, layout: &Layout, area: Rect, gap: f32) {
+        for (n, d) in layout.dividers(area, gap).into_iter().enumerate() {
+            let id = egui::Id::unique(("divider", group, n));
+            let grab = d.rect.expand(2.0);
+            let r = ui.interact(grab, id, egui::Sense::drag());
+            let icon = match d.dir {
+                Dir::Right => egui::CursorIcon::ResizeHorizontal,
+                Dir::Down => egui::CursorIcon::ResizeVertical,
+            };
+            if r.hovered() || r.dragged() {
+                ui.ctx().set_cursor_icon(icon);
+            }
+            let color = if r.hovered() || r.dragged() {
+                ui.visuals().widgets.hovered.bg_stroke.color
+            } else {
+                ui.visuals().widgets.noninteractive.bg_stroke.color
+            };
+            ui.painter().rect_filled(d.rect, 0.0, color);
+            if r.drag_started() {
+                self.dragging = Some((group, d));
+            }
+            if r.dragged()
+                && let Some((g, start)) = self.dragging
+                && g == group
+                && let Some(pos) = r.interact_pointer_pos()
+                && let Some(l) = self.layouts.get_mut(&group)
+            {
+                l.drag(&start, pos);
+            }
+            if r.drag_stopped() {
+                self.dragging = None;
+            }
+        }
+    }
+
+    /// Draw one terminal (and its overlays) into `area`. Returns whether
+    /// it was clicked.
+    fn pane_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        area: Rect,
+        keyboard: bool,
+        split: bool,
+        broadcast_to: &[Box<dyn TermIo>],
+    ) -> bool {
+        let font = self.font();
+        let copy_on_select = self.settings.settings.copy_on_select;
+        let close_label = if split { "Close pane" } else { "Close tab" };
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return false;
+        };
+        if keyboard {
+            tab.activity = false;
+        }
         let status = tab.session.status();
         let tmux = tab.session.tmux();
         let out = match &tmux {
@@ -778,6 +1204,7 @@ impl App {
                         &font,
                         keyboard,
                         copy_on_select,
+                        broadcast_to,
                     ),
                     None => {
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -800,12 +1227,16 @@ impl App {
             None => tab.view.show(
                 ui,
                 area,
-                &tab.session,
+                &Fanout {
+                    primary: &tab.session,
+                    others: broadcast_to,
+                },
                 &font,
                 keyboard && !status.is_finished(),
                 copy_on_select,
             ),
         };
+        let clicked = out.clicked;
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);
         }
@@ -821,7 +1252,8 @@ impl App {
                 let text = retry_text(r);
                 egui::Area::new(egui::Id::unique(("retry", id)))
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+                    .pivot(egui::Align2::CENTER_BOTTOM)
+                    .fixed_pos(area.center_bottom() - Vec2::new(0.0, 16.0))
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -834,13 +1266,13 @@ impl App {
                                 if ui.button("Stop").clicked() {
                                     self.actions.push(Action::StopRetry(id));
                                 }
-                                if ui.button("Close tab").clicked() {
+                                if ui.button(close_label).clicked() {
                                     self.actions.push(Action::ForceCloseTab(id));
                                 }
                             });
                         });
                     });
-                return;
+                return clicked;
             }
         }
         match status {
@@ -848,7 +1280,8 @@ impl App {
                 let id = tab.id;
                 egui::Area::new(egui::Id::unique(("lost", id)))
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+                    .pivot(egui::Align2::CENTER_BOTTOM)
+                    .fixed_pos(area.center_bottom() - Vec2::new(0.0, 16.0))
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -856,7 +1289,7 @@ impl App {
                                 if ui.button("Reconnect").clicked() {
                                     self.actions.push(Action::Reconnect(id));
                                 }
-                                if ui.button("Close tab").clicked() {
+                                if ui.button(close_label).clicked() {
                                     self.actions.push(Action::ForceCloseTab(id));
                                 }
                             });
@@ -866,7 +1299,8 @@ impl App {
             Status::Failed(f) => {
                 let choice = egui::Area::new(egui::Id::unique(("failed", tab.id)))
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .fixed_pos(area.center())
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| dialogs::failure_panel(ui, &f))
                     })
@@ -882,7 +1316,8 @@ impl App {
                 let id = tab.id;
                 egui::Area::new(egui::Id::unique(("closed", id)))
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+                    .pivot(egui::Align2::CENTER_BOTTOM)
+                    .fixed_pos(area.center_bottom() - Vec2::new(0.0, 16.0))
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -890,7 +1325,7 @@ impl App {
                                 if ui.button("Reconnect").clicked() {
                                     self.actions.push(Action::Reconnect(id));
                                 }
-                                if ui.button("Close tab").clicked() {
+                                if ui.button(close_label).clicked() {
                                     self.actions.push(Action::ForceCloseTab(id));
                                 }
                             });
@@ -910,7 +1345,8 @@ impl App {
                 };
                 egui::Area::new(egui::Id::unique(("connecting", tab.id)))
                     .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .fixed_pos(area.center())
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -922,6 +1358,7 @@ impl App {
             }
             _ => {}
         }
+        clicked
     }
 
     /// Collect per-tab events: notices, clipboard writes, bells, and the
@@ -982,6 +1419,12 @@ impl App {
     }
 
     fn tab_events(&mut self, ctx: &egui::Context) {
+        // The active terminal is its tab's focused pane.
+        if let Some(t) = self.tabs.get(self.active)
+            && let Some(l) = self.layouts.get_mut(&t.group)
+        {
+            l.focused = t.id;
+        }
         self.retries(ctx);
         let keychain_name = Keychain::backend_name();
         let mut toasts = Vec::new();
@@ -1109,11 +1552,35 @@ impl App {
             }
             Modal::ConfirmCloseTab(id) => {
                 let id = *id;
+                let connected = self
+                    .group_of(id)
+                    .iter()
+                    .filter(|p| {
+                        self.tab_index(**p)
+                            .is_some_and(|i| self.tabs[i].connected())
+                    })
+                    .count();
+                let text = if connected > 1 {
+                    format!("{connected} of its sessions are still connected.")
+                } else {
+                    "The session is still connected.".to_owned()
+                };
+                match dialogs::confirm(ctx, "close-tab", "Close this tab?", &text, "Close") {
+                    Some(true) => {
+                        self.actions.push(Action::ForceCloseGroup(id));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Modal::ConfirmClosePane(id) => {
+                let id = *id;
                 match dialogs::confirm(
                     ctx,
-                    "close-tab",
-                    "Close this tab?",
-                    "The session is still connected.",
+                    "close-pane",
+                    "Close this pane?",
+                    "Its session is still connected.",
                     "Close",
                 ) {
                     Some(true) => {
@@ -1246,24 +1713,94 @@ impl App {
                 Action::DeleteProfile(id) => self.modal = Some(Modal::ConfirmDelete(id)),
                 Action::Connect(p) => self.open_tab(ctx, p),
                 Action::CloseTab(id) => {
-                    let connected = self.tab_index(id).is_some_and(|i| self.tabs[i].connected());
+                    let connected = self
+                        .group_of(id)
+                        .iter()
+                        .any(|p| self.tab_index(*p).is_some_and(|i| self.tabs[i].connected()));
                     if connected && self.settings.settings.confirm_close {
                         self.modal = Some(Modal::ConfirmCloseTab(id));
                     } else {
-                        self.actions.push(Action::ForceCloseTab(id));
+                        self.actions.push(Action::ForceCloseGroup(id));
                         // Applied on the next frame.
                         ctx.request_repaint();
                     }
                 }
+                Action::ClosePane(id) => {
+                    let connected = self.tab_index(id).is_some_and(|i| self.tabs[i].connected());
+                    if connected && self.settings.settings.confirm_close {
+                        self.modal = Some(Modal::ConfirmClosePane(id));
+                    } else {
+                        self.actions.push(Action::ForceCloseTab(id));
+                        ctx.request_repaint();
+                    }
+                }
+                Action::ForceCloseGroup(id) => {
+                    for p in self.group_of(id) {
+                        self.actions.push(Action::ForceCloseTab(p));
+                    }
+                    ctx.request_repaint();
+                }
                 Action::ForceCloseTab(id) => {
                     self.files.forget_tab(id);
                     if let Some(i) = self.tab_index(id) {
-                        self.tabs.remove(i);
-                        if self.active >= self.tabs.len() {
+                        let was_active = i == self.active;
+                        let tab = self.tabs.remove(i);
+                        // Out of its tab's layout; the tab goes with its
+                        // last pane.
+                        let next = match self.layouts.get_mut(&tab.group) {
+                            Some(l) if l.contains(id) && l.len() > 1 => {
+                                l.remove(id);
+                                Some(l.focused)
+                            }
+                            _ => {
+                                self.layouts.remove(&tab.group);
+                                None
+                            }
+                        };
+                        if was_active && let Some(n) = next.and_then(|n| self.tab_index(n)) {
+                            self.active = n;
+                        } else if self.active >= self.tabs.len() {
                             self.active = self.tabs.len().saturating_sub(1);
                         } else if i < self.active {
                             self.active -= 1;
                         }
+                    }
+                }
+                Action::ConnectSplit(p) => {
+                    self.split(ctx, p, Dir::Right);
+                }
+                Action::ConnectGroup(list) => {
+                    let mut group = None;
+                    let mut ids = Vec::new();
+                    for p in list.into_iter().take(MAX_PANES) {
+                        let t = self.new_terminal(ctx, p, group);
+                        group = Some(t.group);
+                        ids.push(t.id);
+                        self.tabs.push(t);
+                    }
+                    if let (Some(g), Some(l)) = (group, Layout::grid(&ids)) {
+                        self.layouts.insert(g, l);
+                        self.active = self.tabs.len() - ids.len();
+                    }
+                }
+                Action::Focus(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.active = i;
+                    }
+                }
+                Action::FocusMove(toward) => {
+                    if let Some(t) = self.tabs.get(self.active)
+                        && let Some(next) =
+                            self.layouts.get(&t.group).and_then(|l| l.neighbour(toward))
+                        && let Some(i) = self.tab_index(next)
+                    {
+                        self.active = i;
+                    }
+                }
+                Action::Broadcast(scope) => self.broadcast = scope,
+                Action::ToggleReceive(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.tabs[i].no_broadcast = !self.tabs[i].no_broadcast;
                     }
                 }
                 Action::Reconnect(id) => {
@@ -1347,11 +1884,19 @@ impl App {
                         self.tabs[i].session.tmux_command(c);
                     }
                 }
-                Action::TmuxSplit(dir) => {
-                    if let Some(t) = self.tabs.get(self.active)
-                        && let Some((_, p)) = t.tmux_focus()
-                    {
-                        t.session.tmux_command(TmuxCmd::Split(p, dir));
+                Action::Split(dir) => {
+                    if let Some(t) = self.tabs.get(self.active) {
+                        if let Some((_, p)) = t.tmux_focus() {
+                            t.session.tmux_command(TmuxCmd::Split(p, dir));
+                        } else {
+                            // The same session again, beside or below.
+                            let profile = t.profile.clone();
+                            let d = match dir {
+                                Split::Right => Dir::Right,
+                                Split::Down => Dir::Down,
+                            };
+                            self.split(ctx, profile, d);
+                        }
                     }
                 }
                 Action::ToggleSidePane => self.side_pane_open = !self.side_pane_open,
@@ -1365,12 +1910,19 @@ impl App {
                 }
                 Action::NextTab(d) => {
                     // tmux windows count as tabs.
+                    // One entry per tab (its focused pane).
                     let entries: Vec<(usize, Option<WindowId>)> = self
                         .tabs
                         .iter()
                         .enumerate()
+                        .filter(|(_, t)| {
+                            self.layouts.get(&t.group).is_none_or(|l| l.focused == t.id)
+                        })
                         .flat_map(|(i, t)| match t.session.tmux() {
-                            Some(v) if !v.windows.is_empty() => {
+                            Some(v)
+                                if !v.windows.is_empty()
+                                    && self.layouts.get(&t.group).is_none_or(|l| l.len() == 1) =>
+                            {
                                 v.windows.iter().map(|w| (i, Some(w.id))).collect()
                             }
                             _ => vec![(i, None)],
@@ -1626,6 +2178,23 @@ impl eframe::App for App {
                     if let Some(h) = self.ssh_config.get(&id) {
                         self.actions.push(Action::Connect(h.profile.clone()));
                     }
+                }
+                Some(PaneAction::ConnectSplit(id)) => {
+                    if let Some(p) = self.profiles.list.get(&id) {
+                        self.actions.push(Action::ConnectSplit(p.clone()));
+                    }
+                }
+                Some(PaneAction::ConnectConfigSplit(id)) => {
+                    if let Some(h) = self.ssh_config.get(&id) {
+                        self.actions.push(Action::ConnectSplit(h.profile.clone()));
+                    }
+                }
+                Some(PaneAction::ConnectGroup(ids)) => {
+                    let list = ids
+                        .iter()
+                        .filter_map(|id| self.profiles.list.get(id).cloned())
+                        .collect();
+                    self.actions.push(Action::ConnectGroup(list));
                 }
                 Some(PaneAction::SaveConfigCopy(id)) => {
                     if let Some(h) = self.ssh_config.get(&id) {

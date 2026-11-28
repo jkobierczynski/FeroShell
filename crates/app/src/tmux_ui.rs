@@ -121,6 +121,7 @@ impl TmuxTab {
         font: &FontId,
         keyboard: bool,
         copy_on_select: bool,
+        broadcast_to: &[Box<dyn crate::view::TermIo>],
     ) -> ViewOutput {
         let mut out = ViewOutput::default();
         let ctx = ui.ctx().clone();
@@ -168,14 +169,23 @@ impl TmuxTab {
                 continue;
             };
             let view = self.views.entry(p).or_default();
+            let fanout = crate::broadcast::Fanout {
+                primary: &io,
+                others: if focused == Some(p) {
+                    broadcast_to
+                } else {
+                    &[]
+                },
+            };
             let o = view.show(
                 ui,
                 rect,
-                &io,
+                &fanout,
                 font,
                 keyboard && focused == Some(p),
                 copy_on_select,
             );
+            out.clicked |= o.clicked;
             if o.clicked && focused != Some(p) {
                 self.pending_focus = Some((p, Instant::now()));
                 session.tmux_command(TmuxCmd::SelectPane(p));

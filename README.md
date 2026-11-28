@@ -8,7 +8,7 @@ macOS**, written in Rust with a single UI codebase. It is a sibling of
 AppContainer); both share the [`fero-core`](https://github.com/jkobierczynski/fero-core)
 library.
 
-> **Status:** phase 9: tabs, saved sessions, host key checks, key, agent,
+> **Status:** phase 10: tabs with split panes and broadcast input, saved sessions, host key checks, key, agent,
 > password and keyboard-interactive login, OS keychain for key passphrases,
 > an SFTP browser with resumable transfers and drag-and-drop upload, tmux
 > integration (windows as tabs, panes as splits, reattach after a

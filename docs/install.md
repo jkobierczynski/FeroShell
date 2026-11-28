@@ -69,13 +69,15 @@ Passwords are never stored.
 |---|---|
 | Ctrl+Shift+T | Quick connect |
 | Ctrl+Shift+N | New saved session |
-| Ctrl+Shift+W | Close tab (in a tmux window: close the pane) |
+| Ctrl+Shift+W | Close tab (in a split or a tmux window: close the pane) |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste (Shift+Insert also pastes) |
 | Ctrl+Shift+A | Select all |
 | Ctrl+Shift+B | Side pane |
 | Ctrl+Shift+F | Files (SFTP) of the current tab |
 | Ctrl+Shift+P | Port forwards of the current tab |
-| Ctrl+Shift+E / Ctrl+Shift+O | tmux: split the pane to the right / below |
+| Ctrl+Shift+E / Ctrl+Shift+O | Split: the same session again to the right / below (tmux: a tmux split) |
+| Ctrl+Shift+arrows (macOS: ⌘⌥ arrows) | Move to the pane that way, in a split tab |
+| Ctrl+Shift+I | Broadcast input to all panes of the tab, or stop |
 | Ctrl+Shift+R | Reconnect |
 | Ctrl+Shift+Plus / Minus / 0 | Font size |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
@@ -84,6 +86,27 @@ Passwords are never stored.
 Plain Ctrl+C, Ctrl+V and every other Ctrl/Alt combination go to the server.
 Double-click selects a word, triple-click a line. When a program uses the
 mouse (htop, vim, tmux), hold Shift to select text or open the context menu.
+
+## Split panes and broadcast input
+
+A tab can hold up to 16 terminals side by side, each its own connection.
+**Session › Split right / Split below** (Ctrl+Shift+E / Ctrl+Shift+O) opens
+the current session again next to it; **Connect in split** in a session's
+context menu (side pane) opens another server there; right-click a folder
+in the session list and choose **Open all in one tab** to get its sessions
+in a grid. Click a pane or use Ctrl+Shift+arrows to move between panes,
+drag the dividers to resize, and close a pane with its × or Ctrl+Shift+W.
+Each pane reconnects, transfers files and forwards ports on its own; the
+side pane's Files and Forwards pages follow the focused pane.
+
+**Broadcast input** (Ctrl+Shift+I, or **Session › Broadcast input**) types
+what you type into every pane of the tab, or with *All terminals in all
+tabs* into every open terminal. A red banner says how many terminals
+receive it, and receiving panes have a red border. Click *receiving* in a
+pane's title strip to leave that pane out. Keys such as the arrows are sent
+the way each terminal expects (a shell and `vim` next to each other both
+work); mouse clicks and scrolling stay in the pane you are in. Passwords
+typed while broadcasting go to every receiving terminal, too.
 
 ## Files (SFTP)
 
