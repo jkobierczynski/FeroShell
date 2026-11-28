@@ -23,6 +23,8 @@ jobs:
   ci:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    # Nothing may hang for GitHub's 6-hour default (jobs take ~1 min).
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
