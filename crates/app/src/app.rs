@@ -18,6 +18,7 @@ use crate::dialogs::{
 };
 use crate::files::{ActiveTab, Files};
 use crate::fonts;
+use crate::forwards::{ForwardsPage, ForwardsTab};
 use crate::profiles::ProfileStore;
 use crate::session::{SessionConfig, SessionHandle, Status, TmuxCmd};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
@@ -114,6 +115,8 @@ enum Action {
     Tmux(u64, TmuxCmd),
     /// Split the focused pane of the active tab.
     TmuxSplit(Split),
+    /// Show the active tab's port forwards in the side pane.
+    ShowForwards,
 }
 
 struct Toast {
@@ -144,6 +147,7 @@ pub struct App {
     quitting: bool,
     default_user: String,
     files: Files,
+    forwards: ForwardsPage,
 }
 
 impl App {
@@ -188,6 +192,7 @@ impl App {
             quitting: false,
             default_user: feroshell_platform::user_name().unwrap_or_else(|| "user".into()),
             files: Files::default(),
+            forwards: ForwardsPage::default(),
         };
         for w in [settings_warning, profiles_warning].into_iter().flatten() {
             app.toast(w);
@@ -231,6 +236,7 @@ impl App {
                 .with_title_change(s.allow_title_change),
             offer_keychain: s.offer_keychain,
             reattach_tmux: None,
+            extra_forwards: Vec::new(),
         }
     }
 
@@ -248,6 +254,14 @@ impl App {
         if config.profile.tmux_session.trim().is_empty() {
             config.reattach_tmux = reuse.and_then(SessionHandle::tmux_session);
         }
+        // Forwards added to the tab come back, unless stopped by hand.
+        config.extra_forwards = reuse
+            .map(SessionHandle::forwards)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| !f.saved && !f.paused)
+            .map(|f| f.forward)
+            .collect();
         SessionHandle::start(
             self.runtime.handle(),
             config,
@@ -294,6 +308,7 @@ impl App {
             (Key::A, 5),
             (Key::B, 6),
             (Key::F, 11),
+            (Key::P, 14),
             (Key::E, 12),
             (Key::O, 13),
             (Key::R, 7),
@@ -326,6 +341,7 @@ impl App {
                     8 => Action::Zoom(1.0),
                     9 => Action::Zoom(-1.0),
                     11 => Action::ShowFiles,
+                    14 => Action::ShowForwards,
                     12 => Action::TmuxSplit(Split::Right),
                     13 => Action::TmuxSplit(Split::Down),
                     _ => Action::ZoomReset,
@@ -480,6 +496,13 @@ impl App {
                     Some(key("F")),
                     has_tab,
                     Action::ShowFiles,
+                );
+                act(
+                    ui,
+                    "Port forwards",
+                    Some(key("P")),
+                    has_tab,
+                    Action::ShowForwards,
                 );
                 ui.separator();
                 act(ui, "Larger font", Some(key("+")), true, Action::Zoom(1.0));
@@ -869,11 +892,11 @@ impl App {
             match ed.show(ctx, &self.profiles.list) {
                 Some(EditorResult::Save { profile, connect }) => {
                     self.editor = None;
-                    if let Err(e) = self.profiles.upsert(profile.clone()) {
+                    if let Err(e) = self.profiles.upsert((*profile).clone()) {
                         self.toast(e);
                     }
                     if connect {
-                        self.actions.push(Action::Connect(profile));
+                        self.actions.push(Action::Connect(*profile));
                     }
                 }
                 Some(EditorResult::ForgetPassphrase(path)) => {
@@ -1172,6 +1195,10 @@ impl App {
                     self.side_pane_open = true;
                     self.side_pane.page = Page::Files;
                 }
+                Action::ShowForwards => {
+                    self.side_pane_open = true;
+                    self.side_pane.page = Page::Forwards;
+                }
                 Action::NextTab(d) => {
                     // tmux windows count as tabs.
                     let entries: Vec<(usize, Option<WindowId>)> = self
@@ -1396,6 +1423,19 @@ impl eframe::App for App {
                         });
                         let dir = self.settings.settings.download_dir();
                         file_toasts = self.files.show(ui, self.runtime.handle(), tab, &dir).toasts;
+                    }
+                    if self.side_pane.page == Page::Forwards {
+                        let tab = self.tabs.get(self.active);
+                        let info = tab.map(|t| ForwardsTab {
+                            name: &t.profile.name,
+                            connected: matches!(t.session.status(), Status::Connected(_)),
+                            forwards: t.session.forwards(),
+                        });
+                        for c in self.forwards.show(ui, info) {
+                            if let Some(t) = tab {
+                                t.session.forward_command(c);
+                            }
+                        }
                     }
                     action
                 });

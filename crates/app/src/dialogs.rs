@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, Key, RichText};
 use fero_core::config::{AuthPreference, JumpHost, MAX_JUMPS, Profile, ProfileList};
 use zeroize::Zeroizing;
 
+use crate::forwards::{AddForward, exposure_warning};
 use crate::session::{Answer, Failure, Prompt, jump_note};
 
 const WARN: Color32 = Color32::from_rgb(0xe0, 0x60, 0x50);
@@ -354,6 +355,8 @@ pub struct Editor {
     /// Jump host being added: a saved session's id, or a destination.
     jump_pick: Option<String>,
     jump_destination: String,
+    /// Port forward being added.
+    add_forward: AddForward,
 }
 
 /// What the editor wants done.
@@ -361,8 +364,8 @@ pub struct Editor {
 pub enum EditorResult {
     /// Save (and maybe connect).
     Save {
-        /// The edited profile.
-        profile: Profile,
+        /// The edited profile (boxed: clippy's large_enum_variant).
+        profile: Box<Profile>,
         /// Connect right away.
         connect: bool,
     },
@@ -390,6 +393,7 @@ impl Editor {
             is_new,
             jump_pick: None,
             jump_destination: String::new(),
+            add_forward: AddForward::default(),
         }
     }
 
@@ -499,6 +503,39 @@ impl Editor {
         );
     }
 
+    /// The port forward list, with controls to remove and add.
+    fn forward_editor(&mut self, ui: &mut egui::Ui) {
+        ui.label("Port forwards");
+        let mut remove = None;
+        for (i, f) in self.profile.forwards.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(f.to_string()).monospace());
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                }
+            });
+            if let Some(w) = exposure_warning(f) {
+                ui.colored_label(WARN, w);
+            }
+        }
+        if let Some(i) = remove {
+            self.profile.forwards.remove(i);
+        }
+        if let Some(f) = self.add_forward.show(ui, "editor") {
+            if self.profile.forwards.contains(&f) {
+                self.add_forward.error = Some("already in the list".into());
+            } else {
+                self.profile.forwards.push(f);
+                self.add_forward.clear();
+            }
+        }
+        ui.weak(
+            "Started on connect, through this session's connection (and its jump hosts). \
+             Local and SOCKS forwards listen on 127.0.0.1 unless you give an address; \
+             remote ones on the server's localhost.",
+        );
+    }
+
     /// Show the editor. `list` holds the saved sessions (for jump hosts).
     pub fn show(&mut self, ctx: &egui::Context, list: &ProfileList) -> Option<EditorResult> {
         let mut result = None;
@@ -553,6 +590,8 @@ impl Editor {
                     ui.weak("Attach to this tmux session (created if needed) on connect: its windows become tabs and its panes splits, and a reconnect reattaches. Needs tmux 3.0 or later on the server.");
                     ui.separator();
                     self.jump_editor(ui, list);
+                    ui.separator();
+                    self.forward_editor(ui);
                     if self.auth_kind == 1
                         && !self.key_path.trim().is_empty()
                         && ui.button("Forget saved passphrase").clicked()
@@ -577,7 +616,12 @@ impl Editor {
                         Ok(profile)
                     });
                     match checked {
-                        Ok(profile) => result = Some(EditorResult::Save { profile, connect }),
+                        Ok(profile) => {
+                            result = Some(EditorResult::Save {
+                                profile: Box::new(profile),
+                                connect,
+                            });
+                        }
                         Err(e) => self.error = Some(e),
                     }
                 }
@@ -706,6 +750,7 @@ pub fn shortcut_list() -> Vec<(String, &'static str)> {
         (format!("{m}A"), "Select all"),
         (format!("{m}B"), "Show or hide the side pane"),
         (format!("{m}F"), "Files (SFTP) of the current tab"),
+        (format!("{m}P"), "Port forwards of the current tab"),
         (
             format!("{m}E"),
             "tmux: split the pane, new pane to the right",

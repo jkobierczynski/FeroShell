@@ -12,8 +12,8 @@ library.
 > password and keyboard-interactive login, OS keychain for key passphrases,
 > an SFTP browser with resumable transfers and drag-and-drop upload, tmux
 > integration (windows as tabs, panes as splits, reattach after a
-> reconnect) and jump hosts (ProxyJump), each hop with its own host key
-> check and login. Port forwarding follows in phase 7.
+> reconnect), jump hosts (ProxyJump), each hop with its own host key
+> check and login, and port forwarding (local, remote and SOCKS).
 > UI toolkit: egui ([decision](docs/ui-decision.md)).
 
 ![FeroShell with two tabs and the session manager](docs/screenshots/tabs-sidepane.png)

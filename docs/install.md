@@ -74,6 +74,7 @@ Passwords are never stored.
 | Ctrl+Shift+A | Select all |
 | Ctrl+Shift+B | Side pane |
 | Ctrl+Shift+F | Files (SFTP) of the current tab |
+| Ctrl+Shift+P | Port forwards of the current tab |
 | Ctrl+Shift+E / Ctrl+Shift+O | tmux: split the pane to the right / below |
 | Ctrl+Shift+R | Reconnect |
 | Ctrl+Shift+Plus / Minus / 0 | Font size |
@@ -111,6 +112,32 @@ they are about. The session list shows the route (`via bastion`).
 The jump hosts must allow TCP forwarding (OpenSSH: `AllowTcpForwarding`, on by
 default). Up to 8 jump hosts can be chained; a route that visits the same host
 twice is refused.
+
+## Port forwarding
+
+Forwards run over a session's connection (and its jump hosts):
+
+- **Local** (`ssh -L`): FeroShell listens on a port here; each connection
+  is opened from the server to the target. `8080:db.internal:5432` makes
+  `localhost:8080` reach the database the server can see.
+- **Remote** (`ssh -R`): the server listens; each connection is opened from
+  here. `9000:localhost:3000` lets the server reach your local port 3000 as
+  its `localhost:9000`.
+- **SOCKS** (`ssh -D`): `1080` is a SOCKS 4/5 proxy here; point a browser
+  at it and its connections go out from the server.
+
+Save forwards with a session (Edit… › Advanced › Port forwards); they start
+on connect. View › Port forwards (Ctrl+Shift+P) shows the current tab's
+forwards: where each listens, connections and bytes, the last error, and
+Stop / Start. Forwards added there belong to that tab only; they come back
+after a reconnect unless you stopped them.
+
+Local and SOCKS forwards listen on 127.0.0.1 unless you put an address in
+front (`192.168.1.5:8080:…`, or `*:8080:…` for every interface); FeroShell
+warns when a forward is reachable from other machines. Remote forwards
+listen on the server's localhost; anything else is up to the server's
+`GatewayPorts` setting. The server must allow forwarding
+(`AllowTcpForwarding`, on by default in OpenSSH).
 
 ## tmux
 
