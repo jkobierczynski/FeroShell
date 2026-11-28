@@ -10,8 +10,9 @@ authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
-# Pinned to a reviewed fero-core commit on main (phase 5: tmux, PR #8).
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "5637613f722a3d2e5bac17bdacc847354557d9db" }
+# Pinned to a reviewed fero-core commit. PHASE 6: hermes/jump; re-pin to main
+# once merged.
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "05ca28e6a90a11bd0af39b48477e24691cbfafab" }
 feroshell-platform = { path = "crates/platform" }
 tokio = { version = "1", default-features = false }
 
