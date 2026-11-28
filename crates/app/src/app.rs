@@ -16,11 +16,12 @@ use feroshell_platform::{Keychain, Paths};
 use crate::dialogs::{
     self, Editor, EditorResult, FailedChoice, PromptState, QuickConnect, QuickResult,
 };
+use crate::files::{ActiveTab, Files};
 use crate::fonts;
 use crate::profiles::ProfileStore;
 use crate::session::{SessionConfig, SessionHandle, Status};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
-use crate::sidepane::{FileInfo, PaneAction, SidePane};
+use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
 use crate::view::{TerminalView, app_mods};
 
 /// Everything the app needs from `main`.
@@ -86,6 +87,7 @@ enum Action {
     Paste,
     SelectAll,
     ToggleSidePane,
+    ShowFiles,
     NextTab(isize),
     Zoom(f32),
     ZoomReset,
@@ -122,6 +124,7 @@ pub struct App {
     actions: Vec<Action>,
     quitting: bool,
     default_user: String,
+    files: Files,
 }
 
 impl App {
@@ -165,6 +168,7 @@ impl App {
             actions: Vec::new(),
             quitting: false,
             default_user: feroshell_platform::user_name().unwrap_or_else(|| "user".into()),
+            files: Files::default(),
         };
         for w in [settings_warning, profiles_warning].into_iter().flatten() {
             app.toast(w);
@@ -255,6 +259,7 @@ impl App {
             (Key::V, 4),
             (Key::A, 5),
             (Key::B, 6),
+            (Key::F, 11),
             (Key::R, 7),
             (Key::Plus, 8),
             (Key::Equals, 8),
@@ -280,6 +285,7 @@ impl App {
                     },
                     8 => Action::Zoom(1.0),
                     9 => Action::Zoom(-1.0),
+                    11 => Action::ShowFiles,
                     _ => Action::ZoomReset,
                 });
             }
@@ -369,6 +375,13 @@ impl App {
                     Some(key("B")),
                     true,
                     Action::ToggleSidePane,
+                );
+                act(
+                    ui,
+                    "Files (SFTP)",
+                    Some(key("F")),
+                    has_tab,
+                    Action::ShowFiles,
                 );
                 ui.separator();
                 act(ui, "Larger font", Some(key("+")), true, Action::Zoom(1.0));
@@ -697,7 +710,13 @@ impl App {
                     ctx,
                     "quit",
                     "Quit FeroShell?",
-                    &format!("{n} session(s) are still connected."),
+                    &match self.files.running() {
+                        0 => format!("{n} session(s) are still connected."),
+                        r => format!(
+                            "{n} session(s) are still connected and {r} file transfer(s) are \
+                             running. Unfinished downloads can be resumed later."
+                        ),
+                    },
                     "Quit",
                 ) {
                     Some(true) => {
@@ -820,6 +839,7 @@ impl App {
                     }
                 }
                 Action::ForceCloseTab(id) => {
+                    self.files.forget_tab(id);
                     if let Some(i) = self.tab_index(id) {
                         self.tabs.remove(i);
                         if self.active >= self.tabs.len() {
@@ -830,6 +850,7 @@ impl App {
                     }
                 }
                 Action::Reconnect(id) => {
+                    self.files.forget_tab(id);
                     if let Some(i) = self.tab_index(id) {
                         let profile = self.tabs[i].profile.clone();
                         let session = self.start_session(ctx, profile, Some(&self.tabs[i].session));
@@ -857,6 +878,10 @@ impl App {
                     }
                 }
                 Action::ToggleSidePane => self.side_pane_open = !self.side_pane_open,
+                Action::ShowFiles => {
+                    self.side_pane_open = true;
+                    self.side_pane.page = Page::Files;
+                }
                 Action::NextTab(d) => {
                     if !self.tabs.is_empty() {
                         let n = self.tabs.len().cast_signed();
@@ -876,7 +901,9 @@ impl App {
                 }
                 Action::ShowModal(m) => self.modal = Some(m),
                 Action::Quit => {
-                    if self.settings.settings.confirm_close && self.tabs.iter().any(Tab::connected)
+                    if (self.settings.settings.confirm_close
+                        && self.tabs.iter().any(Tab::connected))
+                        || self.files.running() > 0
                     {
                         self.modal = Some(Modal::ConfirmQuit);
                     } else {
@@ -893,10 +920,60 @@ impl App {
         }
     }
 
+    /// Files dropped on the window are uploaded to the active tab's current
+    /// remote folder (the files pane opens to show the progress).
+    fn drag_and_drop(&mut self, ctx: &egui::Context) {
+        let (hovering, dropped) = ctx.input(|i| {
+            (
+                !i.raw.hovered_files.is_empty(),
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let tab = self
+            .tabs
+            .get(self.active)
+            .filter(|t| matches!(t.session.status(), Status::Connected(_)))
+            .map(|t| t.id);
+        if hovering {
+            let text = match tab {
+                Some(id) => format!(
+                    "Drop to upload to {}",
+                    self.files.cwd(id).unwrap_or("the home folder")
+                ),
+                None => "Connect a session to upload files".into(),
+            };
+            egui::Area::new(egui::Id::unique("drop-hint"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(16.0)
+                        .show(ui, |ui| ui.heading(text));
+                });
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        match tab {
+            Some(id) => {
+                self.files.upload_paths(id, dropped);
+                self.side_pane_open = true;
+                self.side_pane.page = Page::Files;
+            }
+            None => self.toast("Connect a session first, then drop files to upload them."),
+        }
+    }
+
     fn housekeeping(&mut self, ctx: &egui::Context) {
         // Window close button: confirm while sessions are connected.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.settings.settings.confirm_close && self.tabs.iter().any(Tab::connected) {
+            if (self.settings.settings.confirm_close && self.tabs.iter().any(Tab::connected))
+                || self.files.running() > 0
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.modal = Some(Modal::ConfirmQuit);
             } else {
@@ -962,6 +1039,11 @@ impl eframe::App for App {
         if !modal_open {
             self.shortcuts(&ctx);
         }
+        // The terminal gets the keyboard unless a text field or dialog has
+        // it, checked both before the panels are drawn (a field that loses
+        // the focus to Enter this frame must not pass that Enter on to the
+        // shell) and after (a field clicked this frame keeps its focus).
+        let field_had_focus = ctx.text_edit_focused();
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         let show_tabs = match self.settings.settings.tab_bar {
             TabBar::Always => true,
@@ -970,6 +1052,8 @@ impl eframe::App for App {
         if show_tabs {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         }
+        self.drag_and_drop(&ctx);
+        let mut file_toasts = Vec::new();
         if self.side_pane_open {
             let paths = self.paths.clone();
             let files = FileInfo {
@@ -982,12 +1066,22 @@ impl eframe::App for App {
                 .default_size(self.settings.settings.side_pane_width)
                 .size_range(160.0..=800.0)
                 .show(ui, |ui| {
-                    self.side_pane.show(
+                    let action = self.side_pane.show(
                         ui,
                         &self.profiles.list,
                         &mut self.settings.settings,
                         &files,
-                    )
+                    );
+                    if self.side_pane.page == Page::Files {
+                        let tab = self.tabs.get(self.active).map(|t| ActiveTab {
+                            id: t.id,
+                            session: &t.session,
+                            name: &t.profile.name,
+                        });
+                        let dir = self.settings.settings.download_dir();
+                        file_toasts = self.files.show(ui, self.runtime.handle(), tab, &dir).toasts;
+                    }
+                    action
                 });
             self.settings.settings.side_pane_width = r.response.rect.width().round();
             match r.inner {
@@ -1004,8 +1098,10 @@ impl eframe::App for App {
                 None => {}
             }
         }
-        // The terminal gets the keyboard unless a text field or dialog has it.
-        let keyboard = !modal_open && !ctx.text_edit_focused();
+        for t in file_toasts {
+            self.toast(t);
+        }
+        let keyboard = !modal_open && !field_had_focus && !ctx.text_edit_focused();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.terminal_area(ui, keyboard));

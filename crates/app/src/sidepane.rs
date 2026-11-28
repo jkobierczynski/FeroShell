@@ -14,6 +14,8 @@ pub enum Page {
     /// Saved sessions.
     #[default]
     Sessions,
+    /// SFTP browser of the active tab (drawn by the app).
+    Files,
     /// Settings.
     Settings,
 }
@@ -65,11 +67,13 @@ impl SidePane {
     ) -> Option<PaneAction> {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.page, Page::Sessions, "Sessions");
+            ui.selectable_value(&mut self.page, Page::Files, "Files");
             ui.selectable_value(&mut self.page, Page::Settings, "Settings");
         });
         ui.separator();
         match self.page {
             Page::Sessions => self.sessions(ui, profiles),
+            Page::Files => None,
             Page::Settings => {
                 egui::ScrollArea::vertical().show(ui, |ui| settings_page(ui, settings, files));
                 None
@@ -241,6 +245,21 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) {
         });
     ui.checkbox(&mut s.side_pane_open, "Open the side pane at start");
     ui.checkbox(&mut s.confirm_close, "Ask before closing connected tabs");
+
+    ui.add_space(8.0);
+    ui.heading("Files");
+    ui.label("Download folder");
+    ui.horizontal(|ui| {
+        let hint = s.download_dir().display().to_string();
+        ui.add(
+            egui::TextEdit::singleline(&mut s.download_dir)
+                .hint_text(hint)
+                .desired_width(180.0),
+        );
+        if ui.button("Default").clicked() {
+            s.download_dir.clear();
+        }
+    });
 
     ui.add_space(8.0);
     ui.heading("Security");
