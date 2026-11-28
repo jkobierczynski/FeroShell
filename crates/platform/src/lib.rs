@@ -4,16 +4,21 @@
 //! Per-OS implementations of the `fero-core` traits for FeroShell.
 //!
 //! - [`TcpConnector`]: plain TCP to the SSH server
-//! - [`FileStorage`]: `known_hosts` in an OpenSSH-format file
+//! - [`FileStorage`]: `known_hosts` (shared with OpenSSH) and the saved
+//!   session profiles, in files
 //! - [`SystemAgent`]: `SSH_AUTH_SOCK` on Unix, the OpenSSH named pipe on Windows
-//! - [`default_known_hosts`] gives `~/.ssh/known_hosts` (`%USERPROFILE%\.ssh` on Windows)
-//!
-//! OS keychains and XDG / `%APPDATA%` / `~/Library` locations follow in phase 3.
+//! - [`Keychain`]: the OS keychain (Windows Credential Manager, macOS
+//!   Keychain, Secret Service on Linux) for remembered key passphrases
+//! - [`Paths`]: where FeroShell keeps its files on each OS
+
+mod keychain;
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use fero_core::traits::{AgentConnector, BoxFuture, BoxedStream, Connector, Storage, StorageKey};
+
+pub use keychain::Keychain;
 
 /// Name of the operating system this build targets.
 #[must_use]
@@ -25,6 +30,10 @@ pub fn os_name() -> &'static str {
 #[must_use]
 pub fn home_dir() -> Option<PathBuf> {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env_path(var)
+}
+
+fn env_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -34,6 +43,118 @@ pub fn home_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn default_known_hosts() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".ssh").join("known_hosts"))
+}
+
+/// The login name of the current user (`USER` / `USERNAME`), if known.
+#[must_use]
+pub fn user_name() -> Option<String> {
+    let var = if cfg!(windows) { "USERNAME" } else { "USER" };
+    std::env::var(var).ok().filter(|u| !u.is_empty())
+}
+
+/// Expand a leading `~` (as typed by the user, for example in a key path)
+/// to the home directory.
+#[must_use]
+pub fn expand_home(path: &str) -> PathBuf {
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+        .or((path == "~").then_some(""));
+    match (rest, home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// Where FeroShell keeps its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    /// FeroShell's own directory: `$XDG_CONFIG_HOME/feroshell` (or
+    /// `~/.config/feroshell`) on Linux, `~/Library/Application
+    /// Support/FeroShell` on macOS, `%APPDATA%\FeroShell` on Windows.
+    /// `FEROSHELL_CONFIG_DIR` overrides it.
+    pub config_dir: PathBuf,
+    /// `known_hosts`, shared with OpenSSH (`~/.ssh/known_hosts`).
+    /// `FEROSHELL_KNOWN_HOSTS` overrides it (used by tests).
+    pub known_hosts: PathBuf,
+}
+
+impl Paths {
+    /// The standard locations for this OS, or `None` if the home directory
+    /// is unknown.
+    #[must_use]
+    pub fn standard() -> Option<Self> {
+        let home = home_dir()?;
+        let config_dir = env_path("FEROSHELL_CONFIG_DIR").unwrap_or_else(|| {
+            if cfg!(windows) {
+                env_path("APPDATA")
+                    .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+                    .join("FeroShell")
+            } else if cfg!(target_os = "macos") {
+                home.join("Library")
+                    .join("Application Support")
+                    .join("FeroShell")
+            } else {
+                env_path("XDG_CONFIG_HOME")
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("feroshell")
+            }
+        });
+        Some(Self {
+            config_dir,
+            known_hosts: env_path("FEROSHELL_KNOWN_HOSTS")
+                .unwrap_or_else(|| home.join(".ssh").join("known_hosts")),
+        })
+    }
+
+    /// The saved session profiles.
+    #[must_use]
+    pub fn profiles(&self) -> PathBuf {
+        self.config_dir.join("profiles.toml")
+    }
+
+    /// The application settings.
+    #[must_use]
+    pub fn settings(&self) -> PathBuf {
+        self.config_dir.join("settings.toml")
+    }
+
+    /// A [`FileStorage`] for these paths.
+    #[must_use]
+    pub fn storage(&self) -> FileStorage {
+        FileStorage::new(&self.known_hosts).with_profiles(self.profiles())
+    }
+}
+
+/// Read a whole file; `Ok(None)` if it does not exist.
+///
+/// # Errors
+/// Any other I/O error.
+pub fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(d) => Ok(Some(d)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replace a file atomically: write a temporary file next to it, then rename
+/// it over the original. Creates missing parent directories.
+///
+/// # Errors
+/// Any I/O error; the original file is then unchanged.
+pub fn write_file_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".feroshell-tmp");
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Connects with TCP (`TCP_NODELAY` on).
@@ -50,20 +171,30 @@ impl Connector for TcpConnector {
     }
 }
 
-/// Stores `known_hosts` in one file. Writes go to a temporary file that is
-/// then renamed over the original.
+/// Stores `known_hosts` and (optionally) the session profiles in files.
+/// Writes are atomic (temporary file, then rename).
 #[derive(Debug, Clone)]
 pub struct FileStorage {
     known_hosts: PathBuf,
+    profiles: Option<PathBuf>,
 }
 
 impl FileStorage {
-    /// Use `known_hosts` as the `known_hosts` file.
+    /// Use `known_hosts` as the `known_hosts` file. Profiles are not stored
+    /// unless [`with_profiles`](Self::with_profiles) is used.
     #[must_use]
     pub fn new(known_hosts: impl Into<PathBuf>) -> Self {
         Self {
             known_hosts: known_hosts.into(),
+            profiles: None,
         }
+    }
+
+    /// Store profiles in `path`.
+    #[must_use]
+    pub fn with_profiles(mut self, path: impl Into<PathBuf>) -> Self {
+        self.profiles = Some(path.into());
+        self
     }
 
     /// The `known_hosts` path.
@@ -71,31 +202,28 @@ impl FileStorage {
     pub fn known_hosts_path(&self) -> &Path {
         &self.known_hosts
     }
+
+    fn path(&self, key: &StorageKey) -> Option<&Path> {
+        match key {
+            StorageKey::KnownHosts => Some(&self.known_hosts),
+            StorageKey::Profiles => self.profiles.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 impl Storage for FileStorage {
     fn read(&self, key: &StorageKey) -> io::Result<Option<Vec<u8>>> {
-        match key {
-            StorageKey::KnownHosts => match std::fs::read(&self.known_hosts) {
-                Ok(d) => Ok(Some(d)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            },
-            _ => Ok(None),
+        match self.path(key) {
+            Some(p) => read_file(p),
+            None => Ok(None),
         }
     }
 
     fn write(&self, key: &StorageKey, data: &[u8]) -> io::Result<()> {
-        match key {
-            StorageKey::KnownHosts => {
-                if let Some(dir) = self.known_hosts.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                let tmp = self.known_hosts.with_extension("feroshell-tmp");
-                std::fs::write(&tmp, data)?;
-                std::fs::rename(&tmp, &self.known_hosts)
-            }
-            _ => Err(io::Error::other("unsupported storage key")),
+        match self.path(key) {
+            Some(p) => write_file_atomic(p, data),
+            None => Err(io::Error::other("unsupported storage key")),
         }
     }
 }
@@ -129,6 +257,10 @@ impl AgentConnector for SystemAgent {
 mod tests {
     use super::*;
 
+    fn temp(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("feroshell-test-{tag}-{}", std::process::id()))
+    }
+
     #[test]
     fn os_name_is_supported() {
         assert!(matches!(os_name(), "linux" | "macos" | "windows"));
@@ -136,15 +268,49 @@ mod tests {
 
     #[test]
     fn file_storage_round_trip() {
-        let dir = std::env::temp_dir().join(format!("feroshell-test-{}", std::process::id()));
-        let path = dir.join("sub").join("known_hosts");
-        let s = FileStorage::new(&path);
+        let dir = temp("storage");
+        let s = FileStorage::new(dir.join("sub").join("known_hosts"));
         assert_eq!(s.read(&StorageKey::KnownHosts).unwrap(), None);
         s.write(&StorageKey::KnownHosts, b"line\n").unwrap();
         assert_eq!(
             s.read(&StorageKey::KnownHosts).unwrap().as_deref(),
             Some(&b"line\n"[..])
         );
+        // Profiles are refused until a path is configured.
+        assert!(s.write(&StorageKey::Profiles, b"x").is_err());
+        let s = s.with_profiles(dir.join("profiles.toml"));
+        s.write(&StorageKey::Profiles, b"a").unwrap();
+        s.write(&StorageKey::Profiles, b"b").unwrap();
+        assert_eq!(
+            s.read(&StorageKey::Profiles).unwrap().as_deref(),
+            Some(&b"b"[..])
+        );
+        // No temporary files are left behind.
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn home_expansion() {
+        let home = home_dir().unwrap();
+        assert_eq!(expand_home("~/.ssh/id"), home.join(".ssh/id"));
+        assert_eq!(expand_home("~"), home);
+        assert_eq!(expand_home("/abs/~x"), PathBuf::from("/abs/~x"));
+        assert_eq!(expand_home("~other/x"), PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn standard_paths_are_absolute() {
+        let p = Paths::standard().unwrap();
+        assert!(p.config_dir.is_absolute(), "{p:?}");
+        assert!(
+            p.known_hosts
+                .ends_with(Path::new(".ssh").join("known_hosts"))
+        );
+        assert_eq!(p.profiles().file_name().unwrap(), "profiles.toml");
     }
 }

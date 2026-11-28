@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- FeroShell icon: a terminal prompt on a dark, forged-iron tile.
+     Solid colours only, so every SVG renderer draws it the same. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <rect x="24" y="24" width="464" height="464" rx="96" fill="#202227" stroke="#3c3f47" stroke-width="8"/>
+  <rect x="40" y="40" width="432" height="216" rx="80" fill="#26282e"/>
+  <polyline points="128,176 224,256 128,336" fill="none" stroke="#f0953a"
+            stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="256" y1="344" x2="384" y2="344" stroke="#f0953a" stroke-width="44" stroke-linecap="round"/>
+</svg>

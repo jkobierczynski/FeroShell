@@ -11,6 +11,20 @@ publish = false
 [dependencies]
 fero-core.workspace = true
 tokio = { workspace = true, features = ["net"] }
+zeroize = "1"
+# OS keychain (remembered key passphrases). keyring-core is the API; each OS
+# gets one native store. All pure Rust; no C build.
+keyring-core = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", default-features = false, features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# async-io runtime: zbus already uses it in egui's tree (AccessKit).
+zbus-secret-service-keyring-store = { version = "1", features = ["rt-async-io-crypto-rust"] }
 
 [lints]
 workspace = true

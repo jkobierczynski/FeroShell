@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Jurgen Kobierczynski
 
-//! Keyboard and paste encoding (xterm conventions).
+//! Keyboard, paste and mouse encoding (xterm conventions).
 //!
-//! Each toolkit maps its own key events to [`Key`] + [`Mods`]; the bytes sent
-//! to the server are produced here, so both prototypes behave identically.
+//! The UI maps its own key and pointer events to [`Key`] / [`MouseButton`]
+//! plus [`Mods`]; the bytes sent to the server are produced here.
 
 use fero_core::term::alacritty_terminal::term::TermMode;
 
@@ -166,6 +166,99 @@ pub fn encode_paste(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
+/// A mouse button or wheel direction, for mouse reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+    WheelUp,
+    WheelDown,
+    /// Motion with no button held (any-event tracking only).
+    None,
+}
+
+/// What happened to the button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum MouseAction {
+    Press,
+    Release,
+    /// The pointer moved to another cell.
+    Motion,
+}
+
+/// `true` if the application asked for any kind of mouse reporting.
+#[must_use]
+pub fn mouse_reporting(mode: TermMode) -> bool {
+    mode.intersects(TermMode::MOUSE_MODE)
+}
+
+/// Bytes reporting a mouse event at the 0-based cell `col`/`row`, or `None`
+/// if the current mode does not want this event.
+#[must_use]
+pub fn encode_mouse(
+    button: MouseButton,
+    action: MouseAction,
+    col: usize,
+    row: usize,
+    mods: Mods,
+    mode: TermMode,
+) -> Option<Vec<u8>> {
+    if !mouse_reporting(mode) {
+        return None;
+    }
+    if action == MouseAction::Motion {
+        let wanted = if button == MouseButton::None {
+            mode.contains(TermMode::MOUSE_MOTION)
+        } else {
+            mode.intersects(TermMode::MOUSE_MOTION | TermMode::MOUSE_DRAG)
+        };
+        if !wanted {
+            return None;
+        }
+    }
+    let sgr = mode.contains(TermMode::SGR_MOUSE);
+    let base: u8 = match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        MouseButton::None => 3,
+        MouseButton::WheelUp => 64,
+        MouseButton::WheelDown => 65,
+    };
+    if matches!(button, MouseButton::WheelUp | MouseButton::WheelDown)
+        && action != MouseAction::Press
+    {
+        return None;
+    }
+    // Without SGR, a release is reported as button 3 (which one is unknown).
+    let mut code = if action == MouseAction::Release && !sgr {
+        3
+    } else {
+        base
+    };
+    if action == MouseAction::Motion {
+        code += 32;
+    }
+    code += 4 * u8::from(mods.shift) + 8 * u8::from(mods.alt) + 16 * u8::from(mods.ctrl);
+    if sgr {
+        let end = if action == MouseAction::Release {
+            'm'
+        } else {
+            'M'
+        };
+        Some(format!("\x1b[<{code};{};{}{end}", col + 1, row + 1).into_bytes())
+    } else {
+        // X10/normal encoding: one byte per value, offset by 32; positions
+        // beyond 223 cannot be reported.
+        let c = u8::try_from(col + 1 + 32).ok()?;
+        let r = u8::try_from(row + 1 + 32).ok()?;
+        Some(vec![0x1b, b'[', b'M', code + 32, c, r])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +323,55 @@ mod tests {
         let p = encode_paste("a\x1b[201~b\nc", TermMode::BRACKETED_PASTE);
         assert_eq!(p, b"\x1b[200~a[201~b\rc\x1b[201~");
         assert_eq!(encode_paste("x\r\ny", TermMode::empty()), b"x\ry");
+    }
+
+    #[test]
+    fn mouse_reporting_modes() {
+        let none = TermMode::empty();
+        let m = Mods::default();
+        assert_eq!(
+            encode_mouse(MouseButton::Left, MouseAction::Press, 0, 0, m, none),
+            None
+        );
+        let click = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            encode_mouse(MouseButton::Left, MouseAction::Press, 4, 2, m, click).unwrap(),
+            b"\x1b[M\x20\x25\x23"
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::Left, MouseAction::Release, 4, 2, m, click).unwrap(),
+            b"\x1b[M\x23\x25\x23"
+        );
+        // Motion only with drag/motion tracking.
+        assert_eq!(
+            encode_mouse(MouseButton::Left, MouseAction::Motion, 1, 1, m, click),
+            None
+        );
+        let sgr = TermMode::MOUSE_DRAG | TermMode::SGR_MOUSE;
+        assert_eq!(
+            encode_mouse(MouseButton::Left, MouseAction::Motion, 9, 4, m, sgr).unwrap(),
+            b"\x1b[<32;10;5M"
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::None, MouseAction::Motion, 9, 4, m, sgr),
+            None
+        );
+        assert_eq!(
+            encode_mouse(MouseButton::Right, MouseAction::Release, 0, 0, m, sgr).unwrap(),
+            b"\x1b[<2;1;1m"
+        );
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            encode_mouse(MouseButton::WheelUp, MouseAction::Press, 0, 0, ctrl, sgr).unwrap(),
+            b"\x1b[<80;1;1M"
+        );
+        // Out of range for the old encoding.
+        assert_eq!(
+            encode_mouse(MouseButton::Left, MouseAction::Press, 300, 0, m, click),
+            None
+        );
     }
 }

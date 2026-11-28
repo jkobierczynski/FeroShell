@@ -1,24 +1,18 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/app",
-    "crates/platform",
-    "crates/spike-common",
-    "crates/spike-egui",
-]
+members = ["crates/app", "crates/platform"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
-# Pinned to a reviewed fero-core commit (main after phase 1).
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "e6bca2cf606fb87d8e3d7462902a04bcc4491a26" }
+# Pinned to a reviewed fero-core commit (main after config/secrets, PR #6).
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "6dc05e3ce4aaee782fdc0fb43a8decbc8d074bcf" }
 feroshell-platform = { path = "crates/platform" }
-feroshell-spike-common = { path = "crates/spike-common" }
 tokio = { version = "1", default-features = false }
 
 [workspace.lints.rust]

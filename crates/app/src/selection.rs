@@ -117,6 +117,88 @@ impl Selection {
     }
 }
 
+/// Characters that end a word for double-click selection (besides blanks).
+const WORD_DELIMITERS: &str = "\"'`()[]{}<>|;,";
+
+fn cell_char(terminal: &Terminal, p: GridPoint) -> char {
+    let grid = terminal.term().grid();
+    if p.col >= grid.columns() {
+        return ' ';
+    }
+    grid[Line(p.line)][Column(p.col)].c
+}
+
+fn is_word(c: char) -> bool {
+    !c.is_whitespace() && c != '\0' && !WORD_DELIMITERS.contains(c)
+}
+
+impl Selection {
+    /// The word around `p` (double-click). A blank cell selects just itself.
+    #[must_use]
+    pub fn word_at(terminal: &Terminal, p: GridPoint) -> Self {
+        let cols = terminal.term().grid().columns();
+        if !is_word(cell_char(terminal, p)) {
+            return Self { anchor: p, head: p };
+        }
+        let (mut a, mut b) = (p, p);
+        while a.col > 0
+            && is_word(cell_char(
+                terminal,
+                GridPoint {
+                    col: a.col - 1,
+                    ..a
+                },
+            ))
+        {
+            a.col -= 1;
+        }
+        while b.col + 1 < cols
+            && is_word(cell_char(
+                terminal,
+                GridPoint {
+                    col: b.col + 1,
+                    ..b
+                },
+            ))
+        {
+            b.col += 1;
+        }
+        Self { anchor: a, head: b }
+    }
+
+    /// The whole line `p` is on (triple-click).
+    #[must_use]
+    pub fn line_at(terminal: &Terminal, p: GridPoint) -> Self {
+        let cols = terminal.term().grid().columns();
+        Self {
+            anchor: GridPoint {
+                line: p.line,
+                col: 0,
+            },
+            head: GridPoint {
+                line: p.line,
+                col: cols.saturating_sub(1),
+            },
+        }
+    }
+
+    /// Everything: scrollback and screen.
+    #[must_use]
+    pub fn all(terminal: &Terminal) -> Self {
+        let grid = terminal.term().grid();
+        Self {
+            anchor: GridPoint {
+                line: -i32::try_from(grid.history_size()).unwrap_or(0),
+                col: 0,
+            },
+            head: GridPoint {
+                line: i32::try_from(grid.screen_lines()).unwrap_or(1) - 1,
+                col: grid.columns().saturating_sub(1),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +228,21 @@ mod tests {
             GridPoint::from_viewport(2, 5, 10),
             GridPoint { line: -8, col: 5 }
         );
+    }
+
+    #[test]
+    fn word_and_line_selection() {
+        let mut t = Terminal::new(30, 3, TerminalSettings::default());
+        t.advance(b"ls -l /etc/hosts (x)");
+        let at = |col| GridPoint { line: 0, col };
+        assert_eq!(Selection::word_at(&t, at(8)).text(&t), "/etc/hosts");
+        assert_eq!(Selection::word_at(&t, at(0)).text(&t), "ls");
+        assert_eq!(Selection::word_at(&t, at(18)).text(&t), "x");
+        assert!(Selection::word_at(&t, at(2)).is_empty());
+        assert_eq!(
+            Selection::line_at(&t, at(5)).text(&t),
+            "ls -l /etc/hosts (x)"
+        );
+        assert_eq!(Selection::all(&t).text(&t), "ls -l /etc/hosts (x)\n\n");
     }
 }

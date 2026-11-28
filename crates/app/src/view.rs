@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! Drawing one terminal and turning keyboard and mouse events into bytes
+//! for the session.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Event, FontId, Key as EKey, Modifiers, Pos2, Rect, Sense,
+    Stroke, StrokeKind, Vec2, text::LayoutJob, text::TextFormat,
+};
+
+use crate::input::{
+    Key, Mods, MouseAction, MouseButton, encode_key, encode_mouse, encode_paste, encode_text,
+    mouse_reporting,
+};
+use crate::render::{CURSOR, CursorKind, Frame, Rgb, TermMode, snapshot};
+use crate::selection::{GridPoint, Selection};
+use crate::session::SessionHandle;
+
+fn color(c: Rgb) -> Color32 {
+    Color32::from_rgb(c.0, c.1, c.2)
+}
+
+/// What the view asks the app to do after a frame.
+#[derive(Debug, Default)]
+pub struct ViewOutput {
+    /// Put this text on the clipboard.
+    pub copy: Option<String>,
+}
+
+/// Per-tab view state: selection, scrolling and mouse tracking.
+#[derive(Debug, Default)]
+pub struct TerminalView {
+    selection: Option<Selection>,
+    dragging: bool,
+    scroll_acc: f32,
+    /// Button held while the application tracks the mouse.
+    reported_button: Option<MouseButton>,
+    last_cell: Option<(usize, usize)>,
+    /// Ctrl+Shift+V was pressed; the next `Event::Paste` is a real paste.
+    paste_requested: bool,
+    clicks: Option<(Instant, GridPoint, u8)>,
+}
+
+/// Cell size in points. The width is the font's exact advance (runs are laid
+/// out by egui, so a rounded width would drift along a line); the height is
+/// snapped to whole physical pixels.
+#[must_use]
+pub fn cell_size(ctx: &egui::Context, font: &FontId) -> Vec2 {
+    let ppp = ctx.pixels_per_point();
+    let (w, h) = ctx.fonts_mut(|f| (f.glyph_width(font, 'M'), f.row_height(font)));
+    Vec2::new(w, (h * ppp).ceil() / ppp)
+}
+
+/// Grid size that fits `area`.
+#[must_use]
+pub fn grid_size(area: Rect, cell: Vec2) -> (u16, u16) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    (
+        (area.width() / cell.x).floor().clamp(2.0, 1000.0) as u16,
+        (area.height() / cell.y).floor().clamp(1.0, 1000.0) as u16,
+    )
+}
+
+/// The shortcut modifiers for app commands: Cmd on macOS, Ctrl+Shift
+/// elsewhere (plain Ctrl combinations belong to the shell).
+#[must_use]
+pub fn app_mods() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::MAC_CMD
+    } else {
+        Modifiers::CTRL | Modifiers::SHIFT
+    }
+}
+
+impl TerminalView {
+    /// Forget the selection (for example after a reconnect).
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Request a clipboard paste into this terminal (menu, Ctrl+Shift+V).
+    pub fn request_paste(&mut self, ctx: &egui::Context) {
+        self.paste_requested = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+
+    /// The selected text, if any.
+    #[must_use]
+    pub fn selected_text(&self, session: &SessionHandle) -> Option<String> {
+        let sel = self.selection.as_ref()?;
+        let text = sel.text(&session.terminal());
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Select everything (scrollback and screen).
+    pub fn select_all(&mut self, session: &SessionHandle) {
+        self.selection = Some(Selection::all(&session.terminal()));
+    }
+
+    /// Draw the terminal into `area` and resize the session to fit. With
+    /// `keyboard` set (no dialog or text field wants the keys) the terminal
+    /// takes the keyboard focus and handles key input.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        session: &SessionHandle,
+        font: &FontId,
+        keyboard: bool,
+        copy_on_select: bool,
+    ) -> ViewOutput {
+        let ctx = ui.ctx().clone();
+        let mut out = ViewOutput::default();
+        let response = ui.allocate_rect(area, Sense::click_and_drag());
+        // The terminal is a focusable widget that keeps Tab, the arrows and
+        // Escape: otherwise egui would use them to move focus between
+        // buttons. It takes the focus back unless a text field or dialog
+        // has it (`keyboard` is false then), or when clicked.
+        if response.clicked() || response.drag_started() {
+            response.request_focus();
+        }
+        let keyboard = keyboard || response.has_focus();
+        if keyboard {
+            response.request_focus();
+            ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
+        }
+        let cell = cell_size(&ctx, font);
+        let (cols, rows) = grid_size(area, cell);
+        let ppp = ctx.pixels_per_point();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        session.resize(
+            cols,
+            rows,
+            (f32::from(cols) * cell.x * ppp) as u32,
+            (f32::from(rows) * cell.y * ppp) as u32,
+        );
+        let focused = keyboard && ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let frame = snapshot(&session.terminal(), self.selection.as_ref(), focused);
+        paint(ui.painter(), &frame, area, cell, font);
+
+        if keyboard {
+            if let Some(c) = frame.cursor {
+                #[allow(clippy::cast_precision_loss)]
+                let r = Rect::from_min_size(
+                    area.min + Vec2::new(c.col as f32 * cell.x, c.row as f32 * cell.y),
+                    cell,
+                );
+                ctx.output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Terminal,
+                        rect: area,
+                        cursor_rect: r,
+                        should_interrupt_composition: false,
+                    });
+                });
+            }
+            self.keyboard(&ctx, session, &frame, &mut out);
+        }
+        self.pointer(&ctx, session, &frame, area, cell, copy_on_select, &mut out);
+        self.context_menu(&response, session, &mut out);
+        if response.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::Text);
+        }
+        out
+    }
+
+    fn keyboard(
+        &mut self,
+        ctx: &egui::Context,
+        session: &SessionHandle,
+        frame: &Frame,
+        out: &mut ViewOutput,
+    ) {
+        let mode = frame.mode;
+        let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let mut bytes = Vec::new();
+        let mac = cfg!(target_os = "macos");
+        for ev in events {
+            match ev {
+                Event::Text(t) => {
+                    // Ctrl or Alt combinations are handled as keys; Ctrl+Alt
+                    // is AltGr on Windows and produces real text.
+                    if mods.ctrl == mods.alt && !mods.mac_cmd {
+                        bytes.extend(encode_text(&t, false));
+                    }
+                }
+                Event::Ime(egui::ImeEvent::Commit(t)) => bytes.extend(encode_text(&t, false)),
+                Event::Paste(t) => {
+                    // egui turns plain Ctrl+V into Paste; the shell wants ^V
+                    // (literal next). Ctrl+Shift+V, Shift+Insert and the
+                    // menu are real pastes.
+                    if !mac && !self.paste_requested && mods.ctrl && !mods.shift {
+                        bytes.push(0x16);
+                    } else {
+                        bytes.extend(encode_paste(&t, mode));
+                    }
+                    self.paste_requested = false;
+                }
+                Event::Copy => {
+                    if mac {
+                        out.copy = self.selected_text(session);
+                    } else {
+                        // Ctrl+C: egui turns it into Copy; the shell wants ^C.
+                        bytes.push(0x03);
+                    }
+                }
+                Event::Cut if !mac => bytes.push(0x18),
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if modifiers.shift && key == EKey::PageUp {
+                        session
+                            .terminal()
+                            .scroll(i32::try_from(frame.rows).unwrap_or(1));
+                    } else if modifiers.shift && key == EKey::PageDown {
+                        session
+                            .terminal()
+                            .scroll(-i32::try_from(frame.rows).unwrap_or(1));
+                    } else if modifiers.shift
+                        && key == EKey::Home
+                        && !mode.contains(TermMode::ALT_SCREEN)
+                    {
+                        session.terminal().scroll(i32::MAX / 2);
+                    } else if modifiers.shift
+                        && key == EKey::End
+                        && !mode.contains(TermMode::ALT_SCREEN)
+                    {
+                        session.terminal().scroll_to_bottom();
+                    } else if let Some(k) = map_key(key, modifiers) {
+                        let m = Mods {
+                            shift: modifiers.shift,
+                            ctrl: modifiers.ctrl,
+                            alt: modifiers.alt,
+                        };
+                        if let Some(b) = encode_key(k, m, mode) {
+                            bytes.extend(b);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !bytes.is_empty() {
+            self.selection = None;
+            session.send(bytes);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn pointer(
+        &mut self,
+        ctx: &egui::Context,
+        session: &SessionHandle,
+        frame: &Frame,
+        area: Rect,
+        cell: Vec2,
+        copy_on_select: bool,
+        out: &mut ViewOutput,
+    ) {
+        let mode = frame.mode;
+        let to_cell = |pos: Pos2| {
+            let rel = pos - area.min;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            (
+                ((rel.x / cell.x).max(0.0) as usize).min(frame.cols.saturating_sub(1)),
+                ((rel.y / cell.y).max(0.0) as usize).min(frame.rows.saturating_sub(1)),
+            )
+        };
+        let to_grid = |pos: Pos2| {
+            let (col, row) = to_cell(pos);
+            GridPoint::from_viewport(row, col, frame.display_offset)
+        };
+        let (events, mods, hovered) = ctx.input(|i| {
+            (
+                i.events.clone(),
+                i.modifiers,
+                i.pointer.hover_pos().is_some_and(|p| area.contains(p)),
+            )
+        });
+        let m = Mods {
+            shift: false,
+            ctrl: mods.ctrl,
+            alt: mods.alt,
+        };
+        // Shift bypasses mouse reporting, so text can still be selected.
+        let report = mouse_reporting(mode) && !mods.shift && frame.display_offset == 0;
+        let mut bytes = Vec::new();
+        for ev in events {
+            match ev {
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    let b = match button {
+                        egui::PointerButton::Primary => MouseButton::Left,
+                        egui::PointerButton::Middle => MouseButton::Middle,
+                        egui::PointerButton::Secondary => MouseButton::Right,
+                        _ => continue,
+                    };
+                    if report && (area.contains(pos) || self.reported_button.is_some()) {
+                        let (col, row) = to_cell(pos);
+                        let action = if pressed {
+                            self.reported_button = Some(b);
+                            MouseAction::Press
+                        } else {
+                            self.reported_button = None;
+                            MouseAction::Release
+                        };
+                        bytes
+                            .extend(encode_mouse(b, action, col, row, m, mode).unwrap_or_default());
+                        self.last_cell = Some((col, row));
+                        continue;
+                    }
+                    if b != MouseButton::Left {
+                        continue;
+                    }
+                    if pressed && area.contains(pos) {
+                        let p = to_grid(pos);
+                        let count = match self.clicks {
+                            Some((t, q, n))
+                                if q == p && t.elapsed() < Duration::from_millis(400) =>
+                            {
+                                n % 3 + 1
+                            }
+                            _ => 1,
+                        };
+                        self.clicks = Some((Instant::now(), p, count));
+                        let term = session.terminal();
+                        self.selection = Some(match count {
+                            2 => Selection::word_at(&term, p),
+                            3 => Selection::line_at(&term, p),
+                            _ => Selection::new(p),
+                        });
+                        drop(term);
+                        self.dragging = count == 1;
+                        if count > 1 && copy_on_select {
+                            out.copy = self.selected_text(session);
+                        }
+                    } else if !pressed && self.dragging {
+                        if let Some(s) = &mut self.selection {
+                            s.head = to_grid(pos);
+                        }
+                        self.dragging = false;
+                        if copy_on_select {
+                            out.copy = self.selected_text(session);
+                        }
+                    }
+                }
+                Event::PointerMoved(pos) => {
+                    if report && (area.contains(pos) || self.reported_button.is_some()) {
+                        let cellpos = to_cell(pos);
+                        if self.last_cell != Some(cellpos) {
+                            self.last_cell = Some(cellpos);
+                            let b = self.reported_button.unwrap_or(MouseButton::None);
+                            bytes.extend(
+                                encode_mouse(b, MouseAction::Motion, cellpos.0, cellpos.1, m, mode)
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    } else if self.dragging
+                        && let Some(s) = &mut self.selection
+                    {
+                        s.head = to_grid(pos);
+                    }
+                }
+                Event::MouseWheel { unit, delta, .. } if hovered => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let lines = match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y * frame.rows as f32,
+                        egui::MouseWheelUnit::Point => delta.y / cell.y,
+                    };
+                    self.scroll_acc += lines;
+                }
+                _ => {}
+            }
+        }
+        let whole = self.scroll_acc.trunc();
+        if whole != 0.0 {
+            self.scroll_acc -= whole;
+            #[allow(clippy::cast_possible_truncation)]
+            let n = whole as i32;
+            let pos = ctx.input(|i| i.pointer.hover_pos()).unwrap_or(area.min);
+            let (col, row) = to_cell(pos);
+            if report {
+                let b = if n > 0 {
+                    MouseButton::WheelUp
+                } else {
+                    MouseButton::WheelDown
+                };
+                for _ in 0..n.unsigned_abs() {
+                    bytes.extend(
+                        encode_mouse(b, MouseAction::Press, col, row, m, mode).unwrap_or_default(),
+                    );
+                }
+            } else if mode.contains(TermMode::ALT_SCREEN) {
+                // Alternate scroll: the wheel moves through less/vim/htop.
+                let k = if n > 0 { Key::Up } else { Key::Down };
+                for _ in 0..n.unsigned_abs() * 3 {
+                    bytes.extend(encode_key(k, Mods::default(), mode).unwrap_or_default());
+                }
+            } else {
+                session.terminal().scroll(n * 3);
+            }
+        }
+        if !bytes.is_empty() {
+            session.send(bytes);
+        }
+    }
+
+    fn context_menu(
+        &mut self,
+        response: &egui::Response,
+        session: &SessionHandle,
+        out: &mut ViewOutput,
+    ) {
+        // With mouse reporting on, the right button belongs to the
+        // application unless Shift is held.
+        let reporting = mouse_reporting(session.terminal().term().mode().to_owned())
+            && !response.ctx.input(|i| i.modifiers.shift);
+        if reporting {
+            return;
+        }
+        response.context_menu(|ui| {
+            let has_selection = self.selection.as_ref().is_some_and(|s| !s.is_empty());
+            if ui
+                .add_enabled(has_selection, egui::Button::new("Copy"))
+                .clicked()
+            {
+                out.copy = self.selected_text(session);
+                ui.close();
+            }
+            if ui.button("Paste").clicked() {
+                self.request_paste(ui.ctx());
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Select all").clicked() {
+                self.select_all(session);
+                ui.close();
+            }
+        });
+    }
+}
+
+fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &FontId) {
+    painter.rect_filled(area, CornerRadius::ZERO, color(frame.background));
+    let ppp = painter.ctx().pixels_per_point();
+    for (row, runs) in frame.lines.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let y = area.min.y + row as f32 * cell.y;
+        for run in runs {
+            #[allow(clippy::cast_precision_loss)]
+            let x = area.min.x + run.col as f32 * cell.x;
+            #[allow(clippy::cast_precision_loss)]
+            let w = run.cols as f32 * cell.x;
+            if run.style.bg != frame.background {
+                painter.rect_filled(
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, cell.y)),
+                    CornerRadius::ZERO,
+                    color(run.style.bg),
+                );
+            }
+            if run.text.trim().is_empty() && !run.style.underline && !run.style.strike {
+                continue;
+            }
+            let fg = color(run.style.fg);
+            let line = |on: bool| {
+                if on {
+                    Stroke::new(1.0, fg)
+                } else {
+                    Stroke::NONE
+                }
+            };
+            let mut job = LayoutJob::default();
+            job.append(
+                &run.text,
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: fg,
+                    italics: run.style.italic,
+                    underline: line(run.style.underline),
+                    strikethrough: line(run.style.strike),
+                    ..Default::default()
+                },
+            );
+            let galley = painter.layout_job(job);
+            let pos = Pos2::new(x, y);
+            if run.style.bold {
+                // No bold face API in egui: draw twice, one pixel apart.
+                painter.galley(pos + Vec2::new(1.0 / ppp, 0.0), galley.clone(), fg);
+            }
+            painter.galley(pos, galley, fg);
+        }
+    }
+    if let Some(c) = frame.cursor {
+        #[allow(clippy::cast_precision_loss)]
+        let r = Rect::from_min_size(
+            Pos2::new(
+                area.min.x + c.col as f32 * cell.x,
+                area.min.y + c.row as f32 * cell.y,
+            ),
+            Vec2::new(c.cols as f32 * cell.x, cell.y),
+        );
+        let cc = color(CURSOR);
+        match c.kind {
+            CursorKind::Block => {
+                painter.rect_filled(r, CornerRadius::ZERO, cc.gamma_multiply(0.7));
+            }
+            CursorKind::Hollow => {
+                painter.rect_stroke(
+                    r,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, cc),
+                    StrokeKind::Inside,
+                );
+            }
+            CursorKind::Beam => {
+                painter.rect_filled(
+                    Rect::from_min_size(r.min, Vec2::new(2.0, r.height())),
+                    CornerRadius::ZERO,
+                    cc,
+                );
+            }
+            CursorKind::Underline => {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(r.min.x, r.max.y - 2.0), r.max),
+                    CornerRadius::ZERO,
+                    cc,
+                );
+            }
+        }
+    }
+    if frame.display_offset > 0 {
+        painter.text(
+            area.right_top() + Vec2::new(-8.0, 4.0),
+            Align2::RIGHT_TOP,
+            format!("scrollback {}/{}", frame.display_offset, frame.history),
+            FontId::proportional(12.0),
+            Color32::from_gray(160),
+        );
+    }
+}
+
+/// Map an egui key to a terminal key. Plain printable keys return `None`:
+/// they arrive as `Event::Text`. With Ctrl or Alt (but not both: AltGr) they
+/// become `Key::Char`.
+fn map_key(key: EKey, m: Modifiers) -> Option<Key> {
+    let k = match key {
+        EKey::Enter => Key::Enter,
+        EKey::Backspace => Key::Backspace,
+        EKey::Tab => Key::Tab,
+        EKey::Escape => Key::Escape,
+        EKey::ArrowUp => Key::Up,
+        EKey::ArrowDown => Key::Down,
+        EKey::ArrowLeft => Key::Left,
+        EKey::ArrowRight => Key::Right,
+        EKey::Home => Key::Home,
+        EKey::End => Key::End,
+        EKey::PageUp => Key::PageUp,
+        EKey::PageDown => Key::PageDown,
+        EKey::Insert => Key::Insert,
+        EKey::Delete => Key::Delete,
+        EKey::F1 => Key::F(1),
+        EKey::F2 => Key::F(2),
+        EKey::F3 => Key::F(3),
+        EKey::F4 => Key::F(4),
+        EKey::F5 => Key::F(5),
+        EKey::F6 => Key::F(6),
+        EKey::F7 => Key::F(7),
+        EKey::F8 => Key::F(8),
+        EKey::F9 => Key::F(9),
+        EKey::F10 => Key::F(10),
+        EKey::F11 => Key::F(11),
+        EKey::F12 => Key::F(12),
+        EKey::Space if m.ctrl != m.alt => Key::Char(' '),
+        k if m.ctrl != m.alt && !m.mac_cmd => {
+            let name = k.symbol_or_name();
+            let mut chars = name.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Key::Char(c.to_ascii_lowercase())
+        }
+        _ => return None,
+    };
+    Some(k)
+}

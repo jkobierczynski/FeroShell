@@ -1,11 +1,89 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Jurgen Kobierczynski
 
-//! FeroShell application entry point.
+//! FeroShell: a cross-platform SSH client.
 //!
-//! The UI toolkit is chosen in phase 2 (see `docs/PROJECT.md` §6).
+//! ```text
+//! feroshell                     start with the welcome screen
+//! feroshell NAME                connect to the saved session NAME
+//! feroshell [user@]host[:port]  connect with the SSH agent
+//! ```
 
-fn main() {
-    println!("FeroShell {}", env!("CARGO_PKG_VERSION"));
-    let _ = feroshell_platform::os_name();
+// No console window for the GUI build on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod dialogs;
+mod fonts;
+mod input;
+mod profiles;
+mod render;
+mod selection;
+mod session;
+mod settings;
+mod sidepane;
+mod view;
+
+use std::sync::Arc;
+
+use eframe::egui;
+
+const USAGE: &str = "usage: feroshell [SESSION-NAME | [user@]host[:port]]";
+
+/// The window icon (256×256 RGBA, generated from `assets/icon.svg`).
+const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-256.rgba");
+
+fn main() -> eframe::Result {
+    let mut destination = None;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("FeroShell {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            a if a.starts_with('-') => {
+                eprintln!("unknown option {a}\n{USAGE}");
+                std::process::exit(2);
+            }
+            a => destination = Some(a.to_owned()),
+        }
+    }
+    let Some(paths) = feroshell_platform::Paths::standard() else {
+        eprintln!("FeroShell: cannot find the home directory");
+        std::process::exit(1);
+    };
+    let settings = settings::SettingsFile::load(Some(paths.settings()));
+    let profiles = profiles::ProfileStore::load(Arc::new(paths.storage()));
+    let default_user = feroshell_platform::user_name().unwrap_or_else(|| "user".into());
+    let connect = destination.map(|d| app::resolve_destination(&d, &profiles.0, &default_user));
+    let [w, h] = settings.0.settings.window_size;
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("FeroShell")
+            .with_app_id("feroshell")
+            .with_inner_size([w, h])
+            .with_min_inner_size([360.0, 200.0])
+            .with_icon(egui::IconData {
+                rgba: ICON_RGBA.to_vec(),
+                width: 256,
+                height: 256,
+            }),
+        ..Default::default()
+    };
+    let startup = app::Startup {
+        paths,
+        settings,
+        profiles,
+        connect,
+    };
+    eframe::run_native(
+        "FeroShell",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, startup)) as Box<dyn eframe::App>)),
+    )
 }

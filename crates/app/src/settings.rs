@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! Application settings, stored as TOML in the config directory.
+//!
+//! Unknown keys are ignored and missing keys take their defaults, so the file
+//! can be edited by hand and survives upgrades.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// When the tab bar is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TabBar {
+    /// Only with two or more tabs (minimal chrome).
+    #[default]
+    Auto,
+    /// Always.
+    Always,
+}
+
+/// User settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Settings {
+    /// Monospace font family (a system font). Empty: the platform default.
+    pub font_family: String,
+    /// Font size in points.
+    pub font_size: f32,
+    /// Lines of scrollback per terminal.
+    pub scrollback_lines: usize,
+    /// Copy the selection to the clipboard as soon as the mouse is released.
+    pub copy_on_select: bool,
+    /// Let servers set the tab and window title (sanitised).
+    pub allow_title_change: bool,
+    /// Let servers write to the clipboard (OSC 52). Off by default: a server
+    /// could plant a command for you to paste.
+    pub allow_clipboard_write: bool,
+    /// Ask before closing a tab or quitting while connected.
+    pub confirm_close: bool,
+    /// Offer to remember key passphrases in the OS keychain.
+    pub offer_keychain: bool,
+    /// Tab bar visibility.
+    pub tab_bar: TabBar,
+    /// Side pane open at startup.
+    pub side_pane_open: bool,
+    /// Side pane width in points.
+    pub side_pane_width: f32,
+    /// Initial window size in points.
+    pub window_size: [f32; 2],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            font_family: String::new(),
+            font_size: 14.0,
+            scrollback_lines: 10_000,
+            copy_on_select: false,
+            allow_title_change: true,
+            allow_clipboard_write: false,
+            confirm_close: true,
+            offer_keychain: true,
+            tab_bar: TabBar::Auto,
+            side_pane_open: false,
+            side_pane_width: 260.0,
+            window_size: [1000.0, 640.0],
+        }
+    }
+}
+
+/// Font size limits.
+pub const FONT_SIZE_RANGE: std::ops::RangeInclusive<f32> = 6.0..=48.0;
+/// Scrollback limits.
+pub const SCROLLBACK_RANGE: std::ops::RangeInclusive<usize> = 0..=200_000;
+
+/// The platform's usual monospace font.
+#[must_use]
+pub fn default_font_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(windows) {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+impl Settings {
+    /// The font family to use.
+    #[must_use]
+    pub fn font_family(&self) -> &str {
+        if self.font_family.trim().is_empty() {
+            default_font_family()
+        } else {
+            self.font_family.trim()
+        }
+    }
+
+    /// Clamp values a hand-edited file could get wrong.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        let d = Self::default();
+        if !self.font_size.is_finite() {
+            self.font_size = d.font_size;
+        }
+        self.font_size = self
+            .font_size
+            .clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
+        self.scrollback_lines = self.scrollback_lines.min(*SCROLLBACK_RANGE.end());
+        if !self.side_pane_width.is_finite() {
+            self.side_pane_width = d.side_pane_width;
+        }
+        self.side_pane_width = self.side_pane_width.clamp(160.0, 800.0);
+        for (v, def) in self.window_size.iter_mut().zip(d.window_size) {
+            if !v.is_finite() {
+                *v = def;
+            }
+            *v = v.clamp(300.0, 10_000.0);
+        }
+        self
+    }
+}
+
+/// Settings plus the file they live in.
+#[derive(Debug)]
+pub struct SettingsFile {
+    path: Option<PathBuf>,
+    /// The settings.
+    pub settings: Settings,
+    saved: Settings,
+}
+
+impl SettingsFile {
+    /// Load from `path` (defaults if missing). A file that does not parse is
+    /// kept as `settings.toml.bad` and defaults are used, with a message.
+    #[must_use]
+    pub fn load(path: Option<PathBuf>) -> (Self, Option<String>) {
+        let mut warning = None;
+        let settings = match path.as_deref().map(feroshell_platform::read_file) {
+            Some(Ok(Some(data))) => match std::str::from_utf8(&data)
+                .map_err(|e| e.to_string())
+                .and_then(|t| toml::from_str::<Settings>(t).map_err(|e| e.to_string()))
+            {
+                Ok(s) => s.sanitized(),
+                Err(e) => {
+                    let p = path.as_deref().unwrap_or(Path::new(""));
+                    let _ = std::fs::rename(p, p.with_extension("toml.bad"));
+                    warning = Some(format!(
+                        "{} could not be read ({e}); using defaults. The old file was kept as settings.toml.bad.",
+                        p.display()
+                    ));
+                    Settings::default()
+                }
+            },
+            Some(Err(e)) => {
+                warning = Some(format!("cannot read settings: {e}"));
+                Settings::default()
+            }
+            Some(Ok(None)) | None => Settings::default(),
+        };
+        (
+            Self {
+                path,
+                saved: settings.clone(),
+                settings,
+            },
+            warning,
+        )
+    }
+
+    /// Write the file if the settings changed since the last save.
+    ///
+    /// # Errors
+    /// A message if writing failed.
+    pub fn save_if_changed(&mut self) -> Result<(), String> {
+        if self.settings == self.saved {
+            return Ok(());
+        }
+        self.saved = self.settings.clone();
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let text = toml::to_string_pretty(&self.settings).map_err(|e| e.to_string())?;
+        let text = format!("# FeroShell settings. Missing keys use their defaults.\n\n{text}");
+        feroshell_platform::write_file_atomic(path, text.as_bytes())
+            .map_err(|e| format!("cannot save {}: {e}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_secure() {
+        let s = Settings::default();
+        assert!(!s.allow_clipboard_write);
+        assert!(s.confirm_close);
+        assert_eq!(s.tab_bar, TabBar::Auto);
+        assert!(!s.side_pane_open);
+    }
+
+    #[test]
+    fn partial_and_bad_values() {
+        let s: Settings = toml::from_str("font_size = 1000.0\nunknown = 1\n").unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.font_size, 48.0);
+        assert_eq!(s.scrollback_lines, 10_000);
+        assert_eq!(s.font_family(), default_font_family());
+    }
+
+    #[test]
+    fn save_and_load() {
+        let dir = std::env::temp_dir().join(format!("feroshell-settings-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        let (mut f, w) = SettingsFile::load(Some(path.clone()));
+        assert!(w.is_none());
+        f.save_if_changed().unwrap();
+        assert!(!path.exists(), "unchanged settings are not written");
+        f.settings.font_size = 16.0;
+        f.settings.tab_bar = TabBar::Always;
+        f.save_if_changed().unwrap();
+        let (g, _) = SettingsFile::load(Some(path.clone()));
+        assert_eq!(g.settings, f.settings);
+
+        std::fs::write(&path, "font_size = [").unwrap();
+        let (h, w) = SettingsFile::load(Some(path.clone()));
+        assert!(w.unwrap().contains("could not be read"));
+        assert_eq!(h.settings, Settings::default());
+        assert!(dir.join("settings.toml.bad").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
