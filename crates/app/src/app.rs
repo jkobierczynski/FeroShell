@@ -26,7 +26,7 @@ use crate::reconnect::{Retry, Seen, Step};
 use crate::session::{Failure, SessionConfig, SessionHandle, Status, TmuxCmd};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
 use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
-use crate::splits::{Dir, Divider, Layout, MAX_PANES, Toward};
+use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview, drop_side};
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 use crate::view::TermIo;
@@ -106,6 +106,20 @@ enum Modal {
 /// Amber: a dropped connection, maybe coming back.
 const LOST: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x40);
 
+/// Points between the panes of a split tab.
+const DIVIDER_GAP: f32 = 6.0;
+
+/// How far a divider's grab zone reaches into the panes on each side.
+const DIVIDER_REACH: f32 = 6.0;
+
+/// Where a divider can be grabbed.
+fn grab_zone(d: &Divider) -> Rect {
+    d.rect.expand2(match d.dir {
+        Dir::Right => Vec2::new(DIVIDER_REACH, 0.0),
+        Dir::Down => Vec2::new(0.0, DIVIDER_REACH),
+    })
+}
+
 /// Red: input goes to more than one terminal.
 const BROADCAST: Color32 = Color32::from_rgb(0xd0, 0x40, 0x40);
 
@@ -169,6 +183,12 @@ enum Action {
     Broadcast(Scope),
     /// Leave a terminal out of broadcasts, or take it back.
     ToggleReceive(u64),
+    /// Move a pane somewhere else.
+    MovePane(u64, Drop),
+    /// Move all panes of a tab (by group) into another tab.
+    MoveTab(u64, Drop),
+    /// Give each pane of a tab (by group) a tab of its own.
+    Unsplit(u64),
     /// Show the active tab's port forwards in the side pane.
     ShowForwards,
 }
@@ -209,6 +229,36 @@ pub struct App {
     broadcast: Scope,
     /// A divider being dragged: the tab and the divider.
     dragging: Option<(u64, Divider)>,
+    /// A pane or tab being dragged somewhere else.
+    pane_drag: Option<DragSrc>,
+    /// Where the panes of the shown tab were drawn (drop targets).
+    pane_rects: Vec<(u64, Rect)>,
+    /// Where each tab's entry in the tab bar was drawn, by group.
+    tab_rects: Vec<(u64, Rect)>,
+    /// The tab bar (dropping a pane there gives it a new tab).
+    tab_bar_rect: Rect,
+}
+
+/// What is being dragged to a new place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragSrc {
+    /// One pane (by terminal id).
+    Pane(u64),
+    /// A whole tab of several panes (by group).
+    Tab(u64),
+}
+
+/// Where a dragged pane or tab goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drop {
+    /// Next to this pane, on that side (also in another tab).
+    Beside(u64, Side),
+    /// In this pane's place, which takes the dragged one's.
+    Swap(u64),
+    /// Into this tab (by group), beside its focused pane.
+    IntoTab(u64),
+    /// A tab of its own.
+    NewTab,
 }
 
 impl App {
@@ -258,6 +308,10 @@ impl App {
             layouts: HashMap::new(),
             broadcast: Scope::Off,
             dragging: None,
+            pane_drag: None,
+            pane_rects: Vec::new(),
+            tab_rects: Vec::new(),
+            tab_bar_rect: Rect::NOTHING,
         };
         for w in [settings_warning, profiles_warning].into_iter().flatten() {
             app.toast(w);
@@ -396,6 +450,265 @@ impl App {
             .map_or(self.tabs.len(), |i| i + 1);
         self.tabs.insert(at, tab);
         self.active = at;
+    }
+
+    /// The tabs other than `group`, as (group, title), in tab-bar order.
+    fn other_tabs(&self, group: u64) -> Vec<(u64, String)> {
+        let mut seen = HashSet::new();
+        self.tabs
+            .iter()
+            .filter(|t| t.group != group && seen.insert(t.group))
+            .map(|t| {
+                let rep = self
+                    .layouts
+                    .get(&t.group)
+                    .and_then(|l| self.tabs.iter().find(|x| x.id == l.focused))
+                    .unwrap_or(t);
+                let n = self.layouts.get(&t.group).map_or(1, Layout::len);
+                let title = if n > 1 {
+                    format!("{} +{}", rep.title(), n - 1)
+                } else {
+                    rep.title()
+                };
+                (t.group, title)
+            })
+            .collect()
+    }
+
+    /// Give the keyboard to terminal `id`.
+    fn focus(&mut self, id: u64) {
+        if let Some(i) = self.tab_index(id) {
+            self.active = i;
+        }
+    }
+
+    /// Put tab `id` after the last pane of `group` in the list (panes of
+    /// a tab stay together).
+    fn relocate(&mut self, id: u64, group: u64) {
+        let Some(i) = self.tab_index(id) else { return };
+        let mut tab = self.tabs.remove(i);
+        tab.group = group;
+        let at = self
+            .tabs
+            .iter()
+            .rposition(|t| t.group == group)
+            .map_or(self.tabs.len(), |p| p + 1);
+        self.tabs.insert(at, tab);
+    }
+
+    /// Move pane `id` (see [`Drop`]). It keeps its connection.
+    fn move_pane(&mut self, id: u64, drop: Drop) {
+        let Some(i) = self.tab_index(id) else { return };
+        let from = self.tabs[i].group;
+        let alone = self.layouts.get(&from).is_none_or(|l| l.len() <= 1);
+        let (to, target, side) = match drop {
+            Drop::Swap(other) => {
+                let Some(o) = self.tab_index(other) else {
+                    return;
+                };
+                let other_group = self.tabs[o].group;
+                if other_group == from {
+                    if let Some(l) = self.layouts.get_mut(&from) {
+                        l.swap(id, other);
+                    }
+                } else {
+                    if let Some(l) = self.layouts.get_mut(&from) {
+                        l.replace(id, other);
+                    }
+                    if let Some(l) = self.layouts.get_mut(&other_group) {
+                        l.replace(other, id);
+                    }
+                    self.relocate(id, other_group);
+                    self.relocate(other, from);
+                }
+                self.focus(id);
+                return;
+            }
+            Drop::NewTab => {
+                if alone {
+                    return;
+                }
+                if let Some(l) = self.layouts.get_mut(&from) {
+                    l.remove(id);
+                }
+                // A fresh group id (ids and groups share the counter).
+                let group = self.next_tab_id;
+                self.next_tab_id += 1;
+                self.layouts.insert(group, Layout::single(id));
+                self.relocate(id, group);
+                if let Some(t) = self.tab_index(id) {
+                    // Last in the list: the new tab is the last one.
+                    let tab = self.tabs.remove(t);
+                    self.tabs.push(tab);
+                }
+                self.focus(id);
+                return;
+            }
+            Drop::IntoTab(group) => {
+                let Some(l) = self.layouts.get(&group) else {
+                    return;
+                };
+                (group, l.focused, Side::Right)
+            }
+            Drop::Beside(target, side) => {
+                let Some(t) = self.tab_index(target) else {
+                    return;
+                };
+                (self.tabs[t].group, target, side)
+            }
+        };
+        if target == id || (to == from && alone) {
+            return;
+        }
+        if to != from && self.layouts.get(&to).is_some_and(|l| l.len() >= MAX_PANES) {
+            self.toast(format!("A tab holds at most {MAX_PANES} panes"));
+            return;
+        }
+        if alone {
+            self.layouts.remove(&from);
+        } else if let Some(l) = self.layouts.get_mut(&from) {
+            l.remove(id);
+        }
+        if let Some(l) = self.layouts.get_mut(&to) {
+            l.insert(target, &Layout::single(id), side);
+        }
+        self.relocate(id, to);
+        self.focus(id);
+    }
+
+    /// Move all panes of the tab `group` next to a pane of another tab.
+    fn move_tab(&mut self, group: u64, drop: Drop) {
+        let (to, target, side) = match drop {
+            Drop::IntoTab(to) => match self.layouts.get(&to) {
+                Some(l) => (to, l.focused, Side::Right),
+                None => return,
+            },
+            Drop::Beside(target, side) => match self.tab_index(target) {
+                Some(t) => (self.tabs[t].group, target, side),
+                None => return,
+            },
+            Drop::Swap(_) | Drop::NewTab => return,
+        };
+        if to == group {
+            return;
+        }
+        let (Some(from), Some(into)) = (self.layouts.get(&group), self.layouts.get(&to)) else {
+            return;
+        };
+        if from.len() + into.len() > MAX_PANES {
+            self.toast(format!("A tab holds at most {MAX_PANES} panes"));
+            return;
+        }
+        let Some(moved) = self.layouts.remove(&group) else {
+            return;
+        };
+        if let Some(l) = self.layouts.get_mut(&to) {
+            l.insert(target, &moved, side);
+        }
+        for id in moved.ids() {
+            self.relocate(id, to);
+        }
+        self.focus(moved.focused);
+    }
+
+    /// What dropping the dragged pane or tab at `pos` would do, and the
+    /// area to highlight for it.
+    fn drop_target(&self, src: DragSrc, pos: egui::Pos2) -> Option<(Drop, Rect)> {
+        let src_group = match src {
+            DragSrc::Pane(id) => self.tabs.iter().find(|t| t.id == id)?.group,
+            DragSrc::Tab(g) => g,
+        };
+        let src_panes = self.layouts.get(&src_group).map_or(1, Layout::len);
+        if let Some((g, rect)) = self.tab_rects.iter().find(|(_, r)| r.contains(pos)) {
+            return (*g != src_group).then_some((Drop::IntoTab(*g), *rect));
+        }
+        if self.tab_bar_rect.contains(pos) {
+            let ok = matches!(src, DragSrc::Pane(_)) && src_panes > 1;
+            return ok.then_some((Drop::NewTab, self.tab_bar_rect));
+        }
+        let (target, rect) = self.pane_rects.iter().find(|(_, r)| r.contains(pos))?;
+        let target_group = self.tabs.iter().find(|t| t.id == *target)?.group;
+        let side = drop_side(*rect, pos);
+        match src {
+            DragSrc::Pane(id) if id == *target => None,
+            DragSrc::Pane(_) => Some((
+                side.map_or(Drop::Swap(*target), |s| Drop::Beside(*target, s)),
+                drop_preview(*rect, side),
+            )),
+            DragSrc::Tab(_) if target_group == src_group => None,
+            DragSrc::Tab(_) => {
+                let side = side.unwrap_or(Side::Right);
+                Some((Drop::Beside(*target, side), drop_preview(*rect, Some(side))))
+            }
+        }
+    }
+
+    /// While a pane or tab is dragged: show where it would go; on
+    /// release, move it. Escape cancels.
+    fn pane_drag_frame(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.pane_drag else { return };
+        let (pos, down, escape) = ctx.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_down(),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if escape {
+            self.pane_drag = None;
+            return;
+        }
+        let target = pos.and_then(|p| self.drop_target(src, p));
+        ctx.set_cursor_icon(if target.is_some() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::NoDrop
+        });
+        if let Some((drop, rect)) = target {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("pane-drop"),
+            ));
+            let accent = ctx
+                .style_of(egui::Theme::Dark)
+                .visuals
+                .selection
+                .stroke
+                .color;
+            painter.rect_filled(rect, 4.0, accent.gamma_multiply(0.25));
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+            let what = match drop {
+                Drop::Beside(..) => "Move here",
+                Drop::Swap(_) => "Swap places",
+                Drop::IntoTab(_) => "Move into this tab",
+                Drop::NewTab => "Move to a new tab",
+            };
+            if let Some(p) = pos {
+                painter.text(
+                    p + Vec2::new(14.0, 14.0),
+                    egui::Align2::LEFT_TOP,
+                    what,
+                    FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+        if !down {
+            self.pane_drag = None;
+            if let Some((drop, _)) = target {
+                self.actions.push(match src {
+                    DragSrc::Pane(id) => Action::MovePane(id, drop),
+                    DragSrc::Tab(g) => Action::MoveTab(g, drop),
+                });
+            }
+        } else {
+            ctx.request_repaint();
+        }
     }
 
     /// The panes of the tab that `id` belongs to.
@@ -819,6 +1132,9 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let active_group = self.tabs.get(self.active).map(|t| t.group);
         let mut shown = HashSet::new();
+        let all_tabs = self.other_tabs(u64::MAX);
+        self.tab_bar_rect = ui.max_rect();
+        self.tab_rects.clear();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for t in &self.tabs {
@@ -844,7 +1160,7 @@ impl App {
                 };
                 let selected = active_group == Some(t.group);
                 let main_shown = selected && (!t.tmux.active || t.tmux.window.is_none());
-                egui::Frame::NONE
+                let entry = egui::Frame::NONE
                     .fill(if main_shown {
                         ui.visuals().selection.bg_fill.gamma_multiply(0.5)
                     } else {
@@ -865,24 +1181,69 @@ impl App {
                             if activity && !selected {
                                 title = title.color(Color32::from_rgb(0xe0, 0xa0, 0x40));
                             }
-                            let r = ui.add(egui::Label::new(title).sense(egui::Sense::click()));
+                            let r = ui.add(
+                                egui::Label::new(title)
+                                    .selectable(false)
+                                    .sense(egui::Sense::click_and_drag()),
+                            );
                             if r.clicked() {
                                 self.actions.push(Action::Focus(t.id));
                             }
                             if r.middle_clicked() {
                                 self.actions.push(Action::CloseTab(t.id));
                             }
+                            if r.drag_started() {
+                                // A tab of one pane moves as that pane.
+                                self.pane_drag = Some(if panes == 1 {
+                                    DragSrc::Pane(t.id)
+                                } else {
+                                    DragSrc::Tab(t.group)
+                                });
+                            }
                             let hover: Vec<String> = members
                                 .iter()
                                 .filter_map(|id| self.tabs.iter().find(|x| x.id == *id))
                                 .map(|x| x.profile.destination())
                                 .collect();
-                            r.on_hover_text(hover.join("\n"));
+                            let (id, group) = (t.id, t.group);
+                            r.on_hover_text(format!(
+                                "{}\nDrag onto another tab or pane to move it there",
+                                hover.join("\n")
+                            ))
+                            .context_menu(|ui| {
+                                let others: Vec<_> =
+                                    all_tabs.iter().filter(|(g, _)| *g != group).collect();
+                                ui.add_enabled_ui(!others.is_empty(), |ui| {
+                                    ui.menu_button("Move into tab", |ui| {
+                                        for (g, title) in others {
+                                            if ui.button(title).clicked() {
+                                                let drop = Drop::IntoTab(*g);
+                                                self.actions.push(if panes == 1 {
+                                                    Action::MovePane(id, drop)
+                                                } else {
+                                                    Action::MoveTab(group, drop)
+                                                });
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
+                                if panes > 1 && ui.button("Split into separate tabs").clicked() {
+                                    self.actions.push(Action::Unsplit(group));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Close tab").clicked() {
+                                    self.actions.push(Action::CloseTab(id));
+                                    ui.close();
+                                }
+                            });
                             if ui.small_button("×").on_hover_text("Close tab").clicked() {
                                 self.actions.push(Action::CloseTab(t.id));
                             }
                         });
                     });
+                self.tab_rects.push((t.group, entry.response.rect));
                 if let Some(view) = t.session.tmux().filter(|_| panes == 1) {
                     for w in &view.windows {
                         let shown = selected && t.tmux.window == Some(w.id);
@@ -974,6 +1335,7 @@ impl App {
 
     fn terminal_area(&mut self, ui: &mut egui::Ui, keyboard: bool) {
         let Some(active) = self.tabs.get(self.active) else {
+            self.pane_rects.clear();
             self.welcome(ui);
             return;
         };
@@ -990,9 +1352,17 @@ impl App {
         if self.broadcast != Scope::Off {
             area.min.y += self.broadcast_banner(ui, area, targets.len());
         }
-        let gap = if split { 4.0 } else { 0.0 };
+        let gap = if split { DIVIDER_GAP } else { 0.0 };
         let header = if split { 20.0 } else { 0.0 };
+        if split {
+            self.drag_dividers(ui, group, area, gap);
+        } else {
+            crate::view::set_pointer_claimed(ui.ctx(), self.pane_drag.is_some());
+        }
+        // As dragged this frame.
+        let layout = self.layouts.get(&group).cloned().unwrap_or(layout);
         let mut clicked = None;
+        self.pane_rects = layout.rects(area, gap);
         for (id, rect) in layout.rects(area, gap) {
             let Some(i) = self.tab_index(id) else {
                 continue;
@@ -1029,7 +1399,7 @@ impl App {
             self.actions.push(Action::Focus(id));
         }
         if split {
-            self.dividers(ui, group, &layout, area, gap);
+            self.draw_dividers(ui, group, area, gap);
         }
     }
 
@@ -1073,12 +1443,58 @@ impl App {
     ) {
         let t = &self.tabs[i];
         let id = t.id;
+        let group = t.group;
         let bg = if focused {
             ui.visuals().selection.bg_fill.gamma_multiply(0.5)
         } else {
             ui.visuals().faint_bg_color
         };
         ui.painter().rect_filled(rect, 0.0, bg);
+        // The whole strip: click to focus, drag to move the pane, right-
+        // click for the move menu. Registered before the buttons on it,
+        // so those still get their clicks.
+        let strip = ui.interact(
+            rect,
+            egui::Id::unique(("pane-strip", id)),
+            egui::Sense::click_and_drag(),
+        );
+        if strip.clicked() {
+            self.actions.push(Action::Focus(id));
+        }
+        if strip.drag_started() {
+            self.pane_drag = Some(DragSrc::Pane(id));
+        }
+        if strip.hovered() && self.pane_drag.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        let others = self.other_tabs(group);
+        strip
+            .on_hover_text(format!(
+                "{}\nDrag to move this pane",
+                t.profile.destination()
+            ))
+            .context_menu(|ui| {
+                if ui.button("Move to new tab").clicked() {
+                    self.actions.push(Action::MovePane(id, Drop::NewTab));
+                    ui.close();
+                }
+                ui.add_enabled_ui(!others.is_empty(), |ui| {
+                    ui.menu_button("Move to tab", |ui| {
+                        for (g, title) in &others {
+                            if ui.button(title).clicked() {
+                                self.actions.push(Action::MovePane(id, Drop::IntoTab(*g)));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                if ui.button("Close pane").clicked() {
+                    self.actions.push(Action::ClosePane(id));
+                    ui.close();
+                }
+            });
+        let t = &self.tabs[i];
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(rect.shrink2(Vec2::new(6.0, 1.0)))
@@ -1093,15 +1509,11 @@ impl App {
             Status::Failed(_) => Color32::from_rgb(0xe0, 0x60, 0x50),
         };
         child.label(RichText::new("●").color(dot).small());
-        let r = child.add(
+        child.add(
             egui::Label::new(RichText::new(t.title()).small())
                 .truncate()
-                .sense(egui::Sense::click()),
+                .selectable(false),
         );
-        if r.clicked() {
-            self.actions.push(Action::Focus(id));
-        }
-        r.on_hover_text(t.profile.destination());
         let no_broadcast = t.no_broadcast;
         child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("×").on_hover_text("Close pane").clicked() {
@@ -1131,39 +1543,75 @@ impl App {
         });
     }
 
-    /// Draw and drag the dividers of a split tab.
-    fn dividers(&mut self, ui: &mut egui::Ui, group: u64, layout: &Layout, area: Rect, gap: f32) {
-        for (n, d) in layout.dividers(area, gap).into_iter().enumerate() {
-            let id = egui::Id::unique(("divider", group, n));
-            let grab = d.rect.expand(2.0);
-            let r = ui.interact(grab, id, egui::Sense::drag());
-            let icon = match d.dir {
+    /// Divider dragging, handled from the raw pointer before the panes
+    /// are drawn: the grab zone reaches a few points into the panes on
+    /// both sides, and a press there must not start a text selection.
+    fn drag_dividers(&mut self, ui: &egui::Ui, group: u64, area: Rect, gap: f32) {
+        let Some(layout) = self.layouts.get(&group) else {
+            return;
+        };
+        let zones: Vec<(Divider, Rect)> = layout
+            .dividers(area, gap)
+            .into_iter()
+            .map(|d| (d, grab_zone(&d)))
+            .collect();
+        let (hover, pressed, origin, down, latest) = ui.ctx().input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.primary_pressed(),
+                i.pointer.press_origin(),
+                i.pointer.primary_down(),
+                i.pointer.latest_pos(),
+            )
+        });
+        let over = |p: Option<egui::Pos2>| {
+            p.and_then(|p| zones.iter().find(|(_, z)| z.contains(p)).map(|(d, _)| *d))
+        };
+        if pressed
+            && self.dragging.is_none()
+            && let Some(d) = over(origin)
+        {
+            self.dragging = Some((group, d));
+        }
+        if !down && !pressed {
+            self.dragging = None;
+        }
+        let dragging = self.dragging.filter(|(g, _)| *g == group).map(|(_, d)| d);
+        if let (Some(d), Some(pos)) = (dragging, latest)
+            && let Some(l) = self.layouts.get_mut(&group)
+        {
+            l.drag(&d, pos);
+        }
+        if let Some(d) = dragging.or_else(|| over(hover)) {
+            ui.ctx().set_cursor_icon(match d.dir {
                 Dir::Right => egui::CursorIcon::ResizeHorizontal,
                 Dir::Down => egui::CursorIcon::ResizeVertical,
-            };
-            if r.hovered() || r.dragged() {
-                ui.ctx().set_cursor_icon(icon);
-            }
-            let color = if r.hovered() || r.dragged() {
-                ui.visuals().widgets.hovered.bg_stroke.color
+            });
+        }
+        // The terminals leave the pointer alone while a divider has it.
+        crate::view::set_pointer_claimed(ui.ctx(), dragging.is_some() || self.pane_drag.is_some());
+    }
+
+    /// Draw the dividers of a split tab (highlighted under the pointer
+    /// or while dragged).
+    fn draw_dividers(&self, ui: &egui::Ui, group: u64, area: Rect, gap: f32) {
+        let Some(layout) = self.layouts.get(&group) else {
+            return;
+        };
+        let hover = ui.ctx().input(|i| i.pointer.hover_pos());
+        let dragged = self
+            .dragging
+            .filter(|(g, _)| *g == group)
+            .map(|(_, d)| d.split);
+        for d in layout.dividers(area, gap) {
+            let hot = dragged == Some(d.split)
+                || (dragged.is_none() && hover.is_some_and(|p| grab_zone(&d).contains(p)));
+            let color = if hot {
+                ui.visuals().selection.stroke.color
             } else {
                 ui.visuals().widgets.noninteractive.bg_stroke.color
             };
             ui.painter().rect_filled(d.rect, 0.0, color);
-            if r.drag_started() {
-                self.dragging = Some((group, d));
-            }
-            if r.dragged()
-                && let Some((g, start)) = self.dragging
-                && g == group
-                && let Some(pos) = r.interact_pointer_pos()
-                && let Some(l) = self.layouts.get_mut(&group)
-            {
-                l.drag(&start, pos);
-            }
-            if r.drag_stopped() {
-                self.dragging = None;
-            }
         }
     }
 
@@ -1798,6 +2246,21 @@ impl App {
                     }
                 }
                 Action::Broadcast(scope) => self.broadcast = scope,
+                Action::MovePane(id, drop) => self.move_pane(id, drop),
+                Action::MoveTab(group, drop) => self.move_tab(group, drop),
+                Action::Unsplit(group) => {
+                    let ids = self
+                        .layouts
+                        .get(&group)
+                        .map(Layout::ids)
+                        .unwrap_or_default();
+                    for id in ids.iter().skip(1) {
+                        self.move_pane(*id, Drop::NewTab);
+                    }
+                    if let Some(first) = ids.first() {
+                        self.focus(*first);
+                    }
+                }
                 Action::ToggleReceive(id) => {
                     if let Some(i) = self.tab_index(id) {
                         self.tabs[i].no_broadcast = !self.tabs[i].no_broadcast;
@@ -2232,6 +2695,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.terminal_area(ui, keyboard));
         self.tab_events(&ctx);
         self.dialogs(&ctx);
+        self.pane_drag_frame(&ctx);
         self.apply_actions(&ctx);
         self.housekeeping(&ctx);
     }

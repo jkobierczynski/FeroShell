@@ -85,6 +85,20 @@ pub fn grid_size(area: Rect, cell: Vec2) -> (u16, u16) {
     )
 }
 
+fn claim_id() -> egui::Id {
+    egui::Id::unique("feroshell-pointer-claimed")
+}
+
+/// While set (for this frame), terminal views ignore pointer presses and
+/// drags: something else, such as a split divider, has the pointer.
+pub fn set_pointer_claimed(ctx: &egui::Context, claimed: bool) {
+    ctx.data_mut(|d| d.insert_temp(claim_id(), claimed));
+}
+
+fn pointer_claimed(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(claim_id()).unwrap_or(false))
+}
+
 /// The shortcut modifiers for app commands: Cmd on macOS, Ctrl+Shift
 /// elsewhere (plain Ctrl combinations belong to the shell).
 #[must_use]
@@ -140,7 +154,8 @@ impl TerminalView {
         // Escape: otherwise egui would use them to move focus between
         // buttons. It takes the focus back unless a text field or dialog
         // has it (`keyboard` is false then), or when clicked.
-        if response.clicked() || response.drag_started() {
+        let claimed = pointer_claimed(&ctx);
+        if !claimed && (response.clicked() || response.drag_started()) {
             response.request_focus();
             out.clicked = true;
         }
@@ -191,7 +206,11 @@ impl TerminalView {
             }
             self.keyboard(&ctx, session, &frame, &mut out);
         }
-        self.pointer(&ctx, session, &frame, area, cell, copy_on_select, &mut out);
+        if claimed {
+            self.dragging = false;
+        } else {
+            self.pointer(&ctx, session, &frame, area, cell, copy_on_select, &mut out);
+        }
         self.context_menu(&response, session, &mut out);
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
