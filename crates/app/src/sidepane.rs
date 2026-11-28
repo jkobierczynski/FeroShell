@@ -4,7 +4,7 @@
 //! The optional side pane: the session manager and the settings.
 
 use eframe::egui::{self, RichText};
-use fero_core::config::{AuthPreference, ProfileList};
+use fero_core::config::{AuthPreference, JumpHost, ProfileList};
 
 use crate::settings::{FONT_SIZE_RANGE, SCROLLBACK_RANGE, Settings, TabBar, default_font_family};
 
@@ -155,8 +155,31 @@ impl SidePane {
                         item("Duplicate", PaneAction::Duplicate(p.id.clone()));
                         item("Delete…", PaneAction::Delete(p.id.clone()));
                     });
-                    if p.name != p.destination() {
-                        ui.weak(RichText::new(p.destination()).small());
+                    // Jump hosts by name, so a route is visible at a glance.
+                    let via: Vec<String> = p
+                        .jump
+                        .iter()
+                        .map(|h| match h {
+                            JumpHost::Profile(id) => profiles
+                                .get(id)
+                                .map_or_else(|| "?".into(), |j| j.name.clone()),
+                            JumpHost::Destination(d) => d.clone(),
+                            _ => "?".into(),
+                        })
+                        .collect();
+                    let mut sub = if p.name == p.destination() {
+                        String::new()
+                    } else {
+                        p.destination()
+                    };
+                    if !via.is_empty() {
+                        if !sub.is_empty() {
+                            sub.push(' ');
+                        }
+                        sub.push_str(&format!("via {}", via.join(", ")));
+                    }
+                    if !sub.is_empty() {
+                        ui.weak(RichText::new(sub).small());
                     }
                 };
                 if group.is_empty() {

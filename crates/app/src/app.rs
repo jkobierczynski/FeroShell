@@ -215,7 +215,14 @@ impl App {
 
     fn session_config(&self, profile: Profile) -> SessionConfig {
         let s = &self.settings.settings;
+        // Resolved now, so a reconnect uses the jump hosts as saved then.
+        let jumps = self
+            .profiles
+            .list
+            .jump_chain(&profile)
+            .map_err(|e| e.to_string());
         SessionConfig {
+            jumps,
             profile,
             known_hosts: self.paths.known_hosts.clone(),
             terminal: TerminalSettings::default()
@@ -521,8 +528,21 @@ impl App {
                     Status::Connected(algs) => {
                         (format!("{} · {algs}", t.profile.destination()), None)
                     }
-                    Status::Connecting => ("connecting…".into(), None),
-                    Status::Authenticating => ("authenticating…".into(), None),
+                    Status::Connecting | Status::Authenticating => {
+                        let doing = if matches!(t.session.status(), Status::Connecting) {
+                            "connecting…"
+                        } else {
+                            "authenticating…"
+                        };
+                        let text = match t.session.hop() {
+                            Some(h) => format!(
+                                "jump host {} of {} ({}): {doing}",
+                                h.index, h.count, h.name
+                            ),
+                            None => doing.into(),
+                        };
+                        (text, None)
+                    }
                     Status::Closed(m) => (m, None),
                     Status::Failed(f) => (f.summary(), Some(Color32::from_rgb(0xe0, 0x60, 0x50))),
                 };
@@ -767,10 +787,15 @@ impl App {
                     });
             }
             Status::Connecting | Status::Authenticating if tab.session.prompt().is_none() => {
-                let text = if matches!(status, Status::Connecting) {
-                    format!("Connecting to {}…", tab.profile.destination())
-                } else {
-                    "Authenticating…".into()
+                let hop = tab.session.hop();
+                let text = match (&hop, matches!(status, Status::Connecting)) {
+                    (None, true) => format!("Connecting to {}…", tab.profile.destination()),
+                    (None, false) => "Authenticating…".into(),
+                    (Some(h), true) => format!(
+                        "Connecting to jump host {} ({} of {})…",
+                        h.destination, h.index, h.count
+                    ),
+                    (Some(h), false) => format!("Authenticating with jump host {}…", h.name),
                 };
                 egui::Area::new(egui::Id::unique(("connecting", tab.id)))
                     .order(egui::Order::Foreground)
@@ -813,7 +838,18 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(self.active)
             && let Some((id, prompt)) = tab.session.prompt()
         {
-            let title = tab.title();
+            // Prompts for a jump host say so: its host key, password or
+            // passphrase is not the target's.
+            let title = match tab.session.hop() {
+                Some(h) => format!(
+                    "{} · jump host {} of {}: {}",
+                    tab.title(),
+                    h.index,
+                    h.count,
+                    h.destination
+                ),
+                None => tab.title(),
+            };
             if let Some(answer) =
                 dialogs::prompt(ctx, &title, id, &prompt, &mut tab.prompt, keychain_name)
             {
@@ -830,7 +866,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         if let Some(ed) = &mut self.editor {
-            match ed.show(ctx) {
+            match ed.show(ctx, &self.profiles.list) {
                 Some(EditorResult::Save { profile, connect }) => {
                     self.editor = None;
                     if let Err(e) = self.profiles.upsert(profile.clone()) {
@@ -851,10 +887,10 @@ impl App {
             match q.show(ctx, &self.default_user) {
                 Some(QuickResult::Connect { profile, save }) => {
                     self.quick = None;
-                    if save && let Err(e) = self.profiles.upsert(profile.clone()) {
+                    if save && let Err(e) = self.profiles.upsert((*profile).clone()) {
                         self.toast(e);
                     }
-                    self.actions.push(Action::Connect(profile));
+                    self.actions.push(Action::Connect(*profile));
                 }
                 Some(QuickResult::Cancel) => self.quick = None,
                 None => {}

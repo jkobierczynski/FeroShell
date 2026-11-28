@@ -14,6 +14,12 @@
 //! looked up in, and on request saved to, the [`Secrets`] store, keyed by the
 //! key's fingerprint.
 //!
+//! Jump hosts: the profile's route (resolved by the app, see
+//! [`SessionConfig::jumps`]) is connected hop by hop, each with its own host
+//! key check and authentication; the shell runs on the last connection.
+//! [`SessionHandle::hop`] says which jump host is being connected, so the UI
+//! can name it in progress text and prompts.
+//!
 //! tmux control mode: when the shell runs `tmux -CC` (or the profile asks
 //! for a tmux session), the channel's output switches to tmux's control
 //! protocol. The task then keeps one [`Terminal`] per tmux pane and
@@ -53,6 +59,22 @@ pub struct SessionConfig {
     /// After a reconnect: reattach this tmux session (it was attached with
     /// `tmux -CC` typed into the shell when the connection was lost).
     pub reattach_tmux: Option<TmuxTarget>,
+    /// The jump hosts to pass through, in connection order
+    /// (`ProfileList::jump_chain`), or why the route is not usable.
+    pub jumps: Result<Vec<Profile>, String>,
+}
+
+/// The jump host a session is connecting to or authenticating with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hop {
+    /// Its display name.
+    pub name: String,
+    /// `user@host[:port]`.
+    pub destination: String,
+    /// 1-based position on the route.
+    pub index: usize,
+    /// Number of jump hosts on the route.
+    pub count: usize,
 }
 
 /// A tmux session to reattach to.
@@ -92,6 +114,8 @@ pub enum Failure {
         expected: Vec<String>,
         /// The `known_hosts` file holding the old key.
         known_hosts: PathBuf,
+        /// The name of the jump host this is, if it is one.
+        jump_host: Option<String>,
     },
     /// The host key is marked `@revoked`.
     HostKeyRevoked {
@@ -99,6 +123,8 @@ pub enum Failure {
         host: String,
         /// Fingerprint presented.
         fingerprint: String,
+        /// The name of the jump host this is, if it is one.
+        jump_host: Option<String>,
     },
     /// Anything else, as a message.
     Other(String),
@@ -109,15 +135,61 @@ impl Failure {
     #[must_use]
     pub fn summary(&self) -> String {
         match self {
-            Failure::HostKeyChanged { host, .. } => {
-                format!("blocked: the host key of {host} has changed")
+            Failure::HostKeyChanged {
+                host, jump_host, ..
+            } => {
+                format!(
+                    "blocked: the host key of {host}{} has changed",
+                    jump_note(jump_host)
+                )
             }
-            Failure::HostKeyRevoked { host, .. } => {
-                format!("blocked: the host key of {host} is revoked")
+            Failure::HostKeyRevoked {
+                host, jump_host, ..
+            } => {
+                format!(
+                    "blocked: the host key of {host}{} is revoked",
+                    jump_note(jump_host)
+                )
             }
             Failure::Other(m) => m.clone(),
         }
     }
+
+    /// The same failure, on the way to the target: name the jump host.
+    #[must_use]
+    pub fn on_jump_host(self, name: &str) -> Self {
+        match self {
+            Failure::Other(m) => Failure::Other(format!("jump host {name}: {m}")),
+            Failure::HostKeyChanged {
+                host,
+                presented,
+                expected,
+                known_hosts,
+                ..
+            } => Failure::HostKeyChanged {
+                host,
+                presented,
+                expected,
+                known_hosts,
+                jump_host: Some(name.to_owned()),
+            },
+            Failure::HostKeyRevoked {
+                host, fingerprint, ..
+            } => Failure::HostKeyRevoked {
+                host,
+                fingerprint,
+                jump_host: Some(name.to_owned()),
+            },
+        }
+    }
+}
+
+/// ` (jump host NAME)`, or nothing.
+#[must_use]
+pub fn jump_note(jump_host: &Option<String>) -> String {
+    jump_host
+        .as_ref()
+        .map_or_else(String::new, |n| format!(" (jump host {n})"))
 }
 
 /// Connection state, for the UI.
@@ -272,6 +344,8 @@ struct Shared {
     tmux_session: Mutex<Option<TmuxTarget>>,
     /// tmux's reason for ending control mode.
     tmux_exit: Mutex<Option<String>>,
+    /// The jump host being connected; `None` for the target.
+    hop: Mutex<Option<Hop>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -363,6 +437,7 @@ impl SessionHandle {
             panes: Mutex::new(HashMap::new()),
             tmux_session: Mutex::new(None),
             tmux_exit: Mutex::new(None),
+            hop: Mutex::new(None),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -387,6 +462,12 @@ impl SessionHandle {
             size: Mutex::new((cols, rows)),
             _cancel: cancel_tx,
         }
+    }
+
+    /// The jump host being connected or authenticated with, while that
+    /// happens.
+    pub fn hop(&self) -> Option<Hop> {
+        lock(&self.shared.hop).clone()
     }
 
     /// The terminal screen. Hold the lock only while drawing.
@@ -633,30 +714,24 @@ async fn run(
     rows: u16,
 ) -> Result<String, Failure> {
     cfg.profile.validate().map_err(other)?;
-    let options = cfg.profile.connect_options();
-    let known_hosts = KnownHostsStore::new(Arc::new(FileStorage::new(&cfg.known_hosts)));
-    let policy = Arc::new(UiHostKeys(shared.clone()));
-    let mut session = Session::connect(&options, &TcpConnector, known_hosts, policy)
-        .await
-        .map_err(|e| match e {
-            fero_core::Error::HostKeyChanged {
-                host,
-                presented,
-                expected,
-            } => Failure::HostKeyChanged {
-                host,
-                presented,
-                expected,
-                known_hosts: cfg.known_hosts.clone(),
-            },
-            fero_core::Error::HostKeyRevoked { host, fingerprint } => {
-                Failure::HostKeyRevoked { host, fingerprint }
-            }
-            e => other(e),
-        })?;
-
-    shared.set_status(Status::Authenticating);
-    authenticate(&mut session, cfg, &secrets, shared).await?;
+    let jumps = cfg.jumps.clone().map_err(Failure::Other)?;
+    let mut via: Option<(Arc<Session>, String)> = None;
+    for (i, hop) in jumps.iter().enumerate() {
+        *lock(&shared.hop) = Some(Hop {
+            name: hop.name.clone(),
+            destination: hop.destination(),
+            index: i + 1,
+            count: jumps.len(),
+        });
+        shared.set_status(Status::Connecting);
+        let s = connect_one(hop, via.take(), cfg, &secrets, shared)
+            .await
+            .map_err(|f| f.on_jump_host(&hop.name))?;
+        via = Some((Arc::new(s), hop.name.clone()));
+    }
+    *lock(&shared.hop) = None;
+    shared.set_status(Status::Connecting);
+    let session = connect_one(&cfg.profile, via, cfg, &secrets, shared).await?;
 
     // The size may have changed while connecting.
     let (cols, rows) = {
@@ -997,6 +1072,56 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
     }
 }
 
+/// Connect to `profile` (directly, or through `via`) and authenticate.
+async fn connect_one(
+    profile: &Profile,
+    via: Option<(Arc<Session>, String)>,
+    cfg: &SessionConfig,
+    secrets: &Arc<dyn Secrets>,
+    shared: &Arc<Shared>,
+) -> Result<Session, Failure> {
+    let options = profile.connect_options();
+    let known_hosts = KnownHostsStore::new(Arc::new(FileStorage::new(&cfg.known_hosts)));
+    let policy = Arc::new(UiHostKeys(shared.clone()));
+    let (connected, via_name) = match via {
+        None => (
+            Session::connect(&options, &TcpConnector, known_hosts, policy).await,
+            None,
+        ),
+        Some((via, name)) => (
+            Session::connect_via(&options, via, known_hosts, policy).await,
+            Some(name),
+        ),
+    };
+    let mut session = connected.map_err(|e| match e {
+        // The previous jump host could not reach this one.
+        e @ fero_core::Error::TunnelRefused { .. } => match &via_name {
+            Some(name) => Failure::Other(format!("jump host {name}: {e}")),
+            None => other(e),
+        },
+        fero_core::Error::HostKeyChanged {
+            host,
+            presented,
+            expected,
+        } => Failure::HostKeyChanged {
+            host,
+            presented,
+            expected,
+            known_hosts: cfg.known_hosts.clone(),
+            jump_host: None,
+        },
+        fero_core::Error::HostKeyRevoked { host, fingerprint } => Failure::HostKeyRevoked {
+            host,
+            fingerprint,
+            jump_host: None,
+        },
+        e => other(e),
+    })?;
+    shared.set_status(Status::Authenticating);
+    authenticate(&mut session, profile, cfg.offer_keychain, secrets, shared).await?;
+    Ok(session)
+}
+
 fn remaining(r: &AuthResult) -> &[AuthMethod] {
     match r {
         AuthResult::Success => &[],
@@ -1008,12 +1133,13 @@ fn remaining(r: &AuthResult) -> &[AuthMethod] {
 
 async fn authenticate(
     session: &mut Session,
-    cfg: &SessionConfig,
+    profile: &Profile,
+    offer_keychain: bool,
     secrets: &Arc<dyn Secrets>,
     shared: &Arc<Shared>,
 ) -> Result<(), Failure> {
     let mut notes = Vec::new();
-    let pref = &cfg.profile.auth;
+    let pref = &profile.auth;
     let mut result = match pref {
         AuthPreference::Agent => match session.authenticate_agent(&SystemAgent).await {
             Ok(r) => r,
@@ -1023,9 +1149,9 @@ async fn authenticate(
             }
         },
         AuthPreference::KeyFile { path } => {
-            key_file(session, path, cfg.offer_keychain, secrets, shared).await?
+            key_file(session, path, offer_keychain, secrets, shared).await?
         }
-        AuthPreference::Password => password(session, &cfg.profile, shared).await?,
+        AuthPreference::Password => password(session, profile, shared).await?,
         AuthPreference::KeyboardInteractive => keyboard(session, shared).await?,
         _ => session.auth_methods().await.map_err(other)?,
     };
@@ -1041,7 +1167,7 @@ async fn authenticate(
         && remaining(&result).contains(&AuthMethod::Password)
         && *pref != AuthPreference::Password
     {
-        result = password(session, &cfg.profile, shared).await?;
+        result = password(session, profile, shared).await?;
     }
     if result.is_success() {
         return Ok(());
@@ -1202,6 +1328,26 @@ mod tests {
             session: "main".into(),
         };
         assert_eq!(d.command(), "tmux -CC attach -t 'main'");
+    }
+
+    #[test]
+    fn jump_host_failures_name_the_hop() {
+        let f = Failure::Other("authentication failed".into()).on_jump_host("bastion");
+        assert_eq!(f.summary(), "jump host bastion: authentication failed");
+        let f = Failure::HostKeyChanged {
+            host: "[10.0.0.1]:2222".into(),
+            presented: "SHA256:new".into(),
+            expected: vec!["SHA256:old".into()],
+            known_hosts: PathBuf::from("known_hosts"),
+            jump_host: None,
+        }
+        .on_jump_host("bastion");
+        assert_eq!(
+            f.summary(),
+            "blocked: the host key of [10.0.0.1]:2222 (jump host bastion) has changed"
+        );
+        // The host itself stays as recorded, for ssh-keygen -R.
+        assert!(matches!(f, Failure::HostKeyChanged { host, .. } if host == "[10.0.0.1]:2222"));
     }
 
     #[test]

@@ -9,10 +9,10 @@
 //! (keyboard-interactive text, titles); host names come from the profile.
 
 use eframe::egui::{self, Color32, Key, RichText};
-use fero_core::config::{AuthPreference, Profile};
+use fero_core::config::{AuthPreference, JumpHost, MAX_JUMPS, Profile, ProfileList};
 use zeroize::Zeroizing;
 
-use crate::session::{Answer, Failure, Prompt};
+use crate::session::{Answer, Failure, Prompt, jump_note};
 
 const WARN: Color32 = Color32::from_rgb(0xe0, 0x60, 0x50);
 const DIALOG_WIDTH: f32 = 460.0;
@@ -227,11 +227,13 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                     presented,
                     expected,
                     known_hosts,
+                    jump_host,
                 } => {
+                    let note = jump_note(jump_host);
                     ui.heading(RichText::new("WARNING: the host key has changed").color(WARN));
                     ui.add_space(4.0);
                     ui.label(format!(
-                        "The server {host} presented a different key than the one recorded. \
+                        "The server {host}{note} presented a different key than the one recorded. \
                          Someone could be intercepting the connection (a man-in-the-middle \
                          attack), or the server was reinstalled. The connection was blocked."
                     ));
@@ -258,10 +260,15 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                         .selectable(true),
                     );
                 }
-                Failure::HostKeyRevoked { host, fingerprint } => {
+                Failure::HostKeyRevoked {
+                    host,
+                    fingerprint,
+                    jump_host,
+                } => {
+                    let note = jump_note(jump_host);
                     ui.heading(RichText::new("The host key is revoked").color(WARN));
                     ui.label(format!(
-                        "The key {fingerprint} presented by {host} is marked @revoked in \
+                        "The key {fingerprint} presented by {host}{note} is marked @revoked in \
                          known_hosts. The connection was blocked."
                     ));
                 }
@@ -344,6 +351,9 @@ pub struct Editor {
     error: Option<String>,
     /// A new profile (not yet in the list).
     pub is_new: bool,
+    /// Jump host being added: a saved session's id, or a destination.
+    jump_pick: Option<String>,
+    jump_destination: String,
 }
 
 /// What the editor wants done.
@@ -378,6 +388,8 @@ impl Editor {
             error: None,
             profile,
             is_new,
+            jump_pick: None,
+            jump_destination: String::new(),
         }
     }
 
@@ -405,61 +417,149 @@ impl Editor {
         Ok(p)
     }
 
-    /// Show the editor.
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<EditorResult> {
+    /// The jump host list, with controls to reorder, remove and add.
+    fn jump_editor(&mut self, ui: &mut egui::Ui, list: &ProfileList) {
+        ui.label("Jump hosts");
+        let mut remove = None;
+        let mut up = None;
+        for (i, hop) in self.profile.jump.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let text = match hop {
+                    JumpHost::Profile(id) => list.get(id).map_or_else(
+                        || "(deleted saved session)".to_owned(),
+                        |p| format!("{} ({})", p.name, p.destination()),
+                    ),
+                    JumpHost::Destination(d) => d.clone(),
+                    _ => "(unknown)".to_owned(),
+                };
+                ui.label(format!("{}. {text}", i + 1));
+                if i > 0 && ui.small_button("Up").clicked() {
+                    up = Some(i);
+                }
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = up {
+            self.profile.jump.swap(i - 1, i);
+        }
+        if let Some(i) = remove {
+            self.profile.jump.remove(i);
+        }
+        if self.profile.jump.len() >= MAX_JUMPS {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let others: Vec<&Profile> = list
+                .profiles
+                .iter()
+                .filter(|p| p.id != self.profile.id)
+                .collect();
+            let selected = self
+                .jump_pick
+                .as_deref()
+                .and_then(|id| list.get(id))
+                .map_or("saved session…".to_owned(), |p| p.name.clone());
+            egui::ComboBox::from_id_salt("jump-pick")
+                .selected_text(selected)
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    for p in others {
+                        ui.selectable_value(&mut self.jump_pick, Some(p.id.clone()), &p.name);
+                    }
+                });
+            if ui
+                .add_enabled(self.jump_pick.is_some(), egui::Button::new("Add"))
+                .clicked()
+                && let Some(id) = self.jump_pick.take()
+            {
+                self.profile.jump.push(JumpHost::Profile(id));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.jump_destination)
+                    .hint_text("or user@host:port")
+                    .desired_width(200.0),
+            );
+            let d = self.jump_destination.trim().to_owned();
+            if ui
+                .add_enabled(!d.is_empty(), egui::Button::new("Add"))
+                .clicked()
+            {
+                self.profile.jump.push(JumpHost::Destination(d));
+                self.jump_destination.clear();
+            }
+        });
+        ui.weak(
+            "Connect through these hosts, in order (SSH ProxyJump). The connection to this \
+             session stays end-to-end encrypted. Each jump host's host key is checked and it \
+             asks for its own login; a host typed here uses the SSH agent, or asks for a password.",
+        );
+    }
+
+    /// Show the editor. `list` holds the saved sessions (for jump hosts).
+    pub fn show(&mut self, ctx: &egui::Context, list: &ProfileList) -> Option<EditorResult> {
         let mut result = None;
         let modal = egui::Modal::new(egui::Id::unique("profile-editor")).show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
             ui.heading(if self.is_new { "New session" } else { "Edit session" });
             ui.add_space(4.0);
-            egui::Grid::new("profile-grid")
-                .num_columns(2)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Name");
-                    ui.add(wide(&mut self.profile.name, "defaults to user@host"));
-                    ui.end_row();
-                    ui.label("Group");
-                    ui.add(wide(&mut self.profile.group, "optional folder"));
-                    ui.end_row();
-                    ui.label("Host");
-                    ui.add(wide(&mut self.profile.host, "server.example.org"));
-                    ui.end_row();
-                    ui.label("Port");
-                    ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
-                    ui.end_row();
-                    ui.label("User");
-                    ui.add(wide(&mut self.profile.user, ""));
-                    ui.end_row();
-                    ui.label("Authentication");
-                    auth_editor(ui, &mut self.auth_kind, &mut self.key_path);
-                });
-            ui.weak("If this method fails and the server offers them, FeroShell asks for a one-time code or password next.");
-            ui.collapsing("Advanced", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Keepalive (seconds, 0 = off)");
-                    ui.add(egui::TextEdit::singleline(&mut self.keepalive).desired_width(60.0));
-                });
-                ui.checkbox(
-                    &mut self.profile.allow_rsa_sha2,
-                    "Allow RSA keys (rsa-sha2-256/512)",
-                );
-                ui.weak("Only for older servers that have no Ed25519 or ECDSA key. ssh-rsa with SHA-1 is never used.");
-                ui.horizontal(|ui| {
-                    ui.label("tmux session");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.profile.tmux_session)
-                            .hint_text("none")
-                            .desired_width(140.0),
+            // Scrolls when Advanced (jump hosts) is taller than the window.
+            let max = (ctx.content_rect().height() - 160.0).max(160.0);
+            egui::ScrollArea::vertical().max_height(max).show(ui, |ui| {
+                egui::Grid::new("profile-grid")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        ui.add(wide(&mut self.profile.name, "defaults to user@host"));
+                        ui.end_row();
+                        ui.label("Group");
+                        ui.add(wide(&mut self.profile.group, "optional folder"));
+                        ui.end_row();
+                        ui.label("Host");
+                        ui.add(wide(&mut self.profile.host, "server.example.org"));
+                        ui.end_row();
+                        ui.label("Port");
+                        ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
+                        ui.end_row();
+                        ui.label("User");
+                        ui.add(wide(&mut self.profile.user, ""));
+                        ui.end_row();
+                        ui.label("Authentication");
+                        auth_editor(ui, &mut self.auth_kind, &mut self.key_path);
+                    });
+                ui.weak("If this method fails and the server offers them, FeroShell asks for a one-time code or password next.");
+                ui.collapsing("Advanced", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Keepalive (seconds, 0 = off)");
+                        ui.add(egui::TextEdit::singleline(&mut self.keepalive).desired_width(60.0));
+                    });
+                    ui.checkbox(
+                        &mut self.profile.allow_rsa_sha2,
+                        "Allow RSA keys (rsa-sha2-256/512)",
                     );
+                    ui.weak("Only for older servers that have no Ed25519 or ECDSA key. ssh-rsa with SHA-1 is never used.");
+                    ui.horizontal(|ui| {
+                        ui.label("tmux session");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile.tmux_session)
+                                .hint_text("none")
+                                .desired_width(140.0),
+                        );
+                    });
+                    ui.weak("Attach to this tmux session (created if needed) on connect: its windows become tabs and its panes splits, and a reconnect reattaches. Needs tmux 3.0 or later on the server.");
+                    ui.separator();
+                    self.jump_editor(ui, list);
+                    if self.auth_kind == 1
+                        && !self.key_path.trim().is_empty()
+                        && ui.button("Forget saved passphrase").clicked()
+                    {
+                        result = Some(EditorResult::ForgetPassphrase(self.key_path.trim().to_owned()));
+                    }
                 });
-                ui.weak("Attach to this tmux session (created if needed) on connect: its windows become tabs and its panes splits, and a reconnect reattaches. Needs tmux 3.0 or later on the server.");
-                if self.auth_kind == 1
-                    && !self.key_path.trim().is_empty()
-                    && ui.button("Forget saved passphrase").clicked()
-                {
-                    result = Some(EditorResult::ForgetPassphrase(self.key_path.trim().to_owned()));
-                }
             });
             if let Some(e) = &self.error {
                 ui.colored_label(WARN, e);
@@ -469,7 +569,14 @@ impl Editor {
                 let save = ui.button("Save").clicked();
                 let connect = ui.button("Save and connect").clicked();
                 if save || connect {
-                    match self.collect() {
+                    // Check the route as it will be saved (loops, missing hops).
+                    let checked = self.collect().and_then(|profile| {
+                        let mut l = list.clone();
+                        l.upsert(profile.clone());
+                        l.jump_chain(&profile).map_err(|e| e.to_string())?;
+                        Ok(profile)
+                    });
+                    match checked {
                         Ok(profile) => result = Some(EditorResult::Save { profile, connect }),
                         Err(e) => self.error = Some(e),
                     }
@@ -503,7 +610,7 @@ pub enum QuickResult {
     /// Connect to this (and save it if `save`).
     Connect {
         /// The parsed destination.
-        profile: Profile,
+        profile: Box<Profile>,
         /// Also add it to the saved sessions.
         save: bool,
     },
@@ -543,7 +650,7 @@ impl QuickConnect {
                 match p.validate() {
                     Ok(()) => {
                         result = Some(QuickResult::Connect {
-                            profile: p,
+                            profile: Box::new(p),
                             save: self.save,
                         });
                     }
