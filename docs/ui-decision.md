@@ -115,19 +115,19 @@ Raw logs: `docs/ui-spike/*-metrics.txt`, `*-stats-cat.log`.
 | **Input latency, smoothness under heavy output** | Immediate mode: redraws on every wake-up; ~155 fps during `cat` on llvmpipe; stayed responsive. Key events arrive per frame. | Retained: coalesces redraws (~30 fps on llvmpipe, will be vsync on real GPUs); stayed responsive. Lower GPU/CPU cost per byte of output. Comparable; neither was a bottleneck. |
 | **Platform maturity** (IME, accessibility, HiDPI, multi-monitor) | winit underneath: IME on all three, per-monitor HiDPI, multi-monitor. **AccessKit screen-reader support built in** on Windows, macOS, Linux. Used by many shipping apps. | Zed's own platform layer: IME on all three, HiDPI, multi-monitor; very good on macOS. **No accessibility support** (no AccessKit; Zed itself has none). Linux X11 needed a nudge to draw its first frame under Xvfb (no WM); not seen on real desktops. |
 | **Binary size and memory** | 14.5 MB, 121 MB RSS (llvmpipe). Half the crates. Pure-Rust build. **Better.** | 16.3 MB, 128 MB RSS. 605 crates; links C libraries on Linux. |
-| **API stability and licence** | MIT OR Apache-2.0. Regular releases (every few months), breaking changes each release (seen here: `App::ui`, `Panel::show`, new `IMEOutput` field), well documented. Fonts crate needs OFL-1.1 / Ubuntu-font licence exceptions; clipboard crate BSL-1.0. | Apache-2.0. **The crates.io release is 13 months old** (0.2.2, October 2025); Zed develops gpui in its monorepo without regular crates.io releases. It **does not build as-is** with today's `libc` (needed a one-line patch to `xattr`, `patches/`). 9 RustSec "unmaintained" notices only from gpui (async-std, instant, rustybuzz, ttf-parser…). Little documentation outside Zed's source. Following upstream means a git dependency on the whole Zed repo or a third-party fork (`gpui-ce`, `gpui-unofficial`). **Weak.** |
+| **API stability and licence** | MIT OR Apache-2.0. Regular releases (every few months), breaking changes each release (seen here: `App::ui`, `Panel::show`, new `IMEOutput` field), well documented. Fonts crate needs OFL-1.1 / Ubuntu-font licence exceptions; clipboard crate BSL-1.0. | Apache-2.0. **The crates.io release is 13 months old** (0.2.2, October 2025); Zed develops gpui in its monorepo without regular crates.io releases. It **does not build as-is** with today's `libc` (needed a one-line patch to `xattr`, `patches/`). 7 RustSec "unmaintained" notices only from gpui (async-std, instant, rustybuzz, ttf-parser…). Little documentation outside Zed's source. Following upstream means a git dependency on the whole Zed repo or a third-party fork (`gpui-ce`, `gpui-unofficial`). **Weak.** |
 | **Effort: menu bar, dockable bars, side pane** | Menu bar, menus, buttons, modal dialogs, side panels, scroll areas and text fields all built in (`MenuBar`, `Panel`, `Modal`). Dockable toolbars: `egui_dock` or own code. Native look: no (egui look). **Less effort.** | Layout and styling (flexbox) are excellent, but **no widget library**: no menu, button, text field or dialog widgets (Zed has its own `ui` crate, not published). Native macOS menu bar via `cx.set_menus` is available; everything else hand-built (the prototype's "menu bar" is plain labels). Third-party `gpui-component` exists but is built on newer gpui forks. **More effort.** |
 
 ## Security and policy notes (both)
 
-- Needs approval: licence exceptions added to `deny.toml` per crate (not to
-  the allowlist): BSL-1.0 (`clipboard-win`, `error-code`; egui), OFL-1.1 +
-  Ubuntu-font-1.0 (`epaint_default_fonts`; egui), CC0-1.0 (`tiny-keccak`
-  both, `hexf-parse` gpui), Apache-2.0 WITH LLVM-exception (`ar_archive_writer`,
-  build-time, gpui).
-- `.cargo/audit.toml` ignores 15 RustSec *unmaintained* notices (no
-  vulnerabilities), each with a reason and a review date. 9 are gpui-only,
-  5 come from both toolkits, and 1 (`chrono`, via fero-core → russh) also
+- Licences, approved by Jurgen: BSL-1.0 (`clipboard-win`, `error-code`;
+  egui), CC0-1.0 (`tiny-keccak` both, `hexf-parse` gpui) and Apache-2.0 WITH
+  LLVM-exception (`ar_archive_writer`, build-time, gpui) are on the global
+  allowlist in `deny.toml`. OFL-1.1 + Ubuntu-font-1.0 stay a per-crate
+  exception for the fonts in `epaint_default_fonts` (egui).
+- `.cargo/audit.toml` ignores 12 RustSec *unmaintained* notices (no
+  vulnerabilities), each with a reason and a review date. 7 are gpui-only,
+  4 come from both toolkits, and 1 (`chrono`, via fero-core → russh) also
   affects fero-core's own CI and should be fixed there.
 - `fero-core` is a git dependency pinned to commit `e6bca2c` (main after
   phase 1); `deny.toml` allows exactly that repository.
