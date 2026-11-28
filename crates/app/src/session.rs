@@ -1334,9 +1334,10 @@ mod tests {
 
     #[test]
     fn failure_stays_small() {
-        // clippy's result_large_err fires at 128 bytes; PathBuf is 8 bytes
-        // larger on Windows than here.
-        assert!(std::mem::size_of::<Failure>() + 8 < 128);
+        // clippy's result_large_err fires at 128 bytes. PathBuf is 8 bytes
+        // larger on Windows, so elsewhere keep room for that.
+        let windows_extra = if cfg!(windows) { 0 } else { 8 };
+        assert!(std::mem::size_of::<Failure>() + windows_extra < 128);
     }
 
     #[test]
