@@ -72,7 +72,7 @@ shot colours
 typeln "htop -F feroshell"
 SHOT_DELAY=3 shot htop
 xdotool key F10
-typeln "clear; vim -u NONE -N -c 'syntax on' -c 'set nu' $HERE/../../crates/spike-common/src/input.rs"
+typeln "clear; vim -u NONE -N -c 'syntax on' -c 'set nu' $HERE/../../crates/app/src/input.rs"
 sleep 1
 xdotool type "30G"
 shot vim
