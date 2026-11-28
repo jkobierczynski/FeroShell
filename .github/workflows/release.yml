@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Phase 2: release builds of the egui prototype, uploaded as artifacts.
-name: Spike release builds
+# Installable release builds for all three platforms, uploaded as artifacts:
+#   linux-x86_64    tar.gz with install.sh (per-user install, menu entry)
+#   macos-universal FeroShell.app (arm64 + x86_64), zipped, ad-hoc signed
+#   windows-x86_64  zip with feroshell.exe
+# Runs on version tags, on the phase 3 branch, and by hand.
+name: Release builds
 
 on:
   push:
-    branches: ["hermes/phase2-ui-spike"]
+    tags: ["v*"]
+    branches: ["hermes/phase3-mvp"]
   workflow_dispatch:
 
 permissions:
@@ -20,43 +25,111 @@ env:
   MACOSX_DEPLOYMENT_TARGET: "13.0"
 
 jobs:
-  build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Oldest supported Linux, so the binaries run on 22.04 and newer.
-          - { name: linux-x86_64, os: ubuntu-22.04, ext: "" }
-          - { name: macos-arm64, os: macos-latest, ext: "" }
-          - { name: windows-x86_64, os: windows-latest, ext: ".exe" }
+  linux:
+    name: linux-x86_64
+    # Oldest supported Ubuntu, so the binary runs on 22.04 and newer.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
       - name: build
-        run: cargo build --release --locked -p feroshell-spike-egui
-
-      - name: collect
-        shell: bash
+        run: cargo build --release --locked -p feroshell
+      - name: package
         run: |
-          mkdir dist
-          for b in feroshell-egui; do
-            cp "target/release/$b${{ matrix.ext }}" "dist/$b-${{ matrix.name }}${{ matrix.ext }}"
-          done
-          ls -l dist | tee dist/sizes.txt
-
+          V=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print([p for p in json.load(sys.stdin)['packages'] if p['name']=='feroshell'][0]['version'])")
+          D=feroshell-$V-linux-x86_64
+          mkdir -p "dist/$D"
+          cp target/release/feroshell packaging/linux/feroshell.desktop packaging/linux/install.sh \
+             LICENSE NOTICE docs/install.md "dist/$D/"
+          cp assets/icon-512.png "dist/$D/feroshell.png"
+          tar -C dist -czf "dist/$D.tar.gz" "$D"
+          rm -r "dist/$D"
+          ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: feroshell-spike-${{ matrix.name }}
+          name: feroshell-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  macos:
+    name: macos-universal
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: build (arm64 and x86_64)
+        run: |
+          cargo build --release --locked -p feroshell --target aarch64-apple-darwin
+          cargo build --release --locked -p feroshell --target x86_64-apple-darwin
+      - name: package
+        run: |
+          V=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print([p for p in json.load(sys.stdin)['packages'] if p['name']=='feroshell'][0]['version'])")
+          APP=dist/FeroShell.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          lipo -create -output "$APP/Contents/MacOS/feroshell" \
+            target/aarch64-apple-darwin/release/feroshell target/x86_64-apple-darwin/release/feroshell
+          sed "s/@VERSION@/$V/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+          ICONSET=$(mktemp -d)/feroshell.iconset
+          mkdir "$ICONSET"
+          for s in 16 32 128 256 512; do
+            sips -z $s $s assets/icon-512.png --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+            d=$((s * 2)); [ $d -le 512 ] && sips -z $d $d assets/icon-512.png --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/feroshell.icns"
+          # Ad-hoc signature: required to run on Apple silicon. Not notarised,
+          # so the first start needs right-click > Open (see docs/install.md).
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --verbose "$APP"
+          lipo -archs "$APP/Contents/MacOS/feroshell"
+          cp LICENSE NOTICE docs/install.md dist/
+          (cd dist && ditto -c -k --keepParent FeroShell.app "feroshell-$V-macos-universal.zip" && rm -r FeroShell.app)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: feroshell-macos-universal
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    name: windows-x86_64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: build
+        run: cargo build --release --locked -p feroshell
+      - name: package
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $v = ($meta.packages | Where-Object name -eq 'feroshell').version
+          $d = "dist/feroshell-$v-windows-x86_64"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item target/release/feroshell.exe, LICENSE, NOTICE, docs/install.md $d
+          Compress-Archive -Path "$d/*" -DestinationPath "$d.zip"
+          Remove-Item -Recurse $d
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: feroshell-windows-x86_64
           path: dist/
           if-no-files-found: error
