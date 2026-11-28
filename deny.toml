@@ -34,28 +34,20 @@ allow = [
     "Zlib",
     "Unicode-3.0",
     "MPL-2.0",
+    # Approved by Jurgen (phase 2).
+    "BSL-1.0",
+    "CC0-1.0",
+    "Apache-2.0 WITH LLVM-exception",
 ]
 confidence-threshold = 0.93
 # The allowlist is a policy, not an inventory; unused entries are fine.
 unused-allowed-license = "allow"
 
-# PHASE 2 SPIKE ONLY: crates under licences that are permissive and
-# Apache-2.0-compatible but not on the allowlist above. Scoped per crate, not
-# added to `allow`, so the policy itself is unchanged. Needs Jurgen's
-# approval before anything here ships; drop the entries of the toolkit
-# that is not chosen.
+# Font licences are allowed per crate only, never globally (approved by
+# Jurgen, phase 2).
 exceptions = [
-    # egui: Windows clipboard (via arboard).
-    { crate = "clipboard-win", allow = ["BSL-1.0"] },
-    { crate = "error-code", allow = ["BSL-1.0"] },
     # egui: built-in fonts (Hack, Ubuntu-Light, Noto Emoji, emoji-icon-font).
     { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
-    # egui and gpui: hashing in const-random / shader tooling.
-    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
-    # gpui: shader compiler (naga) float parsing.
-    { crate = "hexf-parse", allow = ["CC0-1.0"] },
-    # gpui: build-time only (psm/stacker build script).
-    { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
 ]
 
 [bans]
