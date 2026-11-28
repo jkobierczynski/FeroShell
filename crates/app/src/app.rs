@@ -23,6 +23,7 @@ use crate::profiles::ProfileStore;
 use crate::session::{SessionConfig, SessionHandle, Status, TmuxCmd};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
 use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
+use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 use crate::view::{TerminalView, app_mods};
 use fero_core::tmux::{PaneId, Split, WindowId};
@@ -35,6 +36,8 @@ pub struct Startup {
     pub settings: (SettingsFile, Option<String>),
     /// Loaded profiles (plus a warning).
     pub profiles: (ProfileStore, Option<String>),
+    /// `~/.ssh/config`.
+    pub ssh_config: SshConfig,
     /// Connect to this at start (from the command line).
     pub connect: Option<Profile>,
 }
@@ -148,6 +151,7 @@ pub struct App {
     default_user: String,
     files: Files,
     forwards: ForwardsPage,
+    ssh_config: SshConfig,
 }
 
 impl App {
@@ -193,6 +197,7 @@ impl App {
             default_user: feroshell_platform::user_name().unwrap_or_else(|| "user".into()),
             files: Files::default(),
             forwards: ForwardsPage::default(),
+            ssh_config: startup.ssh_config,
         };
         for w in [settings_warning, profiles_warning].into_iter().flatten() {
             app.toast(w);
@@ -221,11 +226,11 @@ impl App {
     fn session_config(&self, profile: Profile) -> SessionConfig {
         let s = &self.settings.settings;
         // Resolved now, so a reconnect uses the jump hosts as saved then.
+        // Jump hosts from ~/.ssh/config are resolved through it.
         let jumps = self
-            .profiles
-            .list
-            .jump_chain(&profile)
-            .map_err(|e| e.to_string());
+            .ssh_config
+            .route_list(&profile, &self.profiles.list)
+            .and_then(|list| list.jump_chain(&profile).map_err(|e| e.to_string()));
         SessionConfig {
             jumps,
             profile,
@@ -1125,7 +1130,14 @@ impl App {
                 Action::Reconnect(id) => {
                     self.files.forget_tab(id);
                     if let Some(i) = self.tab_index(id) {
-                        let profile = self.tabs[i].profile.clone();
+                        let mut profile = self.tabs[i].profile.clone();
+                        // A host from ~/.ssh/config: as the file says now.
+                        if is_from_config(&profile)
+                            && let Some(h) = self.ssh_config.resolve(&profile.name)
+                        {
+                            profile = h.profile;
+                            self.tabs[i].profile = profile.clone();
+                        }
                         let session = self.start_session(ctx, profile, Some(&self.tabs[i].session));
                         let tab = &mut self.tabs[i];
                         tab.session = session;
@@ -1312,6 +1324,11 @@ impl App {
     }
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
+        // ~/.ssh/config edited elsewhere: list the hosts again.
+        self.ssh_config.refresh();
+        if self.side_pane_open && self.side_pane.page == Page::Sessions {
+            ctx.request_repaint_after(Duration::from_secs(3));
+        }
         // Window close button: confirm while sessions are connected.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             if (self.settings.settings.confirm_close && self.tabs.iter().any(Tab::connected))
@@ -1402,6 +1419,7 @@ impl eframe::App for App {
             let files = FileInfo {
                 config_dir: &paths.config_dir,
                 known_hosts: &paths.known_hosts,
+                ssh_config: &paths.ssh_config,
                 keychain: Keychain::backend_name(),
             };
             let r = egui::Panel::left("side")
@@ -1412,6 +1430,7 @@ impl eframe::App for App {
                     let action = self.side_pane.show(
                         ui,
                         &self.profiles.list,
+                        self.ssh_config.hosts(),
                         &mut self.settings.settings,
                         &files,
                     );
@@ -1451,6 +1470,35 @@ impl eframe::App for App {
                 Some(PaneAction::Delete(id)) => self.actions.push(Action::DeleteProfile(id)),
                 Some(PaneAction::New) => self.actions.push(Action::NewProfile),
                 Some(PaneAction::QuickConnect) => self.actions.push(Action::QuickConnect),
+                Some(PaneAction::ConnectConfig(id)) => {
+                    if let Some(h) = self.ssh_config.get(&id) {
+                        self.actions.push(Action::Connect(h.profile.clone()));
+                    }
+                }
+                Some(PaneAction::SaveConfigCopy(id)) => {
+                    if let Some(h) = self.ssh_config.get(&id) {
+                        let mut copy = h.profile.clone();
+                        copy.id = Profile::new_id();
+                        // Jump hosts from the config are not saved
+                        // sessions; keep the route as typed hosts.
+                        copy.jump = copy
+                            .jump
+                            .iter()
+                            .filter_map(|j| match j {
+                                fero_core::config::JumpHost::Profile(id) => id
+                                    .strip_prefix(fero_core::ssh_config::ID_PREFIX)
+                                    .and_then(|d| self.ssh_config.resolve(d))
+                                    .map(|hop| {
+                                        fero_core::config::JumpHost::Destination(
+                                            hop.profile.destination(),
+                                        )
+                                    }),
+                                other => Some(other.clone()),
+                            })
+                            .collect();
+                        self.editor = Some(Editor::new(copy, true));
+                    }
+                }
                 None => {}
             }
         }
@@ -1475,11 +1523,19 @@ impl eframe::App for App {
 }
 
 /// Resolve a command-line destination: the name of a saved session, or
-/// `user@host[:port]`.
+/// `[user@]host[:port]` through `~/.ssh/config` (as `ssh` would).
 #[must_use]
-pub fn resolve_destination(arg: &str, profiles: &ProfileStore, default_user: &str) -> Profile {
+pub fn resolve_destination(
+    arg: &str,
+    profiles: &ProfileStore,
+    ssh_config: &SshConfig,
+    default_user: &str,
+) -> Profile {
     if let Some(p) = profiles.list.profiles.iter().find(|p| p.name == arg) {
         return p.clone();
+    }
+    if let Some(h) = ssh_config.resolve(arg) {
+        return h.profile;
     }
     let mut p = Profile::parse_destination(arg, default_user);
     p.name = p.destination();
