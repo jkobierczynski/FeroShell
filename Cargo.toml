@@ -7,7 +7,7 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Jurgen Kobierczynski"]
-repository = "https://github.com/jkobierczynski/feroshell"
+repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.lints.rust]
 # Unsafe needs a local #[allow(unsafe_code)] plus a written justification.
