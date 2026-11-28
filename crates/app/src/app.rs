@@ -110,7 +110,8 @@ enum Modal {
 const LOST: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x40);
 
 /// Points between the panes of a split tab.
-const DIVIDER_GAP: f32 = 6.0;
+/// The divider is a single line of this width.
+const DIVIDER_GAP: f32 = 1.0;
 
 /// How far a divider's grab zone reaches into the panes on each side.
 const DIVIDER_REACH: f32 = 6.0;
@@ -1409,19 +1410,6 @@ impl App {
             if self.pane_view(ui, i, body, keyboard && focused, split, fan) && !focused {
                 clicked = Some(id);
             }
-            if split && (focused || receives) {
-                let color = if focused {
-                    ui.visuals().selection.stroke.color
-                } else {
-                    BROADCAST
-                };
-                ui.painter().rect_stroke(
-                    rect,
-                    0.0,
-                    egui::Stroke::new(1.5, color),
-                    egui::StrokeKind::Inside,
-                );
-            }
         }
         if let Some(id) = clicked {
             self.actions.push(Action::Focus(id));
@@ -1472,8 +1460,12 @@ impl App {
         let t = &self.tabs[i];
         let id = t.id;
         let group = t.group;
+        // The strip shows the focus (and broadcast receivers); the panes
+        // themselves have no frame, so a single line separates them.
         let bg = if focused {
             ui.visuals().selection.bg_fill.gamma_multiply(0.5)
+        } else if receives {
+            BROADCAST.gamma_multiply(0.35)
         } else {
             ui.visuals().faint_bg_color
         };
