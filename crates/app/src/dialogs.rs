@@ -229,7 +229,7 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                     known_hosts,
                     jump_host,
                 } => {
-                    let note = jump_note(jump_host);
+                    let note = jump_note(jump_host.as_deref());
                     ui.heading(RichText::new("WARNING: the host key has changed").color(WARN));
                     ui.add_space(4.0);
                     ui.label(format!(
@@ -265,7 +265,7 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                     fingerprint,
                     jump_host,
                 } => {
-                    let note = jump_note(jump_host);
+                    let note = jump_note(jump_host.as_deref());
                     ui.heading(RichText::new("The host key is revoked").color(WARN));
                     ui.label(format!(
                         "The key {fingerprint} presented by {host}{note} is marked @revoked in \

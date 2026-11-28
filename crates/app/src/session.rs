@@ -115,7 +115,9 @@ pub enum Failure {
         /// The `known_hosts` file holding the old key.
         known_hosts: PathBuf,
         /// The name of the jump host this is, if it is one.
-        jump_host: Option<String>,
+        /// Boxed to keep `Failure` under clippy's `result_large_err` size
+        /// on Windows, where `PathBuf` is larger.
+        jump_host: Option<Box<str>>,
     },
     /// The host key is marked `@revoked`.
     HostKeyRevoked {
@@ -124,7 +126,9 @@ pub enum Failure {
         /// Fingerprint presented.
         fingerprint: String,
         /// The name of the jump host this is, if it is one.
-        jump_host: Option<String>,
+        /// Boxed to keep `Failure` under clippy's `result_large_err` size
+        /// on Windows, where `PathBuf` is larger.
+        jump_host: Option<Box<str>>,
     },
     /// Anything else, as a message.
     Other(String),
@@ -140,7 +144,7 @@ impl Failure {
             } => {
                 format!(
                     "blocked: the host key of {host}{} has changed",
-                    jump_note(jump_host)
+                    jump_note(jump_host.as_deref())
                 )
             }
             Failure::HostKeyRevoked {
@@ -148,7 +152,7 @@ impl Failure {
             } => {
                 format!(
                     "blocked: the host key of {host}{} is revoked",
-                    jump_note(jump_host)
+                    jump_note(jump_host.as_deref())
                 )
             }
             Failure::Other(m) => m.clone(),
@@ -171,14 +175,14 @@ impl Failure {
                 presented,
                 expected,
                 known_hosts,
-                jump_host: Some(name.to_owned()),
+                jump_host: Some(name.into()),
             },
             Failure::HostKeyRevoked {
                 host, fingerprint, ..
             } => Failure::HostKeyRevoked {
                 host,
                 fingerprint,
-                jump_host: Some(name.to_owned()),
+                jump_host: Some(name.into()),
             },
         }
     }
@@ -186,10 +190,8 @@ impl Failure {
 
 /// ` (jump host NAME)`, or nothing.
 #[must_use]
-pub fn jump_note(jump_host: &Option<String>) -> String {
-    jump_host
-        .as_ref()
-        .map_or_else(String::new, |n| format!(" (jump host {n})"))
+pub fn jump_note(jump_host: Option<&str>) -> String {
+    jump_host.map_or_else(String::new, |n| format!(" (jump host {n})"))
 }
 
 /// Connection state, for the UI.
@@ -1328,6 +1330,13 @@ mod tests {
             session: "main".into(),
         };
         assert_eq!(d.command(), "tmux -CC attach -t 'main'");
+    }
+
+    #[test]
+    fn failure_stays_small() {
+        // clippy's result_large_err fires at 128 bytes; PathBuf is 8 bytes
+        // larger on Windows than here.
+        assert!(std::mem::size_of::<Failure>() + 8 < 128);
     }
 
     #[test]
