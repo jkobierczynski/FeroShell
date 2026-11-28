@@ -20,6 +20,11 @@
 //! [`SessionHandle::hop`] says which jump host is being connected, so the UI
 //! can name it in progress text and prompts.
 //!
+//! Port forwards: once connected, the profile's forwards (and any added to
+//! the tab before a reconnect) are started by a [`Forwarder`]; the UI reads
+//! them with [`SessionHandle::forwards`] and changes them with
+//! [`SessionHandle::forward_command`]. They stop when the connection ends.
+//!
 //! tmux control mode: when the shell runs `tmux -CC` (or the profile asks
 //! for a tmux session), the channel's output switches to tmux's control
 //! protocol. The task then keeps one [`Terminal`] per tmux pane and
@@ -32,6 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fero_core::config::{AuthPreference, Profile};
+use fero_core::forward::Forward;
 use fero_core::hostkeys::{HostKeyPolicy, KnownHostsStore, UnknownHostKey};
 use fero_core::sftp::Sftp;
 use fero_core::ssh::{
@@ -44,6 +50,8 @@ use fero_core::traits::{BoxFuture, SecretId, Secrets};
 use feroshell_platform::{FileStorage, SystemAgent, TcpConnector};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
+
+use crate::forwards::{ForwardInfo, Forwarder, FwdCmd};
 
 /// Everything a session needs to start.
 #[derive(Debug, Clone)]
@@ -62,6 +70,9 @@ pub struct SessionConfig {
     /// The jump hosts to pass through, in connection order
     /// (`ProfileList::jump_chain`), or why the route is not usable.
     pub jumps: Result<Vec<Profile>, String>,
+    /// Forwards added to the tab by hand, restarted after a reconnect
+    /// (the profile's own forwards always start).
+    pub extra_forwards: Vec<Forward>,
 }
 
 /// The jump host a session is connecting to or authenticating with.
@@ -319,6 +330,7 @@ enum Cmd {
     Keys(PaneId, Vec<u8>),
     KeyName(PaneId, String, Vec<u8>),
     Tmux(TmuxCmd),
+    Forward(FwdCmd),
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -348,6 +360,8 @@ struct Shared {
     tmux_exit: Mutex<Option<String>>,
     /// The jump host being connected; `None` for the target.
     hop: Mutex<Option<Hop>>,
+    /// The port forwards and what they are doing.
+    forwards: Arc<Mutex<Vec<ForwardInfo>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -440,6 +454,7 @@ impl SessionHandle {
             tmux_session: Mutex::new(None),
             tmux_exit: Mutex::new(None),
             hop: Mutex::new(None),
+            forwards: Arc::new(Mutex::new(Vec::new())),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -575,6 +590,19 @@ impl SessionHandle {
         }
         self.terminal().scroll_to_bottom();
         let _ = self.cmd.send(Cmd::Input(bytes));
+    }
+
+    /// The port forwards of this connection.
+    #[must_use]
+    pub fn forwards(&self) -> Vec<ForwardInfo> {
+        lock(&self.shared.forwards).clone()
+    }
+
+    /// Add, stop, start or remove a forward (while connected).
+    pub fn forward_command(&self, c: FwdCmd) {
+        if matches!(self.status(), Status::Connected(_)) {
+            let _ = self.cmd.send(Cmd::Forward(c));
+        }
     }
 
     /// Open SFTP on a new channel of this connection (no new login). The
@@ -733,7 +761,7 @@ async fn run(
     }
     *lock(&shared.hop) = None;
     shared.set_status(Status::Connecting);
-    let session = connect_one(&cfg.profile, via, cfg, &secrets, shared).await?;
+    let session = Arc::new(connect_one(&cfg.profile, via, cfg, &secrets, shared).await?);
 
     // The size may have changed while connecting.
     let (cols, rows) = {
@@ -755,6 +783,17 @@ async fn run(
         .map(|n| format!("{} · {} · {}", n.kex, n.host_key, n.cipher))
         .unwrap_or_default();
     shared.set_status(Status::Connected(summary));
+    let mut forwarder = Forwarder::new(
+        session.clone(),
+        shared.forwards.clone(),
+        shared.wake.clone(),
+    );
+    for f in &cfg.profile.forwards {
+        forwarder.add(f.clone(), true);
+    }
+    for f in &cfg.extra_forwards {
+        forwarder.add(f.clone(), false);
+    }
 
     let (mut reader, writer) = channel.split();
     if tmux_profile.is_none()
@@ -843,6 +882,7 @@ async fn run(
                     .resize(u32::from(c), u32::from(r), pw, ph)
                     .await
                     .map_err(other)?,
+                Some(Cmd::Forward(c)) => forwarder.command(c),
                 Some(Cmd::OpenSftp(reply)) => {
                     let r = session
                         .open_sftp()
@@ -859,6 +899,7 @@ async fn run(
             },
         }
     }
+    drop(forwarder);
     let _ = session.disconnect().await;
     if ctl.is_some() {
         // The connection ended in control mode: keep the session name for

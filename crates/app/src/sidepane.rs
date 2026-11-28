@@ -16,6 +16,8 @@ pub enum Page {
     Sessions,
     /// SFTP browser of the active tab (drawn by the app).
     Files,
+    /// Port forwards of the active tab (drawn by the app).
+    Forwards,
     /// Settings.
     Settings,
 }
@@ -68,12 +70,13 @@ impl SidePane {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.page, Page::Sessions, "Sessions");
             ui.selectable_value(&mut self.page, Page::Files, "Files");
+            ui.selectable_value(&mut self.page, Page::Forwards, "Forwards");
             ui.selectable_value(&mut self.page, Page::Settings, "Settings");
         });
         ui.separator();
         match self.page {
             Page::Sessions => self.sessions(ui, profiles),
-            Page::Files => None,
+            Page::Files | Page::Forwards => None,
             Page::Settings => {
                 egui::ScrollArea::vertical().show(ui, |ui| settings_page(ui, settings, files));
                 None
@@ -177,6 +180,13 @@ impl SidePane {
                             sub.push(' ');
                         }
                         sub.push_str(&format!("via {}", via.join(", ")));
+                    }
+                    if !p.forwards.is_empty() {
+                        if !sub.is_empty() {
+                            sub.push_str(" · ");
+                        }
+                        let n = p.forwards.len();
+                        sub.push_str(&format!("{n} forward{}", if n == 1 { "" } else { "s" }));
                     }
                     if !sub.is_empty() {
                         ui.weak(RichText::new(sub).small());
