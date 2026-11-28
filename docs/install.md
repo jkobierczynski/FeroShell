@@ -95,8 +95,9 @@ the current session again next to it; **Connect in split** in a session's
 context menu (side pane) opens another server there; right-click a folder
 in the session list and choose **Open all in one tab** to get its sessions
 in a grid. Click a pane or use Ctrl+Shift+arrows to move between panes,
-drag the dividers to resize (the grab area reaches a few points into the
-panes on both sides; the pointer turns into a resize arrow), and close a
+drag the single-line dividers to resize (the grab area reaches a few
+points into the panes on both sides; the pointer turns into a resize
+arrow and the line lights up), and close a
 pane with its × or Ctrl+Shift+W.
 
 To move a pane, drag its title strip: onto the edge of another pane to
@@ -121,7 +122,7 @@ size the default for all terminals.
 **Broadcast input** (Ctrl+Shift+I, or **Session › Broadcast input**) types
 what you type into every pane of the tab, or with *All terminals in all
 tabs* into every open terminal. A red banner says how many terminals
-receive it, and receiving panes have a red border. Click *receiving* in a
+receive it, and receiving panes have a red title strip. Click *receiving* in a
 pane's title strip to leave that pane out. Keys such as the arrows are sent
 the way each terminal expects (a shell and `vim` next to each other both
 work); mouse clicks and scrolling stay in the pane you are in. Passwords
