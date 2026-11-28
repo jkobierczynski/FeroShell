@@ -13,7 +13,14 @@
 //! those are asked for next. Passwords are never stored. A key passphrase is
 //! looked up in, and on request saved to, the [`Secrets`] store, keyed by the
 //! key's fingerprint.
+//!
+//! tmux control mode: when the shell runs `tmux -CC` (or the profile asks
+//! for a tmux session), the channel's output switches to tmux's control
+//! protocol. The task then keeps one [`Terminal`] per tmux pane and
+//! publishes the windows and layouts as a [`TmuxView`]; the UI shows them
+//! as tabs and splits and sends [`TmuxCmd`]s back.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,6 +33,7 @@ use fero_core::ssh::{
     decode_private_key, inspect_private_key,
 };
 use fero_core::term::{Terminal, TerminalEvent, TerminalSettings};
+use fero_core::tmux::{self, Controller, Demux, Layout, PaneId, Segment, Split, WindowId};
 use fero_core::traits::{BoxFuture, SecretId, Secrets};
 use feroshell_platform::{FileStorage, SystemAgent, TcpConnector};
 use tokio::sync::{mpsc, oneshot};
@@ -42,6 +50,32 @@ pub struct SessionConfig {
     pub terminal: TerminalSettings,
     /// Offer to remember key passphrases in the keychain.
     pub offer_keychain: bool,
+    /// After a reconnect: reattach this tmux session (it was attached with
+    /// `tmux -CC` typed into the shell when the connection was lost).
+    pub reattach_tmux: Option<TmuxTarget>,
+}
+
+/// A tmux session to reattach to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmuxTarget {
+    /// The server's socket path (empty: the default server).
+    pub socket: String,
+    /// The session name.
+    pub session: String,
+}
+
+impl TmuxTarget {
+    /// The command to type into a shell to reattach. Both parts came from
+    /// tmux and are quoted.
+    #[must_use]
+    pub fn command(&self) -> String {
+        let mut c = "tmux".to_owned();
+        if !self.socket.is_empty() {
+            c.push_str(&format!(" -S {}", tmux::quote(&self.socket)));
+        }
+        c.push_str(&format!(" -CC attach -t {}", tmux::quote(&self.session)));
+        c
+    }
 }
 
 /// Why a session ended badly.
@@ -157,10 +191,60 @@ pub enum Answer {
 /// Result of opening SFTP on a session.
 pub type SftpResult = Result<Arc<Sftp>, String>;
 
+/// A tmux window, for the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmuxWindow {
+    /// Id.
+    pub id: WindowId,
+    /// Index (the number tmux shows).
+    pub index: u32,
+    /// Name (sanitised).
+    pub name: String,
+    /// Layout, once known.
+    pub layout: Option<Layout>,
+    /// Active pane.
+    pub active_pane: Option<PaneId>,
+}
+
+/// The tmux session shown in control mode.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TmuxView {
+    /// Session name.
+    pub session: String,
+    /// Windows by index.
+    pub windows: Vec<TmuxWindow>,
+    /// The session's active window.
+    pub active_window: Option<WindowId>,
+}
+
+/// Something for tmux to do.
+#[derive(Debug, Clone)]
+pub enum TmuxCmd {
+    /// Set the size of the area the windows are drawn in.
+    Resize(u16, u16),
+    /// Open a window.
+    NewWindow,
+    /// Split a pane.
+    Split(PaneId, Split),
+    /// Make a window active.
+    SelectWindow(WindowId),
+    /// Make a pane active.
+    SelectPane(PaneId),
+    /// Close a pane.
+    KillPane(PaneId),
+    /// Close a window.
+    KillWindow(WindowId),
+    /// Leave control mode; the tmux session keeps running.
+    Detach,
+}
+
 enum Cmd {
     Input(Vec<u8>),
     Resize(u16, u16, u32, u32),
     OpenSftp(oneshot::Sender<SftpResult>),
+    Keys(PaneId, Vec<u8>),
+    KeyName(PaneId, String, Vec<u8>),
+    Tmux(TmuxCmd),
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -180,6 +264,14 @@ struct Shared {
     clipboard: Mutex<Option<String>>,
     bell: AtomicBool,
     wake: Wake,
+    /// Control mode: the windows, and one terminal per pane.
+    tmux: Mutex<Option<TmuxView>>,
+    panes: Mutex<HashMap<PaneId, Arc<Mutex<Terminal>>>>,
+    /// The attached tmux session, kept when the connection drops so a
+    /// reconnect can reattach; cleared when control mode ends.
+    tmux_session: Mutex<Option<TmuxTarget>>,
+    /// tmux's reason for ending control mode.
+    tmux_exit: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -267,6 +359,10 @@ impl SessionHandle {
             clipboard: Mutex::new(None),
             bell: AtomicBool::new(false),
             wake: Arc::new(wake),
+            tmux: Mutex::new(None),
+            panes: Mutex::new(HashMap::new()),
+            tmux_session: Mutex::new(None),
+            tmux_exit: Mutex::new(None),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -353,10 +449,45 @@ impl SessionHandle {
         self.shared.bell.swap(false, Ordering::Relaxed)
     }
 
+    /// The tmux session in control mode, if any.
+    #[must_use]
+    pub fn tmux(&self) -> Option<TmuxView> {
+        lock(&self.shared.tmux).clone()
+    }
+
+    /// The tmux session to reattach after a reconnect, if control mode was
+    /// active when the connection ended.
+    #[must_use]
+    pub fn tmux_session(&self) -> Option<TmuxTarget> {
+        lock(&self.shared.tmux_session).clone()
+    }
+
+    /// A tmux pane, for drawing and typing.
+    #[must_use]
+    pub fn tmux_pane(&self, pane: PaneId) -> Option<PaneIo> {
+        let terminal = lock(&self.shared.panes).get(&pane)?.clone();
+        Some(PaneIo {
+            pane,
+            terminal,
+            cmd: self.cmd.clone(),
+        })
+    }
+
+    /// Ask tmux to do something (control mode only).
+    pub fn tmux_command(&self, c: TmuxCmd) {
+        if self.tmux().is_some() {
+            let _ = self.cmd.send(Cmd::Tmux(c));
+        }
+    }
+
     /// Send bytes to the shell (keyboard input, paste). Jumps back to the
-    /// live screen, as terminals do when you type.
+    /// live screen, as terminals do when you type. Ignored in tmux control
+    /// mode: the shell's input is tmux's command channel then.
     pub fn send(&self, bytes: Vec<u8>) {
-        if bytes.is_empty() || !matches!(self.status(), Status::Connected(_)) {
+        if bytes.is_empty()
+            || !matches!(self.status(), Status::Connected(_))
+            || self.tmux().is_some()
+        {
             return;
         }
         self.terminal().scroll_to_bottom();
@@ -397,6 +528,53 @@ impl SessionHandle {
             .cmd
             .send(Cmd::Resize(cols, rows, pixel_width, pixel_height));
         (self.shared.wake)();
+    }
+}
+
+/// One tmux pane: its terminal, and typing into it.
+pub struct PaneIo {
+    pane: PaneId,
+    terminal: Arc<Mutex<Terminal>>,
+    cmd: mpsc::UnboundedSender<Cmd>,
+}
+
+impl crate::view::TermIo for PaneIo {
+    fn terminal(&self) -> MutexGuard<'_, Terminal> {
+        lock(&self.terminal)
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            lock(&self.terminal).scroll_to_bottom();
+            let _ = self.cmd.send(Cmd::Keys(self.pane, bytes));
+        }
+    }
+
+    /// tmux decides pane sizes (see [`TmuxCmd::Resize`]).
+    fn resize(&self, _cols: u16, _rows: u16, _pw: u32, _ph: u32) {}
+
+    fn send_key(&self, key: crate::input::Key, mods: crate::input::Mods, encoded: Vec<u8>) {
+        match crate::input::tmux_key_name(key, mods) {
+            Some(name) => {
+                lock(&self.terminal).scroll_to_bottom();
+                let _ = self.cmd.send(Cmd::KeyName(self.pane, name, encoded));
+            }
+            None => self.send(encoded),
+        }
+    }
+}
+
+impl crate::view::TermIo for SessionHandle {
+    fn terminal(&self) -> MutexGuard<'_, Terminal> {
+        SessionHandle::terminal(self)
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        SessionHandle::send(self, bytes);
+    }
+
+    fn resize(&self, cols: u16, rows: u16, pw: u32, ph: u32) {
+        SessionHandle::resize(self, cols, rows, pw, ph);
     }
 }
 
@@ -489,7 +667,12 @@ async fn run(
         )
     };
     let pty = PtyRequest::new(u32::from(cols), u32::from(rows));
-    let channel = session.open_shell(&pty).await.map_err(other)?;
+    let tmux_profile = cfg.profile.tmux_command();
+    let channel = match &tmux_profile {
+        Some(command) => session.open_exec(command, Some(&pty)).await,
+        None => session.open_shell(&pty).await,
+    }
+    .map_err(other)?;
     let summary = session
         .negotiated()
         .map(|n| format!("{} · {} · {}", n.kex, n.host_key, n.cipher))
@@ -497,27 +680,55 @@ async fn run(
     shared.set_status(Status::Connected(summary));
 
     let (mut reader, writer) = channel.split();
+    if tmux_profile.is_none()
+        && let Some(name) = &cfg.reattach_tmux
+    {
+        // Typed into the new shell, as the user did before. The name came
+        // from tmux and is quoted for the shell.
+        let line = format!("{}\r", name.command());
+        writer.write(line.as_bytes()).await.map_err(other)?;
+    }
+    // Also for a profile's tmux command: control mode starts when tmux
+    // announces it, so an error (no tmux on the server, a tmux too old for
+    // control mode) shows as ordinary output in the tab.
+    let mut demux = Demux::new();
+    let mut ctl: Option<Controller> = None;
+    let mut detached = false;
     let mut exit = None;
     loop {
         tokio::select! {
             ev = reader.next_event() => match ev {
                 Some(ChannelEvent::Data(d) | ChannelEvent::ExtendedData { data: d, .. }) => {
-                    let (responses, events) = {
-                        let mut t = lock(terminal);
-                        t.advance(&d);
-                        (t.take_responses(), t.take_events())
-                    };
-                    for e in events {
-                        match e {
-                            TerminalEvent::Title(s) => *lock(&shared.title) = Some(s),
-                            TerminalEvent::ResetTitle => *lock(&shared.title) = None,
-                            TerminalEvent::Bell => shared.bell.store(true, Ordering::Relaxed),
-                            TerminalEvent::ClipboardWrite(s) => *lock(&shared.clipboard) = Some(s),
-                            _ => {}
+                    for seg in demux.feed(&d) {
+                        match seg {
+                            Segment::Terminal(bytes) => {
+                                let responses = feed_terminal(terminal, shared, &bytes, false);
+                                if !responses.is_empty() && ctl.is_none() {
+                                    writer.write(&responses).await.map_err(other)?;
+                                }
+                            }
+                            Segment::ControlStart => {
+                                ctl = Some(start_control(terminal, shared, cfg));
+                            }
+                            Segment::Control(item) => {
+                                if let Some(c) = &mut ctl {
+                                    for e in c.handle(item) {
+                                        tmux_event(c, shared, cfg, e);
+                                    }
+                                }
+                            }
+                            Segment::ControlEnd => {
+                                ctl = None;
+                                detached = true;
+                                end_control(terminal, shared);
+                            }
                         }
                     }
-                    if !responses.is_empty() {
-                        writer.write(&responses).await.map_err(other)?;
+                    if let Some(c) = &mut ctl {
+                        let out = c.take_output();
+                        if !out.is_empty() {
+                            writer.write(&out).await.map_err(other)?;
+                        }
                     }
                     (shared.wake)();
                 }
@@ -526,7 +737,31 @@ async fn run(
                 None => break,
             },
             c = cmd.recv() => match c {
-                Some(Cmd::Input(b)) => writer.write(&b).await.map_err(other)?,
+                Some(Cmd::Input(b)) => {
+                    if ctl.is_none() {
+                        writer.write(&b).await.map_err(other)?;
+                    }
+                }
+                Some(Cmd::Keys(pane, b)) => {
+                    if let Some(c) = &mut ctl {
+                        c.send_keys(pane, &b);
+                        writer.write(&c.take_output()).await.map_err(other)?;
+                    }
+                }
+                Some(Cmd::KeyName(pane, name, encoded)) => {
+                    if let Some(c) = &mut ctl {
+                        if !c.send_key(pane, &name) {
+                            c.send_keys(pane, &encoded);
+                        }
+                        writer.write(&c.take_output()).await.map_err(other)?;
+                    }
+                }
+                Some(Cmd::Tmux(t)) => {
+                    if let Some(c) = &mut ctl {
+                        tmux_command(c, t);
+                        writer.write(&c.take_output()).await.map_err(other)?;
+                    }
+                }
                 Some(Cmd::Resize(c, r, pw, ph)) => writer
                     .resize(u32::from(c), u32::from(r), pw, ph)
                     .await
@@ -548,11 +783,218 @@ async fn run(
         }
     }
     let _ = session.disconnect().await;
+    if ctl.is_some() {
+        // The connection ended in control mode: keep the session name for
+        // a reconnect, drop the panes.
+        *lock(&shared.tmux) = None;
+        lock(&shared.panes).clear();
+    }
     Ok(match exit {
+        _ if detached && tmux_profile.is_some() => "tmux detached".into(),
         Some(0) => "the shell exited".into(),
         Some(s) => format!("the shell exited with status {s}"),
         None => "the connection was closed".into(),
     })
+}
+
+/// Feed terminal bytes; returns the terminal's answers (device attributes,
+/// cursor reports) for the other side. Pane terminals don't set the title.
+fn feed_terminal(terminal: &Mutex<Terminal>, shared: &Shared, bytes: &[u8], pane: bool) -> Vec<u8> {
+    let (responses, events) = {
+        let mut t = lock(terminal);
+        t.advance(bytes);
+        (t.take_responses(), t.take_events())
+    };
+    for e in events {
+        match e {
+            TerminalEvent::Title(s) if !pane => *lock(&shared.title) = Some(s),
+            TerminalEvent::ResetTitle if !pane => *lock(&shared.title) = None,
+            TerminalEvent::Bell => shared.bell.store(true, Ordering::Relaxed),
+            TerminalEvent::ClipboardWrite(s) => *lock(&shared.clipboard) = Some(s),
+            _ => {}
+        }
+    }
+    responses
+}
+
+/// Scrollback fetched per pane when attaching.
+const TMUX_HISTORY: u32 = 2000;
+
+fn start_control(terminal: &Mutex<Terminal>, shared: &Shared, cfg: &SessionConfig) -> Controller {
+    let (cols, rows) = {
+        let mut t = lock(terminal);
+        t.advance(b"\r\n\x1b[0m\x1b[2m--- tmux control mode ---\x1b[0m\r\n");
+        (
+            u16::try_from(t.cols()).unwrap_or(80),
+            u16::try_from(t.rows()).unwrap_or(24),
+        )
+    };
+    *lock(&shared.tmux) = Some(TmuxView::default());
+    lock(&shared.panes).clear();
+    let history = u32::try_from(cfg.terminal.scrollback_lines)
+        .unwrap_or(TMUX_HISTORY)
+        .min(TMUX_HISTORY);
+    Controller::new(cols, rows, history)
+}
+
+fn end_control(terminal: &Mutex<Terminal>, shared: &Shared) {
+    *lock(&shared.tmux) = None;
+    *lock(&shared.tmux_session) = None;
+    lock(&shared.panes).clear();
+    // The reason is sanitised by fero-core.
+    let reason = lock(&shared.tmux_exit)
+        .take()
+        .unwrap_or_else(|| "detached".into());
+    lock(terminal).advance(format!("\x1b[0m\x1b[2m--- tmux: {reason} ---\x1b[0m\r\n").as_bytes());
+}
+
+/// tmux before 3.0 has no `send-keys -H`, so typing would not work.
+fn tmux_too_old(version: &str) -> bool {
+    let digits: String = version
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u32>().is_ok_and(|major| major < 3)
+}
+
+fn tmux_command(c: &mut Controller, t: TmuxCmd) {
+    match t {
+        TmuxCmd::Resize(cols, rows) => c.resize(cols, rows),
+        TmuxCmd::NewWindow => c.new_window(),
+        TmuxCmd::Split(p, d) => c.split(p, d),
+        TmuxCmd::SelectWindow(w) => c.select_window(w),
+        TmuxCmd::SelectPane(p) => c.select_pane(p),
+        TmuxCmd::KillPane(p) => c.kill_pane(p),
+        TmuxCmd::KillWindow(w) => c.kill_window(w),
+        TmuxCmd::Detach => c.detach(),
+    }
+}
+
+/// Publish the controller's windows for the UI.
+fn publish(c: &Controller, shared: &Shared) {
+    let mut view = lock(&shared.tmux);
+    let Some(v) = view.as_mut() else { return };
+    let mut windows: Vec<TmuxWindow> = c
+        .windows()
+        .values()
+        .map(|w| TmuxWindow {
+            id: w.id,
+            index: w.index,
+            name: w.name.clone(),
+            layout: w.layout.clone(),
+            active_pane: w.active_pane,
+        })
+        .collect();
+    windows.sort_by_key(|w| w.index);
+    v.windows = windows;
+}
+
+fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux::Event) {
+    use tmux::Event as E;
+    let new_term = |cols: u16, rows: u16| {
+        Arc::new(Mutex::new(Terminal::new(
+            cols.max(2),
+            rows.max(1),
+            cfg.terminal.clone(),
+        )))
+    };
+    match e {
+        E::Server { version, socket } => {
+            if let Some(t) = lock(&shared.tmux_session).as_mut() {
+                t.socket = socket;
+            }
+            if tmux_too_old(&version) {
+                shared.notice(format!(
+                    "tmux {version} is too old for control mode (3.0 or later is needed)"
+                ));
+            }
+        }
+        E::Exit { reason } => *lock(&shared.tmux_exit) = reason,
+        E::Attached { session } => {
+            *lock(&shared.tmux_session) = Some(TmuxTarget {
+                socket: String::new(),
+                session: session.clone(),
+            });
+            if let Some(v) = lock(&shared.tmux).as_mut() {
+                *v = TmuxView {
+                    session,
+                    ..TmuxView::default()
+                };
+            }
+            lock(&shared.panes).clear();
+        }
+        E::WindowAdded(_) | E::WindowRenamed { .. } | E::ActivePane { .. } => publish(c, shared),
+        E::WindowClosed(_) => {
+            publish(c, shared);
+            let live: Vec<PaneId> = c
+                .windows()
+                .values()
+                .filter_map(|w| w.layout.as_ref())
+                .flat_map(Layout::panes)
+                .collect();
+            lock(&shared.panes).retain(|p, _| live.contains(p));
+        }
+        E::Layout { window, layout } => {
+            {
+                let mut panes = lock(&shared.panes);
+                // Panes that left this window's layout are closed (or moved;
+                // then the other window's layout adds them back).
+                let in_layout = layout.panes();
+                let others: Vec<PaneId> = c
+                    .windows()
+                    .values()
+                    .filter(|w| w.id != window)
+                    .filter_map(|w| w.layout.as_ref())
+                    .flat_map(Layout::panes)
+                    .collect();
+                panes.retain(|p, _| in_layout.contains(p) || others.contains(p));
+                for p in in_layout {
+                    let Some(cell) = layout.find(p) else { continue };
+                    match panes.get(&p) {
+                        Some(t) => lock(t).resize(cell.cols.max(2), cell.rows.max(1)),
+                        None => {
+                            panes.insert(p, new_term(cell.cols, cell.rows));
+                        }
+                    }
+                }
+            }
+            publish(c, shared);
+        }
+        E::ActiveWindow(w) => {
+            if let Some(v) = lock(&shared.tmux).as_mut() {
+                v.active_window = Some(w);
+            }
+        }
+        E::PaneSnapshot { pane, data } => {
+            let size = c
+                .window_of(pane)
+                .and_then(|w| {
+                    c.windows()[&w]
+                        .layout
+                        .as_ref()?
+                        .find(pane)
+                        .map(|l| (l.cols, l.rows))
+                })
+                .unwrap_or((80, 24));
+            let t = new_term(size.0, size.1);
+            let responses = feed_terminal(&t, shared, &data, true);
+            drop(responses); // answers to old queries are stale
+            lock(&shared.panes).insert(pane, t);
+        }
+        E::PaneOutput { pane, data } => {
+            let t = lock(&shared.panes).get(&pane).cloned();
+            if let Some(t) = t {
+                let responses = feed_terminal(&t, shared, &data, true);
+                if !responses.is_empty() {
+                    c.send_keys(pane, &responses);
+                }
+            }
+        }
+        E::CommandFailed { message, .. } => shared.notice(format!("tmux: {message}")),
+        E::Message(m) => shared.notice(format!("tmux: {m}")),
+        _ => {}
+    }
 }
 
 fn remaining(r: &AuthResult) -> &[AuthMethod] {
@@ -739,4 +1181,35 @@ async fn key_file(
         decode_private_key(&text, None).map_err(other)?
     };
     session.authenticate_key(Arc::new(key)).await.map_err(other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reattach_command_is_quoted() {
+        let t = TmuxTarget {
+            socket: "/tmp/tmux-1000/my sock".into(),
+            session: "it's".into(),
+        };
+        assert_eq!(
+            t.command(),
+            r"tmux -S '/tmp/tmux-1000/my sock' -CC attach -t 'it'\''s'"
+        );
+        let d = TmuxTarget {
+            socket: String::new(),
+            session: "main".into(),
+        };
+        assert_eq!(d.command(), "tmux -CC attach -t 'main'");
+    }
+
+    #[test]
+    fn old_tmux_versions() {
+        assert!(tmux_too_old("2.9a"));
+        assert!(!tmux_too_old("3.0"));
+        assert!(!tmux_too_old("3.4"));
+        assert!(!tmux_too_old("next-3.6"));
+        assert!(!tmux_too_old("openbsd-7.4"));
+    }
 }

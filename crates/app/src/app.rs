@@ -19,10 +19,12 @@ use crate::dialogs::{
 use crate::files::{ActiveTab, Files};
 use crate::fonts;
 use crate::profiles::ProfileStore;
-use crate::session::{SessionConfig, SessionHandle, Status};
+use crate::session::{SessionConfig, SessionHandle, Status, TmuxCmd};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
 use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
+use crate::tmux_ui::{PanelAction, TmuxTab};
 use crate::view::{TerminalView, app_mods};
+use fero_core::tmux::{PaneId, Split, WindowId};
 
 /// Everything the app needs from `main`.
 pub struct Startup {
@@ -43,6 +45,7 @@ struct Tab {
     view: TerminalView,
     prompt: PromptState,
     activity: bool,
+    tmux: TmuxTab,
 }
 
 impl Tab {
@@ -61,6 +64,14 @@ impl Tab {
     fn connected(&self) -> bool {
         !self.session.status().is_finished()
     }
+
+    /// The shown tmux window and its focused pane, in control mode.
+    fn tmux_focus(&self) -> Option<(WindowId, PaneId)> {
+        let view = self.session.tmux()?;
+        let id = self.tmux.window?;
+        let w = view.windows.iter().find(|w| w.id == id)?;
+        Some((id, self.tmux.focused(w)?))
+    }
 }
 
 enum Modal {
@@ -69,6 +80,8 @@ enum Modal {
     ConfirmQuit,
     ConfirmCloseTab(u64),
     ConfirmDelete(String),
+    ConfirmKillPane(u64, PaneId),
+    ConfirmKillWindow(u64, WindowId),
 }
 
 /// Commands from menus, shortcuts, buttons and the side pane, applied at
@@ -95,6 +108,12 @@ enum Action {
     Quit,
     ForceQuit,
     ForgetPassphrase(String),
+    /// Show a tmux window of a tab (`None`: the control-mode panel).
+    TmuxShow(u64, Option<WindowId>),
+    /// Send a command to a tab's tmux.
+    Tmux(u64, TmuxCmd),
+    /// Split the focused pane of the active tab.
+    TmuxSplit(Split),
 }
 
 struct Toast {
@@ -204,6 +223,7 @@ impl App {
                 .with_clipboard_write(s.allow_clipboard_write)
                 .with_title_change(s.allow_title_change),
             offer_keychain: s.offer_keychain,
+            reattach_tmux: None,
         }
     }
 
@@ -215,9 +235,15 @@ impl App {
     ) -> SessionHandle {
         let wake_ctx = ctx.clone();
         let (cols, rows) = reuse.map_or((80, 24), SessionHandle::size);
+        let mut config = self.session_config(profile);
+        // A tmux session attached by hand is reattached the same way; one
+        // from the profile is reattached by the profile's own command.
+        if config.profile.tmux_session.trim().is_empty() {
+            config.reattach_tmux = reuse.and_then(SessionHandle::tmux_session);
+        }
         SessionHandle::start(
             self.runtime.handle(),
-            self.session_config(profile),
+            config,
             self.keychain.clone(),
             reuse.map(SessionHandle::terminal_arc),
             cols,
@@ -235,6 +261,7 @@ impl App {
             view: TerminalView::default(),
             prompt: PromptState::default(),
             activity: false,
+            tmux: TmuxTab::default(),
         });
         self.next_tab_id += 1;
         self.active = self.tabs.len() - 1;
@@ -260,6 +287,8 @@ impl App {
             (Key::A, 5),
             (Key::B, 6),
             (Key::F, 11),
+            (Key::E, 12),
+            (Key::O, 13),
             (Key::R, 7),
             (Key::Plus, 8),
             (Key::Equals, 8),
@@ -272,7 +301,11 @@ impl App {
                     0 => Action::QuickConnect,
                     1 => Action::NewProfile,
                     2 => match self.active_tab() {
-                        Some(t) => Action::CloseTab(t.id),
+                        // In a tmux window: close the focused pane.
+                        Some(t) => match t.tmux_focus() {
+                            Some((_, p)) => Action::ShowModal(Modal::ConfirmKillPane(t.id, p)),
+                            None => Action::CloseTab(t.id),
+                        },
                         None => continue,
                     },
                     3 => Action::Copy,
@@ -286,6 +319,8 @@ impl App {
                     8 => Action::Zoom(1.0),
                     9 => Action::Zoom(-1.0),
                     11 => Action::ShowFiles,
+                    12 => Action::TmuxSplit(Split::Right),
+                    13 => Action::TmuxSplit(Split::Down),
                     _ => Action::ZoomReset,
                 });
             }
@@ -350,6 +385,62 @@ impl App {
                     has_tab,
                     Action::CloseTab(active.unwrap_or(0)),
                 );
+                let tmux_tab = self
+                    .tabs
+                    .get(self.active)
+                    .filter(|t| t.tmux.active)
+                    .map(|t| (t.id, t.tmux_focus()));
+                if let Some((id, focus)) = tmux_tab {
+                    ui.separator();
+                    ui.menu_button("tmux", |ui| {
+                        act(
+                            ui,
+                            "New window",
+                            None,
+                            true,
+                            Action::Tmux(id, TmuxCmd::NewWindow),
+                        );
+                        act(
+                            ui,
+                            "Split right",
+                            Some(key("E")),
+                            focus.is_some(),
+                            Action::TmuxSplit(Split::Right),
+                        );
+                        act(
+                            ui,
+                            "Split below",
+                            Some(key("O")),
+                            focus.is_some(),
+                            Action::TmuxSplit(Split::Down),
+                        );
+                        if let Some((w, p)) = focus {
+                            act(
+                                ui,
+                                "Close pane…",
+                                Some(key("W")),
+                                true,
+                                Action::ShowModal(Modal::ConfirmKillPane(id, p)),
+                            );
+                            act(
+                                ui,
+                                "Close window…",
+                                None,
+                                true,
+                                Action::ShowModal(Modal::ConfirmKillWindow(id, w)),
+                            );
+                        }
+                        ui.separator();
+                        act(
+                            ui,
+                            "Show control-mode panel",
+                            None,
+                            true,
+                            Action::TmuxShow(id, None),
+                        );
+                        act(ui, "Detach", None, true, Action::Tmux(id, TmuxCmd::Detach));
+                    });
+                }
                 ui.separator();
                 act(
                     ui,
@@ -460,8 +551,9 @@ impl App {
                     Status::Failed(_) => Color32::from_rgb(0xe0, 0x60, 0x50),
                 };
                 let selected = i == self.active;
+                let main_shown = selected && (!t.tmux.active || t.tmux.window.is_none());
                 egui::Frame::NONE
-                    .fill(if selected {
+                    .fill(if main_shown {
                         ui.visuals().selection.bg_fill.gamma_multiply(0.5)
                     } else {
                         ui.visuals().faint_bg_color
@@ -471,7 +563,11 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("●").color(dot).small());
-                            let mut title = RichText::new(t.title());
+                            let mut title = RichText::new(if t.tmux.active {
+                                format!("{} · tmux", t.title())
+                            } else {
+                                t.title()
+                            });
                             if t.activity && !selected {
                                 title = title.color(Color32::from_rgb(0xe0, 0xa0, 0x40));
                             }
@@ -489,6 +585,50 @@ impl App {
                             }
                         });
                     });
+                if let Some(view) = t.session.tmux() {
+                    for w in &view.windows {
+                        let shown = selected && t.tmux.window == Some(w.id);
+                        egui::Frame::NONE
+                            .fill(if shown {
+                                ui.visuals().selection.bg_fill.gamma_multiply(0.5)
+                            } else {
+                                ui.visuals().faint_bg_color
+                            })
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .corner_radius(4)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let label = RichText::new(format!("{}: {}", w.index, w.name));
+                                    let r = ui
+                                        .add(egui::Label::new(label).sense(egui::Sense::click()))
+                                        .on_hover_text(format!(
+                                            "tmux window in \"{}\"",
+                                            view.session
+                                        ));
+                                    if r.clicked() {
+                                        self.actions.push(Action::TmuxShow(t.id, Some(w.id)));
+                                    }
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Close tmux window")
+                                        .clicked()
+                                    {
+                                        self.actions.push(Action::ShowModal(
+                                            Modal::ConfirmKillWindow(t.id, w.id),
+                                        ));
+                                    }
+                                });
+                            });
+                    }
+                    if ui
+                        .small_button("+")
+                        .on_hover_text("New tmux window")
+                        .clicked()
+                    {
+                        self.actions.push(Action::Tmux(t.id, TmuxCmd::NewWindow));
+                    }
+                    ui.separator();
+                }
             }
             if ui
                 .small_button("+")
@@ -544,14 +684,50 @@ impl App {
         tab.activity = false;
         let area = ui.available_rect_before_wrap();
         let status = tab.session.status();
-        let out = tab.view.show(
-            ui,
-            area,
-            &tab.session,
-            &font,
-            keyboard && !status.is_finished(),
-            copy_on_select,
-        );
+        let tmux = tab.session.tmux();
+        let out = match &tmux {
+            Some(view) => {
+                let window = tab
+                    .tmux
+                    .window
+                    .and_then(|id| view.windows.iter().find(|w| w.id == id));
+                match window {
+                    Some(w) => tab.tmux.show_window(
+                        ui,
+                        area,
+                        &tab.session,
+                        w,
+                        &font,
+                        keyboard,
+                        copy_on_select,
+                    ),
+                    None => {
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                        match crate::tmux_ui::panel(&mut child, view) {
+                            Some(PanelAction::Show(w)) => {
+                                self.actions.push(Action::TmuxShow(tab.id, Some(w)));
+                            }
+                            Some(PanelAction::NewWindow) => {
+                                self.actions.push(Action::Tmux(tab.id, TmuxCmd::NewWindow));
+                            }
+                            Some(PanelAction::Detach) => {
+                                self.actions.push(Action::Tmux(tab.id, TmuxCmd::Detach));
+                            }
+                            None => {}
+                        }
+                        crate::view::ViewOutput::default()
+                    }
+                }
+            }
+            None => tab.view.show(
+                ui,
+                area,
+                &tab.session,
+                &font,
+                keyboard && !status.is_finished(),
+                copy_on_select,
+            ),
+        };
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);
         }
@@ -618,6 +794,7 @@ impl App {
         let keychain_name = Keychain::backend_name();
         let mut toasts = Vec::new();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.tmux.sync(tab.session.tmux().as_ref());
             for n in tab.session.take_notices() {
                 toasts.push(format!("{}: {n}", tab.profile.name));
             }
@@ -744,6 +921,43 @@ impl App {
                     None => false,
                 }
             }
+            Modal::ConfirmKillPane(tab, pane) => {
+                let (tab, pane) = (*tab, *pane);
+                match dialogs::confirm(
+                    ctx,
+                    "kill-pane",
+                    "Close this pane?",
+                    "The tmux pane is closed and the program running in it is ended.",
+                    "Close pane",
+                ) {
+                    Some(true) => {
+                        self.actions
+                            .push(Action::Tmux(tab, TmuxCmd::KillPane(pane)));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Modal::ConfirmKillWindow(tab, window) => {
+                let (tab, window) = (*tab, *window);
+                match dialogs::confirm(
+                    ctx,
+                    "kill-window",
+                    "Close this tmux window?",
+                    "The window and all its panes are closed; the programs running in them \
+                     are ended. To keep them running, detach instead (Session › tmux).",
+                    "Close window",
+                ) {
+                    Some(true) => {
+                        self.actions
+                            .push(Action::Tmux(tab, TmuxCmd::KillWindow(window)));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
             Modal::ConfirmDelete(id) => {
                 let id = id.clone();
                 let name = self
@@ -858,23 +1072,63 @@ impl App {
                         tab.session = session;
                         tab.view.clear_selection();
                         tab.prompt = PromptState::default();
+                        tab.tmux = TmuxTab::default();
                     }
                 }
                 Action::Copy => {
-                    if let Some(t) = self.tabs.get(self.active)
-                        && let Some(text) = t.view.selected_text(&t.session)
-                    {
-                        ctx.copy_text(text);
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        let text = match t.tmux_focus() {
+                            Some((_, p)) => t
+                                .session
+                                .tmux_pane(p)
+                                .and_then(|io| t.tmux.view_mut(p).selected_text(&io)),
+                            None => t.view.selected_text(&t.session),
+                        };
+                        if let Some(text) = text {
+                            ctx.copy_text(text);
+                        }
                     }
                 }
                 Action::Paste => {
                     if let Some(t) = self.tabs.get_mut(self.active) {
-                        t.view.request_paste(ctx);
+                        match t.tmux_focus() {
+                            Some((_, p)) => t.tmux.view_mut(p).request_paste(ctx),
+                            None => t.view.request_paste(ctx),
+                        }
                     }
                 }
                 Action::SelectAll => {
                     if let Some(t) = self.tabs.get_mut(self.active) {
-                        t.view.select_all(&t.session);
+                        match t.tmux_focus() {
+                            Some((_, p)) => {
+                                if let Some(io) = t.session.tmux_pane(p) {
+                                    t.tmux.view_mut(p).select_all(&io);
+                                }
+                            }
+                            None => t.view.select_all(&t.session),
+                        }
+                    }
+                }
+                Action::TmuxShow(id, window) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.active = i;
+                        let tab = &mut self.tabs[i];
+                        tab.tmux.window = window;
+                        if let Some(w) = window {
+                            tab.session.tmux_command(TmuxCmd::SelectWindow(w));
+                        }
+                    }
+                }
+                Action::Tmux(id, c) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.tabs[i].session.tmux_command(c);
+                    }
+                }
+                Action::TmuxSplit(dir) => {
+                    if let Some(t) = self.tabs.get(self.active)
+                        && let Some((_, p)) = t.tmux_focus()
+                    {
+                        t.session.tmux_command(TmuxCmd::Split(p, dir));
                     }
                 }
                 Action::ToggleSidePane => self.side_pane_open = !self.side_pane_open,
@@ -883,11 +1137,37 @@ impl App {
                     self.side_pane.page = Page::Files;
                 }
                 Action::NextTab(d) => {
-                    if !self.tabs.is_empty() {
-                        let n = self.tabs.len().cast_signed();
-                        self.active = (self.active.cast_signed() + d)
-                            .rem_euclid(n)
-                            .cast_unsigned();
+                    // tmux windows count as tabs.
+                    let entries: Vec<(usize, Option<WindowId>)> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(i, t)| match t.session.tmux() {
+                            Some(v) if !v.windows.is_empty() => {
+                                v.windows.iter().map(|w| (i, Some(w.id))).collect()
+                            }
+                            _ => vec![(i, None)],
+                        })
+                        .collect();
+                    let current = self.tabs.get(self.active).map(|t| {
+                        (
+                            self.active,
+                            if t.tmux.active { t.tmux.window } else { None },
+                        )
+                    });
+                    if !entries.is_empty() {
+                        let pos = current
+                            .and_then(|c| entries.iter().position(|e| *e == c))
+                            .or_else(|| entries.iter().position(|e| e.0 == self.active))
+                            .unwrap_or(0);
+                        let n = entries.len().cast_signed();
+                        let (i, w) = entries[(pos.cast_signed() + d).rem_euclid(n).cast_unsigned()];
+                        self.active = i;
+                        if let Some(w) = w {
+                            let tab = &mut self.tabs[i];
+                            tab.tmux.window = Some(w);
+                            tab.session.tmux_command(TmuxCmd::SelectWindow(w));
+                        }
                     }
                 }
                 Action::Zoom(d) => {
@@ -1047,7 +1327,7 @@ impl eframe::App for App {
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         let show_tabs = match self.settings.settings.tab_bar {
             TabBar::Always => true,
-            TabBar::Auto => self.tabs.len() > 1,
+            TabBar::Auto => self.tabs.len() > 1 || self.tabs.iter().any(|t| t.tmux.active),
         };
         if show_tabs {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));

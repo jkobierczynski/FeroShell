@@ -259,8 +259,69 @@ pub fn encode_mouse(
     }
 }
 
+/// The tmux name of a key whose encoding depends on the terminal type
+/// (arrows, Home/End, Page Up/Down, Insert/Delete, F-keys, Shift+Tab), with
+/// its modifiers; `None` for keys that are the same everywhere (Enter,
+/// Backspace, Escape, Ctrl/Alt + character), which are sent as bytes.
+#[must_use]
+pub fn tmux_key_name(key: Key, mods: Mods) -> Option<String> {
+    let base = match key {
+        Key::Up => "Up".to_owned(),
+        Key::Down => "Down".to_owned(),
+        Key::Left => "Left".to_owned(),
+        Key::Right => "Right".to_owned(),
+        Key::Home => "Home".to_owned(),
+        Key::End => "End".to_owned(),
+        Key::PageUp => "PPage".to_owned(),
+        Key::PageDown => "NPage".to_owned(),
+        Key::Insert => "IC".to_owned(),
+        Key::Delete => "DC".to_owned(),
+        Key::F(n @ 1..=12) => format!("F{n}"),
+        Key::Tab if mods.shift && !mods.ctrl && !mods.alt => return Some("BTab".into()),
+        _ => return None,
+    };
+    let mut name = String::new();
+    if mods.ctrl {
+        name.push_str("C-");
+    }
+    if mods.alt {
+        name.push_str("M-");
+    }
+    if mods.shift {
+        name.push_str("S-");
+    }
+    name.push_str(&base);
+    Some(name)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tmux_names() {
+        let none = Mods::default();
+        let ctrl_shift = Mods {
+            shift: true,
+            ctrl: true,
+            alt: false,
+        };
+        assert_eq!(tmux_key_name(Key::Home, none).as_deref(), Some("Home"));
+        assert_eq!(
+            tmux_key_name(Key::Up, ctrl_shift).as_deref(),
+            Some("C-S-Up")
+        );
+        assert_eq!(tmux_key_name(Key::PageDown, none).as_deref(), Some("NPage"));
+        assert_eq!(tmux_key_name(Key::F(5), none).as_deref(), Some("F5"));
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        assert_eq!(tmux_key_name(Key::Tab, shift).as_deref(), Some("BTab"));
+        assert_eq!(tmux_key_name(Key::Tab, none), None);
+        assert_eq!(tmux_key_name(Key::Enter, none), None);
+        assert_eq!(tmux_key_name(Key::Char('a'), ctrl_shift), None);
+    }
+
     use super::*;
 
     const NONE: Mods = Mods {
