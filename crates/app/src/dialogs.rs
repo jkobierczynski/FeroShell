@@ -777,6 +777,14 @@ pub fn shortcut_list() -> Vec<(String, &'static str)> {
             format!("{m}+ / {m}- / {m}0"),
             "Larger / smaller / default font (this terminal)",
         ),
+        (
+            if cfg!(target_os = "macos") {
+                "Cmd+wheel".to_owned()
+            } else {
+                "Ctrl+wheel".to_owned()
+            },
+            "Font size of the terminal under the pointer",
+        ),
         ("Ctrl+Tab / Ctrl+Shift+Tab".into(), "Next / previous tab"),
         ("Shift+PageUp / PageDown".into(), "Scroll back / forward"),
         (

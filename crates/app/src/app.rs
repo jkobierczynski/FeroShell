@@ -161,6 +161,8 @@ enum Action {
     ZoomReset,
     /// Make the focused terminal's font size the default for all.
     ZoomForAll,
+    /// Change one terminal's font size (Ctrl+wheel over it).
+    ZoomTerminal(u64, f32),
     ShowModal(Modal),
     Quit,
     ForceQuit,
@@ -1736,6 +1738,9 @@ impl App {
             ),
         };
         let clicked = out.clicked;
+        if out.zoom != 0.0 {
+            self.actions.push(Action::ZoomTerminal(tab.id, out.zoom));
+        }
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);
         }
@@ -2482,6 +2487,15 @@ impl App {
                             crate::settings::Settings::default().font_size;
                     }
                 },
+                Action::ZoomTerminal(id, d) => {
+                    let default = self.settings.settings.font_size;
+                    if let Some(i) = self.tab_index(id) {
+                        let t = &mut self.tabs[i];
+                        let size = (t.font_size.unwrap_or(default) + d)
+                            .clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
+                        t.font_size = (size != default).then_some(size);
+                    }
+                }
                 Action::ZoomForAll => {
                     // This terminal's size becomes everyone's default.
                     if let Some(size) = self.tabs.get(self.active).and_then(|t| t.font_size) {

@@ -49,6 +49,9 @@ pub struct ViewOutput {
     pub copy: Option<String>,
     /// The user clicked into the view (it takes the keyboard).
     pub clicked: bool,
+    /// Ctrl+wheel (Cmd+wheel on macOS) over the view: change this
+    /// terminal's font size by this many points.
+    pub zoom: f32,
 }
 
 /// Per-tab view state: selection, scrolling and mouse tracking.
@@ -57,6 +60,8 @@ pub struct TerminalView {
     selection: Option<Selection>,
     dragging: bool,
     scroll_acc: f32,
+    /// Ctrl+wheel not yet worth a whole point.
+    zoom_acc: f32,
     /// Button held while the application tracks the mouse.
     reported_button: Option<MouseButton>,
     last_cell: Option<(usize, usize)>,
@@ -427,6 +432,21 @@ impl TerminalView {
                         s.head = to_grid(pos);
                     }
                 }
+                // Ctrl+wheel (Cmd+wheel on macOS) zooms instead of scrolling.
+                Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } if hovered && (modifiers.ctrl || modifiers.mac_cmd) => {
+                    let notches = match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y * 3.0,
+                        // Touchpads: about 50 points per step.
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                    };
+                    self.zoom_acc += notches;
+                }
                 Event::MouseWheel { unit, delta, .. } if hovered => {
                     #[allow(clippy::cast_precision_loss)]
                     let lines = match unit {
@@ -438,6 +458,13 @@ impl TerminalView {
                 }
                 _ => {}
             }
+        }
+        // At most one point per frame: some X servers deliver a wheel
+        // notch twice (core and XInput2 events), which would make every
+        // notch two points.
+        if self.zoom_acc.abs() >= 1.0 {
+            out.zoom = self.zoom_acc.signum();
+            self.zoom_acc = 0.0;
         }
         let whole = self.scroll_acc.trunc();
         if whole != 0.0 {
