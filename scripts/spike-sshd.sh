@@ -22,6 +22,9 @@ cat > "$D/shell.sh" <<'SH'
 # sshd passes the subsystem command with a trailing space.
 case "$SSH_ORIGINAL_COMMAND" in
   *sftp-server*) exec @SFTP_SERVER@ ;;
+  "") ;;
+  # A command (exec request), such as a profile's tmux command.
+  *) exec sh -c "$SSH_ORIGINAL_COMMAND" ;;
 esac
 exec env HISTFILE=/dev/null PS1='spike$ ' bash --noprofile --norc -i
 SH
