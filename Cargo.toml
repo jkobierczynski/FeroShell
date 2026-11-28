@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/platform"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Jurgen Kobierczynski"]
+repository = "https://github.com/jkobierczynski/FeroShell"
+
+[workspace.lints.rust]
+# Unsafe needs a local #[allow(unsafe_code)] plus a written justification.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+# Small single binary per platform.
+lto = true
+codegen-units = 1
+strip = true

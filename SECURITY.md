@@ -1,21 +1,29 @@
 # Security Policy
 
-## Supported Versions
+## Reporting a vulnerability
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Please **do not open a public issue** for security problems.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+Report vulnerabilities privately through GitHub:
+**Security → Report a vulnerability** on the FeroShell repository
+(GitHub private vulnerability reporting). Include a description, affected
+version or commit, and steps to reproduce if you have them.
 
-## Reporting a Vulnerability
+You should receive an acknowledgement within a few days. Fixes are developed
+privately and disclosed once a release is available.
 
-Use this section to tell people how to report a vulnerability.
+## Supported versions
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+FeroShell is pre-release. Only the latest commit on `main` receives security fixes.
+
+## Security design
+
+- Modern cryptography only; legacy algorithms (ssh-rsa/SHA-1, CBC, DH group1)
+  are off by default.
+- Strict host key verification: unknown keys require confirmation of the
+  fingerprint; changed keys block the connection.
+- No stored passwords; secrets go to the OS keychain and are zeroised after use
+  where practical.
+- Terminal output and server-provided strings are treated as untrusted.
+- Dependencies are checked in CI with `cargo audit` and `cargo deny`.
+- No telemetry.
