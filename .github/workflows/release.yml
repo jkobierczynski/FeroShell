@@ -4,13 +4,15 @@
 #   linux-x86_64    tar.gz with install.sh (per-user install, menu entry)
 #   macos-universal FeroShell.app (arm64 + x86_64), zipped, ad-hoc signed
 #   windows-x86_64  zip with feroshell.exe
-# Runs on version tags, on the phase 3 branch, and by hand.
+# Runs on every push to main (artifacts only), by hand, and on v* tags. A
+# tag also publishes a GitHub Release with the packages and SHA256SUMS; the
+# tag must match the version in Cargo.toml (v0.1.0 for 0.1.0).
 name: Release builds
 
 on:
   push:
+    branches: ["main", "hermes/release-publish"]
     tags: ["v*"]
-    branches: ["hermes/phase3-mvp"]
   workflow_dispatch:
 
 permissions:
@@ -18,7 +20,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a tag build halfway through publishing.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -94,8 +97,13 @@ jobs:
           codesign --force --deep --sign - "$APP"
           codesign --verify --verbose "$APP"
           lipo -archs "$APP/Contents/MacOS/feroshell"
-          cp LICENSE NOTICE docs/install.md dist/
-          (cd dist && ditto -c -k --keepParent FeroShell.app "feroshell-$V-macos-universal.zip" && rm -r FeroShell.app)
+          # One folder in the zip: the app plus licence and install notes.
+          D=dist/feroshell-$V-macos-universal
+          mkdir "$D"
+          mv "$APP" "$D/"
+          cp LICENSE NOTICE docs/install.md "$D/"
+          (cd dist && ditto -c -k --keepParent "feroshell-$V-macos-universal" "feroshell-$V-macos-universal.zip")
+          rm -r "$D"
           ls -l dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -133,3 +141,51 @@ jobs:
           name: feroshell-windows-x86_64
           path: dist/
           if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The only job that can write: it creates the release and uploads files.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check the tag matches the version
+        run: |
+          V=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print([p for p in json.load(sys.stdin)['packages'] if p['name']=='feroshell'][0]['version'])")
+          if [ "$GITHUB_REF_NAME" != "v$V" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $V (expected v$V)"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: feroshell-*
+          merge-multiple: true
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd artifacts
+          ls -l
+          sha256sum feroshell-*.tar.gz feroshell-*.zip > SHA256SUMS
+          cat SHA256SUMS
+          cat > notes.md <<EOF
+          FeroShell $GITHUB_REF_NAME
+
+          Downloads: Linux (x86_64, tar.gz), macOS (universal .app, zip),
+          Windows (x86_64, zip). Install steps:
+          https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/install.md
+
+          The builds are not code-signed or notarised yet: on macOS right-click
+          the app and choose Open the first time; on Windows SmartScreen may
+          warn (More info, Run anyway). Check downloads against SHA256SUMS.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "FeroShell $GITHUB_REF_NAME" --notes-file notes.md --verify-tag \
+            feroshell-*.tar.gz feroshell-*.zip SHA256SUMS
