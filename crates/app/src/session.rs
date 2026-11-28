@@ -622,6 +622,17 @@ impl SessionHandle {
         let _ = self.cmd.send(Cmd::Input(bytes));
     }
 
+    /// A handle that types into this shell, for broadcasting input from
+    /// another terminal.
+    #[must_use]
+    pub fn shell_io(&self) -> ShellIo {
+        ShellIo {
+            terminal: self.terminal.clone(),
+            shared: self.shared.clone(),
+            cmd: self.cmd.clone(),
+        }
+    }
+
     /// The port forwards of this connection.
     #[must_use]
     pub fn forwards(&self) -> Vec<ForwardInfo> {
@@ -722,6 +733,33 @@ impl crate::view::TermIo for PaneIo {
             None => self.send(encoded),
         }
     }
+}
+
+/// Types into a session's shell (see [`SessionHandle::shell_io`]).
+pub struct ShellIo {
+    terminal: Arc<Mutex<Terminal>>,
+    shared: Arc<Shared>,
+    cmd: mpsc::UnboundedSender<Cmd>,
+}
+
+impl crate::view::TermIo for ShellIo {
+    fn terminal(&self) -> MutexGuard<'_, Terminal> {
+        lock(&self.terminal)
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        if bytes.is_empty()
+            || !matches!(*lock(&self.shared.status), Status::Connected(_))
+            || lock(&self.shared.tmux).is_some()
+        {
+            return;
+        }
+        lock(&self.terminal).scroll_to_bottom();
+        let _ = self.cmd.send(Cmd::Input(bytes));
+    }
+
+    /// Never drawn, so never resized.
+    fn resize(&self, _cols: u16, _rows: u16, _pw: u32, _ph: u32) {}
 }
 
 impl crate::view::TermIo for SessionHandle {
