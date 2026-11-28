@@ -21,6 +21,47 @@ pub enum Dir {
     Down,
 }
 
+/// A side of a pane, to put another one at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// What dropping a dragged pane on `rect` at `pos` does: near an edge
+/// (the outer 30 %), put it on that side; in the middle, swap.
+#[must_use]
+pub fn drop_side(rect: Rect, pos: Pos2) -> Option<Side> {
+    let fx = (pos.x - rect.min.x) / rect.width().max(1.0);
+    let fy = (pos.y - rect.min.y) / rect.height().max(1.0);
+    let edges = [
+        (fx, Side::Left),
+        (1.0 - fx, Side::Right),
+        (fy, Side::Top),
+        (1.0 - fy, Side::Bottom),
+    ];
+    let (d, side) = edges
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap_or((1.0, Side::Left));
+    (d < 0.3).then_some(side)
+}
+
+/// The part of `rect` a pane dropped on `side` gets (all of it: swap).
+#[must_use]
+pub fn drop_preview(rect: Rect, side: Option<Side>) -> Rect {
+    let (w, h) = (rect.width() / 2.0, rect.height() / 2.0);
+    match side {
+        None => rect,
+        Some(Side::Left) => Rect::from_min_size(rect.min, Vec2::new(w, rect.height())),
+        Some(Side::Right) => Rect::from_min_max(pos2(rect.min.x + w, rect.min.y), rect.max),
+        Some(Side::Top) => Rect::from_min_size(rect.min, Vec2::new(rect.width(), h)),
+        Some(Side::Bottom) => Rect::from_min_max(pos2(rect.min.x, rect.min.y + h), rect.max),
+    }
+}
+
 /// A direction to move the focus in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toward {
@@ -136,6 +177,75 @@ impl Layout {
             }
         }
         go(&mut self.root, target, new, dir)
+    }
+
+    /// Put all of `other` next to `target`, on `side`: one pane, or a
+    /// whole tab's layout. False if `target` is not here, the result
+    /// would hold more than [`MAX_PANES`], or a pane is in both.
+    pub fn insert(&mut self, target: u64, other: &Layout, side: Side) -> bool {
+        let theirs = other.ids();
+        if self.len() + theirs.len() > MAX_PANES || theirs.iter().any(|id| self.contains(*id)) {
+            return false;
+        }
+        fn go(n: &mut Node, target: u64, other: &Node, side: Side) -> bool {
+            match n {
+                Node::Leaf(id) if *id == target => {
+                    let here = Box::new(Node::Leaf(target));
+                    let new = Box::new(other.clone());
+                    let (dir, first, second) = match side {
+                        Side::Left => (Dir::Right, new, here),
+                        Side::Right => (Dir::Right, here, new),
+                        Side::Top => (Dir::Down, new, here),
+                        Side::Bottom => (Dir::Down, here, new),
+                    };
+                    *n = Node::Split {
+                        dir,
+                        ratio: 0.5,
+                        first,
+                        second,
+                    };
+                    true
+                }
+                Node::Leaf(_) => false,
+                Node::Split { first, second, .. } => {
+                    go(first, target, other, side) || go(second, target, other, side)
+                }
+            }
+        }
+        go(&mut self.root, target, &other.root, side)
+    }
+
+    /// Put `new` where `old` is (same size and place).
+    pub fn replace(&mut self, old: u64, new: u64) -> bool {
+        fn go(n: &mut Node, old: u64, new: u64) -> bool {
+            match n {
+                Node::Leaf(id) if *id == old => {
+                    *id = new;
+                    true
+                }
+                Node::Leaf(_) => false,
+                Node::Split { first, second, .. } => go(first, old, new) || go(second, old, new),
+            }
+        }
+        let done = go(&mut self.root, old, new);
+        if done && self.focused == old {
+            self.focused = new;
+        }
+        done
+    }
+
+    /// Exchange the places of `a` and `b`.
+    pub fn swap(&mut self, a: u64, b: u64) -> bool {
+        const TEMP: u64 = u64::MAX;
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        let focused = self.focused;
+        self.replace(a, TEMP);
+        self.replace(b, a);
+        self.replace(TEMP, b);
+        self.focused = focused;
+        true
     }
 
     /// Take `id` out; its sibling gets the space. Returns false when `id`
@@ -402,6 +512,48 @@ mod tests {
         assert!(Layout::grid(&[]).is_none());
         let many: Vec<u64> = (0..40).collect();
         assert_eq!(Layout::grid(&many).unwrap().len(), MAX_PANES);
+    }
+
+    #[test]
+    fn moving_panes_around() {
+        // 1 | 2  ->  drop 2 below 1  ->  1 over 2
+        let mut l = Layout::single(1);
+        l.split(1, 2, Dir::Right);
+        assert!(l.remove(2));
+        assert!(l.insert(1, &Layout::single(2), Side::Bottom));
+        let r = l.rects(area(), 0.0);
+        assert_eq!(
+            r[1],
+            (2, Rect::from_min_max(pos2(0.0, 300.0), pos2(800.0, 600.0)))
+        );
+        // On the left: it comes first.
+        assert!(l.insert(2, &Layout::single(3), Side::Left));
+        assert_eq!(l.ids(), [1, 3, 2]);
+        // Swap keeps sizes and the focus.
+        l.focused = 3;
+        assert!(l.swap(1, 2));
+        assert_eq!(l.ids(), [2, 3, 1]);
+        assert_eq!(l.focused, 3);
+        assert!(!l.swap(1, 1));
+        // A whole tab's layout next to a pane.
+        let other = Layout::grid(&[7, 8]).unwrap();
+        assert!(l.insert(2, &other, Side::Right));
+        assert_eq!(l.ids(), [2, 7, 8, 3, 1]);
+        assert!(!l.insert(2, &other, Side::Right), "already here");
+        assert!(l.replace(8, 9));
+        assert!(l.contains(9) && !l.contains(8));
+    }
+
+    #[test]
+    fn drop_zones() {
+        let r = area();
+        assert_eq!(drop_side(r, pos2(20.0, 300.0)), Some(Side::Left));
+        assert_eq!(drop_side(r, pos2(780.0, 300.0)), Some(Side::Right));
+        assert_eq!(drop_side(r, pos2(400.0, 30.0)), Some(Side::Top));
+        assert_eq!(drop_side(r, pos2(400.0, 590.0)), Some(Side::Bottom));
+        assert_eq!(drop_side(r, pos2(400.0, 300.0)), None);
+        assert_eq!(drop_preview(r, Some(Side::Right)).min, pos2(400.0, 0.0));
+        assert_eq!(drop_preview(r, None), r);
     }
 
     #[test]

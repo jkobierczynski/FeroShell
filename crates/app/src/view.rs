@@ -49,6 +49,9 @@ pub struct ViewOutput {
     pub copy: Option<String>,
     /// The user clicked into the view (it takes the keyboard).
     pub clicked: bool,
+    /// Ctrl+wheel (Cmd+wheel on macOS) over the view: change this
+    /// terminal's font size by this many points.
+    pub zoom: f32,
 }
 
 /// Per-tab view state: selection, scrolling and mouse tracking.
@@ -57,6 +60,8 @@ pub struct TerminalView {
     selection: Option<Selection>,
     dragging: bool,
     scroll_acc: f32,
+    /// Ctrl+wheel not yet worth a whole point.
+    zoom_acc: f32,
     /// Button held while the application tracks the mouse.
     reported_button: Option<MouseButton>,
     last_cell: Option<(usize, usize)>,
@@ -83,6 +88,20 @@ pub fn grid_size(area: Rect, cell: Vec2) -> (u16, u16) {
         (area.width() / cell.x).floor().clamp(2.0, 1000.0) as u16,
         (area.height() / cell.y).floor().clamp(1.0, 1000.0) as u16,
     )
+}
+
+fn claim_id() -> egui::Id {
+    egui::Id::unique("feroshell-pointer-claimed")
+}
+
+/// While set (for this frame), terminal views ignore pointer presses and
+/// drags: something else, such as a split divider, has the pointer.
+pub fn set_pointer_claimed(ctx: &egui::Context, claimed: bool) {
+    ctx.data_mut(|d| d.insert_temp(claim_id(), claimed));
+}
+
+fn pointer_claimed(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(claim_id()).unwrap_or(false))
 }
 
 /// The shortcut modifiers for app commands: Cmd on macOS, Ctrl+Shift
@@ -140,7 +159,8 @@ impl TerminalView {
         // Escape: otherwise egui would use them to move focus between
         // buttons. It takes the focus back unless a text field or dialog
         // has it (`keyboard` is false then), or when clicked.
-        if response.clicked() || response.drag_started() {
+        let claimed = pointer_claimed(&ctx);
+        if !claimed && (response.clicked() || response.drag_started()) {
             response.request_focus();
             out.clicked = true;
         }
@@ -191,7 +211,11 @@ impl TerminalView {
             }
             self.keyboard(&ctx, session, &frame, &mut out);
         }
-        self.pointer(&ctx, session, &frame, area, cell, copy_on_select, &mut out);
+        if claimed {
+            self.dragging = false;
+        } else {
+            self.pointer(&ctx, session, &frame, area, cell, copy_on_select, &mut out);
+        }
         self.context_menu(&response, session, &mut out);
         if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
@@ -408,6 +432,21 @@ impl TerminalView {
                         s.head = to_grid(pos);
                     }
                 }
+                // Ctrl+wheel (Cmd+wheel on macOS) zooms instead of scrolling.
+                Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } if hovered && (modifiers.ctrl || modifiers.mac_cmd) => {
+                    let notches = match unit {
+                        egui::MouseWheelUnit::Line => delta.y,
+                        egui::MouseWheelUnit::Page => delta.y * 3.0,
+                        // Touchpads: about 50 points per step.
+                        egui::MouseWheelUnit::Point => delta.y / 50.0,
+                    };
+                    self.zoom_acc += notches;
+                }
                 Event::MouseWheel { unit, delta, .. } if hovered => {
                     #[allow(clippy::cast_precision_loss)]
                     let lines = match unit {
@@ -419,6 +458,13 @@ impl TerminalView {
                 }
                 _ => {}
             }
+        }
+        // At most one point per frame: some X servers deliver a wheel
+        // notch twice (core and XInput2 events), which would make every
+        // notch two points.
+        if self.zoom_acc.abs() >= 1.0 {
+            out.zoom = self.zoom_acc.signum();
+            self.zoom_acc = 0.0;
         }
         let whole = self.scroll_acc.trunc();
         if whole != 0.0 {

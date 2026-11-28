@@ -190,6 +190,7 @@ impl TmuxTab {
                 self.pending_focus = Some((p, Instant::now()));
                 session.tmux_command(TmuxCmd::SelectPane(p));
             }
+            out.zoom += o.zoom;
             if o.copy.is_some() {
                 out.copy = o.copy;
             }

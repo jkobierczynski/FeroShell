@@ -79,7 +79,7 @@ Passwords are never stored.
 | Ctrl+Shift+arrows (macOS: ⌘⌥ arrows) | Move to the pane that way, in a split tab |
 | Ctrl+Shift+I | Broadcast input to all panes of the tab, or stop |
 | Ctrl+Shift+R | Reconnect |
-| Ctrl+Shift+Plus / Minus / 0 | Font size |
+| Ctrl+Shift+Plus / Minus / 0, Ctrl+wheel | Font size of the current terminal, or of the one under the pointer for the wheel (0: back to the default) |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Shift+PageUp / Shift+PageDown | Scroll back / forward |
 
@@ -95,14 +95,34 @@ the current session again next to it; **Connect in split** in a session's
 context menu (side pane) opens another server there; right-click a folder
 in the session list and choose **Open all in one tab** to get its sessions
 in a grid. Click a pane or use Ctrl+Shift+arrows to move between panes,
-drag the dividers to resize, and close a pane with its × or Ctrl+Shift+W.
+drag the single-line dividers to resize (the grab area reaches a few
+points into the panes on both sides; the pointer turns into a resize
+arrow and the line lights up), and close a
+pane with its × or Ctrl+Shift+W.
+
+To move a pane, drag its title strip: onto the edge of another pane to
+put it on that side, onto the middle of one to swap the two, onto another
+tab in the tab bar to move it into that tab, or onto an empty part of the
+tab bar to give it a tab of its own; Escape cancels. A tab's entry in the
+tab bar can be dragged the same way, to bring all its panes into another
+tab. The same moves are in the right-click menus: a pane's title strip has
+*Move to new tab* and *Move to tab*, a tab has *Move into tab* and *Split
+into separate tabs*. A moved pane keeps its connection.
 Each pane reconnects, transfers files and forwards ports on its own; the
 side pane's Files and Forwards pages follow the focused pane.
+
+Each terminal has its own font size: Ctrl+mouse wheel (Cmd+wheel on
+macOS) over a pane changes that pane, Ctrl+Shift+Plus / Minus change the
+pane (or single-pane tab) you are typing in, Ctrl+Shift+0 puts it back to
+the default from the settings. A pane with its own size shows it in its
+title strip (click it to reset); a split starts at the size of the pane
+it came from. **View › Use this font size everywhere** makes the current
+size the default for all terminals.
 
 **Broadcast input** (Ctrl+Shift+I, or **Session › Broadcast input**) types
 what you type into every pane of the tab, or with *All terminals in all
 tabs* into every open terminal. A red banner says how many terminals
-receive it, and receiving panes have a red border. Click *receiving* in a
+receive it, and receiving panes have a red title strip. Click *receiving* in a
 pane's title strip to leave that pane out. Keys such as the arrows are sent
 the way each terminal expects (a shell and `vim` next to each other both
 work); mouse clicks and scrolling stay in the pane you are in. Passwords
