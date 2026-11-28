@@ -1,0 +1,18 @@
+[package]
+name = "feroshell-spike-common"
+description = "Toolkit-independent glue shared by the phase 2 UI prototypes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+fero-core.workspace = true
+feroshell-platform.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "time"] }
+zeroize = "1"
+
+[lints]
+workspace = true
