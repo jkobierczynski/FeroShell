@@ -39,6 +39,25 @@ confidence-threshold = 0.93
 # The allowlist is a policy, not an inventory; unused entries are fine.
 unused-allowed-license = "allow"
 
+# PHASE 2 SPIKE ONLY: crates under licences that are permissive and
+# Apache-2.0-compatible but not on the allowlist above. Scoped per crate, not
+# added to `allow`, so the policy itself is unchanged. Needs Jurgen's
+# approval before anything here ships; drop the entries of the toolkit
+# that is not chosen.
+exceptions = [
+    # egui: Windows clipboard (via arboard).
+    { crate = "clipboard-win", allow = ["BSL-1.0"] },
+    { crate = "error-code", allow = ["BSL-1.0"] },
+    # egui: built-in fonts (Hack, Ubuntu-Light, Noto Emoji, emoji-icon-font).
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    # egui and gpui: hashing in const-random / shader tooling.
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+    # gpui: shader compiler (naga) float parsing.
+    { crate = "hexf-parse", allow = ["CC0-1.0"] },
+    # gpui: build-time only (psm/stacker build script).
+    { crate = "ar_archive_writer", allow = ["Apache-2.0 WITH LLVM-exception"] },
+]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
@@ -49,4 +68,5 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# fero-core is our own library, pinned by commit in Cargo.toml.
+allow-git = ["https://github.com/jkobierczynski/fero-core"]

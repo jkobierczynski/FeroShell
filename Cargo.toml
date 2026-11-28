@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/platform"]
+# Vendored, patched third-party crates (see patches/README.md).
+exclude = ["patches"]
+members = [
+    "crates/app",
+    "crates/platform",
+    "crates/spike-common",
+    "crates/spike-egui",
+    "crates/spike-gpui",
+]
 
 [workspace.package]
 version = "0.0.0"
@@ -8,6 +16,13 @@ edition = "2024"
 license = "Apache-2.0"
 authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
+
+[workspace.dependencies]
+# Pinned to a reviewed fero-core commit (main after phase 1).
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "e6bca2cf606fb87d8e3d7462902a04bcc4491a26" }
+feroshell-platform = { path = "crates/platform" }
+feroshell-spike-common = { path = "crates/spike-common" }
+tokio = { version = "1", default-features = false }
 
 [workspace.lints.rust]
 # Unsafe needs a local #[allow(unsafe_code)] plus a written justification.
@@ -21,3 +36,9 @@ undocumented_unsafe_blocks = "deny"
 lto = true
 codegen-units = 1
 strip = true
+
+# gpui 0.2.2 (phase 2 spike only) pulls in xattr 0.2.3, which uses the Linux
+# ENOATTR alias that libc >= 0.2.181 removed. One-line fix: use ENODATA, the
+# value it always aliased. See patches/README.md.
+[patch.crates-io]
+xattr = { path = "patches/xattr-0.2.3" }
