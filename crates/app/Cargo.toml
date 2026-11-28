@@ -1,0 +1,15 @@
+[package]
+name = "feroshell"
+description = "FeroShell: cross-platform SSH client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+feroshell-platform = { path = "../platform" }
+
+[lints]
+workspace = true
