@@ -92,6 +92,9 @@ pub struct Paths {
     /// `known_hosts`, shared with OpenSSH (`~/.ssh/known_hosts`).
     /// `FEROSHELL_KNOWN_HOSTS` overrides it (used by tests).
     pub known_hosts: PathBuf,
+    /// OpenSSH's client configuration (`~/.ssh/config`), read only.
+    /// `FEROSHELL_SSH_CONFIG` overrides it (used by tests).
+    pub ssh_config: PathBuf,
 }
 
 impl Paths {
@@ -120,6 +123,8 @@ impl Paths {
             config_dir,
             known_hosts: env_path("FEROSHELL_KNOWN_HOSTS")
                 .unwrap_or_else(|| home.join(".ssh").join("known_hosts")),
+            ssh_config: env_path("FEROSHELL_SSH_CONFIG")
+                .unwrap_or_else(|| home.join(".ssh").join("config")),
         })
     }
 
@@ -183,6 +188,62 @@ impl Connector for TcpConnector {
             s.set_nodelay(true)?;
             Ok(Box::new(s) as BoxedStream)
         })
+    }
+}
+
+/// Reads the files `Include` lines of an `ssh_config` name: relative
+/// paths are relative to `ssh_dir` (OpenSSH: `~/.ssh`), `~/` is the home
+/// directory, and `*` and `?` may appear in the file name (not in folder
+/// names). Matches are read in lexical order, as OpenSSH does.
+#[derive(Debug, Clone)]
+pub struct SshConfigIncludes {
+    /// The directory relative `Include` paths start from.
+    pub ssh_dir: PathBuf,
+    /// The home directory, for `~/`.
+    pub home: PathBuf,
+}
+
+impl fero_core::ssh_config::Includes for SshConfigIncludes {
+    fn read(&self, pattern: &str) -> Vec<(String, String)> {
+        let path = match pattern.strip_prefix('~') {
+            Some(rest) if rest.starts_with(['/', '\\']) => {
+                self.home.join(rest.trim_start_matches(['/', '\\']))
+            }
+            _ if Path::new(pattern).is_absolute() => PathBuf::from(pattern),
+            _ => self.ssh_dir.join(pattern),
+        };
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Vec::new();
+        };
+        let name = name.to_string_lossy();
+        let mut found: Vec<PathBuf> = if name.contains(['*', '?']) {
+            std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                        .filter(|e| {
+                            fero_core::ssh_config::match_pattern(
+                                &e.file_name().to_string_lossy(),
+                                &name,
+                            )
+                        })
+                        .map(|e| e.path())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            vec![path.clone()]
+        };
+        found.sort();
+        found
+            .into_iter()
+            .filter_map(|p| {
+                let text = std::fs::read_to_string(&p).ok()?;
+                let stem = p.file_stem()?.to_string_lossy().into_owned();
+                Some((stem, text))
+            })
+            .collect()
     }
 }
 
@@ -327,5 +388,26 @@ mod tests {
                 .ends_with(Path::new(".ssh").join("known_hosts"))
         );
         assert_eq!(p.profiles().file_name().unwrap(), "profiles.toml");
+    }
+
+    #[test]
+    fn ssh_config_includes_from_disk() {
+        use fero_core::ssh_config::hosts;
+        let home = std::env::temp_dir().join(format!("feroshell-inc-{}", std::process::id()));
+        let ssh = home.join(".ssh");
+        let conf = ssh.join("conf.d");
+        std::fs::create_dir_all(&conf).unwrap();
+        std::fs::write(conf.join("b.conf"), "Host bee\n").unwrap();
+        std::fs::write(conf.join("a.conf"), "Host ay\n").unwrap();
+        std::fs::write(conf.join("skip.txt"), "Host no\n").unwrap();
+        let inc = SshConfigIncludes {
+            ssh_dir: ssh,
+            home: home.clone(),
+        };
+        let list = hosts("Include conf.d/*.conf ~/.ssh/conf.d/b.conf", &inc);
+        let names: Vec<&str> = list.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["ay", "bee"]);
+        assert_eq!(list[0].folder.as_deref(), Some("a"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

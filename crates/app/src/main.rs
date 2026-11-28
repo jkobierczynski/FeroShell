@@ -24,6 +24,7 @@ mod selection;
 mod session;
 mod settings;
 mod sidepane;
+mod ssh_hosts;
 mod tmux_ui;
 mod view;
 
@@ -31,7 +32,7 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-const USAGE: &str = "usage: feroshell [SESSION-NAME | [user@]host[:port]]";
+const USAGE: &str = "usage: feroshell [SESSION-NAME | [user@]host[:port]]\n\nA host is looked up in ~/.ssh/config, as ssh does.";
 
 /// The window icon (256×256 RGBA, generated from `assets/icon.svg`).
 const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-256.rgba");
@@ -62,7 +63,10 @@ fn main() -> eframe::Result {
     let settings = settings::SettingsFile::load(Some(paths.settings()));
     let profiles = profiles::ProfileStore::load(Arc::new(paths.storage()));
     let default_user = feroshell_platform::user_name().unwrap_or_else(|| "user".into());
-    let connect = destination.map(|d| app::resolve_destination(&d, &profiles.0, &default_user));
+    let home = feroshell_platform::home_dir().unwrap_or_default();
+    let ssh_config = ssh_hosts::SshConfig::load(paths.ssh_config.clone(), &home, &default_user);
+    let connect =
+        destination.map(|d| app::resolve_destination(&d, &profiles.0, &ssh_config, &default_user));
     let [w, h] = settings.0.settings.window_size;
 
     let options = eframe::NativeOptions {
@@ -82,6 +86,7 @@ fn main() -> eframe::Result {
         paths,
         settings,
         profiles,
+        ssh_config,
         connect,
     };
     eframe::run_native(

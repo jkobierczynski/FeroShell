@@ -94,6 +94,32 @@ Use Upload… or drop files onto the window to upload them into the folder
 shown. Transfers can be cancelled and resumed; an unfinished download is kept
 as `name.feroshell-part` and never overwrites an existing file.
 
+## Hosts from ~/.ssh/config
+
+The hosts in OpenSSH's `~/.ssh/config` (and the files it `Include`s) are
+listed under **~/.ssh/config** in the session list, grouped by a
+`# folder: Name` comment above them or by the included file's name.
+Double-click one to connect; `feroshell myhost` on the command line works
+the same way, also for names that only match a pattern (`Host *.lan`).
+FeroShell reads the file again when it changes and never writes it. To
+change a host in FeroShell, use *Save as session…*: it becomes an ordinary
+saved session (its jump hosts become typed `user@host:port` hops).
+
+Used: `Host`, `Match` (`all`, `host`, `originalhost`, `user`, `localuser`,
+`tagged`, `canonical`, `final`), `Include`, `HostName` (with `%h`),
+`User`, `Port`, the first `IdentityFile` (otherwise the SSH agent),
+`ServerAliveInterval`, `ProxyJump` (each jump host is looked up in the
+config too), `LocalForward`, `RemoteForward`, `DynamicForward`,
+`GatewayPorts` and `ClearAllForwardings`. `Match exec` never matches, so
+reading the config runs nothing.
+
+Not supported yet: `ProxyCommand` (such hosts are marked and do not
+connect, rather than connecting around the proxy), and keywords such as
+`RemoteCommand`, `ForwardAgent`, `CertificateFile` or
+`StrictHostKeyChecking`; hovering a host lists the ones it sets that
+FeroShell does not use. Host keys are always checked against
+`known_hosts`, and an unknown key is always asked about.
+
 ## Jump hosts
 
 To reach a server through one or more jump hosts (SSH ProxyJump), edit the
