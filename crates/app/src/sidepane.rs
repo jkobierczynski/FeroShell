@@ -8,6 +8,7 @@ use fero_core::config::{AuthPreference, JumpHost, Profile, ProfileList};
 use fero_core::ssh_config::SshConfigHost;
 
 use crate::settings::{FONT_SIZE_RANGE, SCROLLBACK_RANGE, Settings, TabBar, default_font_family};
+use crate::splits::MAX_PANES;
 
 /// Which page the side pane shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -42,6 +43,12 @@ pub enum PaneAction {
     ConnectConfig(String),
     /// Copy a host from `~/.ssh/config` into a new saved session.
     SaveConfigCopy(String),
+    /// Connect the profile with this id in a split of the current tab.
+    ConnectSplit(String),
+    /// Connect a host from `~/.ssh/config` in a split.
+    ConnectConfigSplit(String),
+    /// Connect all these profiles in one new tab, split.
+    ConnectGroup(Vec<String>),
 }
 
 /// Side pane state.
@@ -159,6 +166,10 @@ impl SidePane {
                 *action = Some(PaneAction::ConnectConfig(p.id.clone()));
                 ui.close();
             }
+            if ui.button("Connect in split").clicked() {
+                *action = Some(PaneAction::ConnectConfigSplit(p.id.clone()));
+                ui.close();
+            }
             if ui.button("Save as session…").clicked() {
                 *action = Some(PaneAction::SaveConfigCopy(p.id.clone()));
                 ui.close();
@@ -242,6 +253,7 @@ impl SidePane {
         // Leave room for the buttons under the list when something is
         // selected.
         let reserve = if self.selected.is_some() { 40.0 } else { 0.0 };
+        let mut open_group = None;
         egui::ScrollArea::vertical()
             .max_height((ui.available_height() - reserve).max(80.0))
             .show(ui, |ui| {
@@ -282,6 +294,7 @@ impl SidePane {
                                 }
                             };
                             item("Connect", PaneAction::Connect(p.id.clone()));
+                            item("Connect in split", PaneAction::ConnectSplit(p.id.clone()));
                             item("Edit…", PaneAction::Edit(p.id.clone()));
                             item("Duplicate", PaneAction::Duplicate(p.id.clone()));
                             item("Delete…", PaneAction::Delete(p.id.clone()));
@@ -325,11 +338,26 @@ impl SidePane {
                             row(ui, p);
                         }
                     } else {
-                        egui::CollapsingHeader::new(group)
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for p in members {
-                                    row(ui, p);
+                        let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
+                        let r =
+                            egui::CollapsingHeader::new(group)
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    for p in members {
+                                        row(ui, p);
+                                    }
+                                });
+                        r.header_response
+                            .on_hover_text("Right-click to open all in one tab")
+                            .context_menu(|ui| {
+                                let label = if ids.len() > MAX_PANES {
+                                    format!("Open the first {MAX_PANES} in one tab")
+                                } else {
+                                    format!("Open all {} in one tab", ids.len())
+                                };
+                                if ui.button(label).clicked() {
+                                    open_group = Some(ids.clone());
+                                    ui.close();
                                 }
                             });
                     }
@@ -345,6 +373,9 @@ impl SidePane {
                         });
                 }
             });
+        if let Some(ids) = open_group {
+            action = Some(PaneAction::ConnectGroup(ids));
+        }
         if let Some(id) = self.selected.clone()
             && ssh_hosts.iter().any(|h| h.profile.id == id)
         {

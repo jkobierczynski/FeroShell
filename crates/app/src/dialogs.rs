@@ -749,7 +749,7 @@ pub fn shortcut_list() -> Vec<(String, &'static str)> {
         (format!("{m}N"), "New saved session"),
         (
             format!("{m}W"),
-            "Close tab (in a tmux window: close the pane)",
+            "Close tab (in a split or tmux window: close the pane)",
         ),
         (format!("{m}C / {m}V"), "Copy / paste"),
         (format!("{m}A"), "Select all"),
@@ -757,10 +757,21 @@ pub fn shortcut_list() -> Vec<(String, &'static str)> {
         (format!("{m}F"), "Files (SFTP) of the current tab"),
         (format!("{m}P"), "Port forwards of the current tab"),
         (
-            format!("{m}E"),
-            "tmux: split the pane, new pane to the right",
+            format!("{m}E / {m}O"),
+            "Split: the same session again to the right / below (tmux: a tmux split)",
         ),
-        (format!("{m}O"), "tmux: split the pane, new pane below"),
+        (
+            if cfg!(target_os = "macos") {
+                "Cmd+Option+arrows".to_owned()
+            } else {
+                "Ctrl+Shift+arrows".to_owned()
+            },
+            "Move to the pane in that direction (split tabs)",
+        ),
+        (
+            format!("{m}I"),
+            "Broadcast input to all panes of the tab, or stop",
+        ),
         (format!("{m}R"), "Reconnect"),
         (
             format!("{m}+ / {m}- / {m}0"),
