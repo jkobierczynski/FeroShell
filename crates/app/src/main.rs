@@ -19,6 +19,7 @@ mod fonts;
 mod forwards;
 mod input;
 mod profiles;
+mod reconnect;
 mod render;
 mod selection;
 mod session;

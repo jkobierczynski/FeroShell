@@ -273,7 +273,7 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                          known_hosts. The connection was blocked."
                     ));
                 }
-                Failure::Other(msg) => {
+                Failure::Other(msg) | Failure::Unreachable(msg) | Failure::Dropped(msg) => {
                     ui.heading("Connection failed");
                     ui.add(egui::Label::new(msg).wrap().selectable(true));
                 }
@@ -574,6 +574,11 @@ impl Editor {
                         ui.label("Keepalive (seconds, 0 = off)");
                         ui.add(egui::TextEdit::singleline(&mut self.keepalive).desired_width(60.0));
                     });
+                    ui.checkbox(
+                        &mut self.profile.auto_reconnect,
+                        "Reconnect automatically when the connection drops",
+                    );
+                    ui.weak("Not when the shell exits or the server ends the session. Drops are noticed through the keepalive.");
                     ui.checkbox(
                         &mut self.profile.allow_rsa_sha2,
                         "Allow RSA keys (rsa-sha2-256/512)",

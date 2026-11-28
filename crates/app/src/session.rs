@@ -42,7 +42,7 @@ use fero_core::hostkeys::{HostKeyPolicy, KnownHostsStore, UnknownHostKey};
 use fero_core::sftp::Sftp;
 use fero_core::ssh::{
     AuthMethod, AuthResult, ChannelEvent, KbdInteractivePrompter, KbdRequest, PtyRequest, Session,
-    decode_private_key, inspect_private_key,
+    SessionEnd, decode_private_key, inspect_private_key,
 };
 use fero_core::term::{Terminal, TerminalEvent, TerminalSettings};
 use fero_core::tmux::{self, Controller, Demux, Layout, PaneId, Segment, Split, WindowId};
@@ -73,6 +73,8 @@ pub struct SessionConfig {
     /// Forwards added to the tab by hand, restarted after a reconnect
     /// (the profile's own forwards always start).
     pub extra_forwards: Vec<Forward>,
+    /// Write "--- reconnecting ---" into a reused terminal.
+    pub mark_reconnect: bool,
 }
 
 /// The jump host a session is connecting to or authenticating with.
@@ -141,6 +143,11 @@ pub enum Failure {
         /// on Windows, where `PathBuf` is larger.
         jump_host: Option<Box<str>>,
     },
+    /// The open session's connection dropped (becomes [`Status::Lost`]).
+    Dropped(String),
+    /// The server (or a jump host) could not be reached, or did not
+    /// answer in time: trying again later may work.
+    Unreachable(String),
     /// Anything else, as a message.
     Other(String),
 }
@@ -166,7 +173,7 @@ impl Failure {
                     jump_note(jump_host.as_deref())
                 )
             }
-            Failure::Other(m) => m.clone(),
+            Failure::Dropped(m) | Failure::Unreachable(m) | Failure::Other(m) => m.clone(),
         }
     }
 
@@ -175,6 +182,8 @@ impl Failure {
     pub fn on_jump_host(self, name: &str) -> Self {
         match self {
             Failure::Other(m) => Failure::Other(format!("jump host {name}: {m}")),
+            Failure::Unreachable(m) => Failure::Unreachable(format!("jump host {name}: {m}")),
+            Failure::Dropped(m) => Failure::Dropped(format!("jump host {name}: {m}")),
             Failure::HostKeyChanged {
                 host,
                 presented,
@@ -218,13 +227,20 @@ pub enum Status {
     Closed(String),
     /// Something went wrong.
     Failed(Failure),
+    /// The connection dropped under the open shell (network gone,
+    /// keepalives unanswered, the server went away without a word): an
+    /// automatic reconnect may bring it back.
+    Lost(String),
 }
 
 impl Status {
     /// The session is over (closed or failed).
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        matches!(self, Status::Closed(_) | Status::Failed(_))
+        matches!(
+            self,
+            Status::Closed(_) | Status::Failed(_) | Status::Lost(_)
+        )
     }
 }
 
@@ -362,6 +378,10 @@ struct Shared {
     hop: Mutex<Option<Hop>>,
     /// The port forwards and what they are doing.
     forwards: Arc<Mutex<Vec<ForwardInfo>>>,
+    /// Reached the shell at some point.
+    was_connected: AtomicBool,
+    /// The forwards added to the tab that this session was to restore.
+    extra_forwards: Vec<Forward>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -370,6 +390,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shared {
     fn set_status(&self, s: Status) {
+        if matches!(s, Status::Connected(_)) {
+            self.was_connected.store(true, Ordering::Relaxed);
+        }
         *lock(&self.status) = s;
         (self.wake)();
     }
@@ -430,7 +453,10 @@ impl SessionHandle {
                 {
                     let mut term = lock(&t);
                     term.resize(cols, rows);
-                    term.advance(b"\r\n\x1b[0m\x1b[2m--- reconnecting ---\x1b[0m\r\n");
+                    // Once per drop, not once per attempt.
+                    if config.mark_reconnect {
+                        term.advance(b"\r\n\x1b[0m\x1b[2m--- reconnecting ---\x1b[0m\r\n");
+                    }
                 }
                 t
             }
@@ -451,10 +477,13 @@ impl SessionHandle {
             wake: Arc::new(wake),
             tmux: Mutex::new(None),
             panes: Mutex::new(HashMap::new()),
-            tmux_session: Mutex::new(None),
+            // Kept through attempts that fail before attaching.
+            tmux_session: Mutex::new(config.reattach_tmux.clone()),
             tmux_exit: Mutex::new(None),
             hop: Mutex::new(None),
             forwards: Arc::new(Mutex::new(Vec::new())),
+            was_connected: AtomicBool::new(false),
+            extra_forwards: config.extra_forwards.clone(),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -464,6 +493,7 @@ impl SessionHandle {
             let status = tokio::select! {
                 r = run(&config, secrets, &task_term, &task_shared, rx, cols, rows) => match r {
                     Ok(msg) => Status::Closed(msg),
+                    Err(Failure::Dropped(m)) => Status::Lost(m),
                     Err(f) => Status::Failed(f),
                 },
                 _ = cancel_rx => Status::Closed("closed".into()),
@@ -598,6 +628,25 @@ impl SessionHandle {
         lock(&self.shared.forwards).clone()
     }
 
+    /// Whether this session reached the shell at some point.
+    pub fn was_connected(&self) -> bool {
+        self.shared.was_connected.load(Ordering::Relaxed)
+    }
+
+    /// The forwards added to the tab (not saved with the session, not
+    /// stopped by hand) that a reconnect brings back. A session that
+    /// never connected passes on the ones it was given.
+    pub fn carried_forwards(&self) -> Vec<Forward> {
+        if !self.was_connected() {
+            return self.shared.extra_forwards.clone();
+        }
+        self.forwards()
+            .into_iter()
+            .filter(|f| !f.saved && !f.paused)
+            .map(|f| f.forward)
+            .collect()
+    }
+
     /// Add, stop, start or remove a forward (while connected).
     pub fn forward_command(&self, c: FwdCmd) {
         if matches!(self.status(), Status::Connected(_)) {
@@ -724,6 +773,41 @@ impl KbdInteractivePrompter for UiKbd {
     }
 }
 
+/// Short words for the common network errors ("connection refused"
+/// rather than "I/O error: Connection refused (os error 111)").
+fn unreachable_text(e: &fero_core::Error) -> String {
+    use std::io::ErrorKind as K;
+    match e.io_kind() {
+        Some(K::ConnectionRefused) => "connection refused".into(),
+        Some(K::TimedOut) => "connection timed out".into(),
+        Some(K::HostUnreachable) => "host unreachable".into(),
+        Some(K::NetworkUnreachable | K::NetworkDown) => "network unreachable".into(),
+        Some(K::ConnectionReset | K::ConnectionAborted | K::UnexpectedEof) => {
+            "the connection was reset".into()
+        }
+        _ => e.to_string(),
+    }
+}
+
+/// A write failed in an open session: a dropped connection if the
+/// session says so.
+fn broken(session: &Session, e: impl std::fmt::Display) -> Failure {
+    match session.end_reason() {
+        Some(end) if end.is_drop() => Failure::Dropped(end_text(&end)),
+        _ => other(e),
+    }
+}
+
+fn end_text(end: &SessionEnd) -> String {
+    match end {
+        SessionEnd::Lost(m) => format!("connection lost: {m}"),
+        SessionEnd::ServerDisconnected { message, .. } if !message.is_empty() => {
+            format!("connection lost: {message}")
+        }
+        _ => "connection lost".into(),
+    }
+}
+
 fn other(e: impl std::fmt::Display) -> Failure {
     Failure::Other(e.to_string())
 }
@@ -811,6 +895,7 @@ async fn run(
     let mut ctl: Option<Controller> = None;
     let mut detached = false;
     let mut exit = None;
+    let mut by_user = false;
     loop {
         tokio::select! {
             ev = reader.next_event() => match ev {
@@ -820,7 +905,7 @@ async fn run(
                             Segment::Terminal(bytes) => {
                                 let responses = feed_terminal(terminal, shared, &bytes, false);
                                 if !responses.is_empty() && ctl.is_none() {
-                                    writer.write(&responses).await.map_err(other)?;
+                                    writer.write(&responses).await.map_err(|e| broken(&session, e))?;
                                 }
                             }
                             Segment::ControlStart => {
@@ -843,7 +928,7 @@ async fn run(
                     if let Some(c) = &mut ctl {
                         let out = c.take_output();
                         if !out.is_empty() {
-                            writer.write(&out).await.map_err(other)?;
+                            writer.write(&out).await.map_err(|e| broken(&session, e))?;
                         }
                     }
                     (shared.wake)();
@@ -855,13 +940,13 @@ async fn run(
             c = cmd.recv() => match c {
                 Some(Cmd::Input(b)) => {
                     if ctl.is_none() {
-                        writer.write(&b).await.map_err(other)?;
+                        writer.write(&b).await.map_err(|e| broken(&session, e))?;
                     }
                 }
                 Some(Cmd::Keys(pane, b)) => {
                     if let Some(c) = &mut ctl {
                         c.send_keys(pane, &b);
-                        writer.write(&c.take_output()).await.map_err(other)?;
+                        writer.write(&c.take_output()).await.map_err(|e| broken(&session, e))?;
                     }
                 }
                 Some(Cmd::KeyName(pane, name, encoded)) => {
@@ -869,19 +954,19 @@ async fn run(
                         if !c.send_key(pane, &name) {
                             c.send_keys(pane, &encoded);
                         }
-                        writer.write(&c.take_output()).await.map_err(other)?;
+                        writer.write(&c.take_output()).await.map_err(|e| broken(&session, e))?;
                     }
                 }
                 Some(Cmd::Tmux(t)) => {
                     if let Some(c) = &mut ctl {
                         tmux_command(c, t);
-                        writer.write(&c.take_output()).await.map_err(other)?;
+                        writer.write(&c.take_output()).await.map_err(|e| broken(&session, e))?;
                     }
                 }
                 Some(Cmd::Resize(c, r, pw, ph)) => writer
                     .resize(u32::from(c), u32::from(r), pw, ph)
                     .await
-                    .map_err(other)?,
+                    .map_err(|e| broken(&session, e))?,
                 Some(Cmd::Forward(c)) => forwarder.command(c),
                 Some(Cmd::OpenSftp(reply)) => {
                     let r = session
@@ -893,6 +978,7 @@ async fn run(
                     (shared.wake)();
                 }
                 None => {
+                    by_user = true;
                     let _ = writer.close().await;
                     break;
                 }
@@ -900,6 +986,19 @@ async fn run(
         }
     }
     drop(forwarder);
+    // The channel ended without an exit status and not because the tab
+    // closed it: did the connection drop under it?
+    if exit.is_none()
+        && !by_user
+        && let Some(end) = session.end_reason()
+        && end.is_drop()
+    {
+        if ctl.is_some() {
+            *lock(&shared.tmux) = None;
+            lock(&shared.panes).clear();
+        }
+        return Err(Failure::Dropped(end_text(&end)));
+    }
     let _ = session.disconnect().await;
     if ctl.is_some() {
         // The connection ended in control mode: keep the session name for
@@ -1139,8 +1238,8 @@ async fn connect_one(
     let mut session = connected.map_err(|e| match e {
         // The previous jump host could not reach this one.
         e @ fero_core::Error::TunnelRefused { .. } => match &via_name {
-            Some(name) => Failure::Other(format!("jump host {name}: {e}")),
-            None => other(e),
+            Some(name) => Failure::Unreachable(format!("jump host {name}: {e}")),
+            None => Failure::Unreachable(e.to_string()),
         },
         fero_core::Error::HostKeyChanged {
             host,
@@ -1158,6 +1257,7 @@ async fn connect_one(
             fingerprint,
             jump_host: None,
         },
+        e if e.is_transient() => Failure::Unreachable(unreachable_text(&e)),
         e => other(e),
     })?;
     shared.set_status(Status::Authenticating);

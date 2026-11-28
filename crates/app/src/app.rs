@@ -20,7 +20,8 @@ use crate::files::{ActiveTab, Files};
 use crate::fonts;
 use crate::forwards::{ForwardsPage, ForwardsTab};
 use crate::profiles::ProfileStore;
-use crate::session::{SessionConfig, SessionHandle, Status, TmuxCmd};
+use crate::reconnect::{Retry, Seen, Step};
+use crate::session::{Failure, SessionConfig, SessionHandle, Status, TmuxCmd};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
 use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
 use crate::ssh_hosts::{SshConfig, is_from_config};
@@ -50,6 +51,10 @@ struct Tab {
     prompt: PromptState,
     activity: bool,
     tmux: TmuxTab,
+    /// Bumped whenever the session is replaced (a reconnect).
+    generation: u64,
+    /// Reconnecting by itself after a drop.
+    retry: Option<Retry>,
 }
 
 impl Tab {
@@ -88,6 +93,18 @@ enum Modal {
     ConfirmKillWindow(u64, WindowId),
 }
 
+/// Amber: a dropped connection, maybe coming back.
+const LOST: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x40);
+
+fn retry_text(r: &Retry) -> String {
+    let left = r.wait_left(Instant::now()).as_secs_f32().ceil();
+    if left > 0.0 {
+        format!("reconnecting in {left:.0} s (attempt {})", r.attempts() + 1)
+    } else {
+        format!("reconnecting (attempt {})…", r.attempts().max(1))
+    }
+}
+
 /// Commands from menus, shortcuts, buttons and the side pane, applied at
 /// the end of the frame.
 enum Action {
@@ -100,6 +117,10 @@ enum Action {
     CloseTab(u64),
     ForceCloseTab(u64),
     Reconnect(u64),
+    /// Skip the wait of an automatic reconnect.
+    RetryNow(u64),
+    /// Stop reconnecting by itself.
+    StopRetry(u64),
     Copy,
     Paste,
     SelectAll,
@@ -242,6 +263,7 @@ impl App {
             offer_keychain: s.offer_keychain,
             reattach_tmux: None,
             extra_forwards: Vec::new(),
+            mark_reconnect: false,
         }
     }
 
@@ -261,12 +283,10 @@ impl App {
         }
         // Forwards added to the tab come back, unless stopped by hand.
         config.extra_forwards = reuse
-            .map(SessionHandle::forwards)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|f| !f.saved && !f.paused)
-            .map(|f| f.forward)
-            .collect();
+            .map(SessionHandle::carried_forwards)
+            .unwrap_or_default();
+        // A retry after a failed attempt adds no second marker.
+        config.mark_reconnect = reuse.is_some_and(SessionHandle::was_connected);
         SessionHandle::start(
             self.runtime.handle(),
             config,
@@ -288,6 +308,8 @@ impl App {
             prompt: PromptState::default(),
             activity: false,
             tmux: TmuxTab::default(),
+            generation: 0,
+            retry: None,
         });
         self.next_tab_id += 1;
         self.active = self.tabs.len() - 1;
@@ -572,7 +594,13 @@ impl App {
                         (text, None)
                     }
                     Status::Closed(m) => (m, None),
+                    Status::Lost(m) => (m, Some(LOST)),
+                    Status::Failed(f) if t.retry.is_some() => (f.summary(), Some(LOST)),
                     Status::Failed(f) => (f.summary(), Some(Color32::from_rgb(0xe0, 0x60, 0x50))),
+                };
+                let text = match &t.retry {
+                    Some(r) => format!("{text} · {}", retry_text(r)),
+                    None => text,
                 };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut rt = RichText::new(text).small();
@@ -596,6 +624,8 @@ impl App {
                         Color32::from_rgb(0xe0, 0xb0, 0x40)
                     }
                     Status::Closed(_) => Color32::GRAY,
+                    Status::Lost(_) => LOST,
+                    Status::Failed(_) if t.retry.is_some() => LOST,
                     Status::Failed(_) => Color32::from_rgb(0xe0, 0x60, 0x50),
                 };
                 let selected = i == self.active;
@@ -779,7 +809,60 @@ impl App {
         if let Some(text) = out.copy {
             ui.ctx().copy_text(text);
         }
+        if let Some(r) = &tab.retry {
+            // Reconnecting by itself: a bar instead of the failure panel.
+            let last = match &status {
+                Status::Lost(m) => Some(m.clone()),
+                Status::Failed(f) => Some(f.summary()),
+                _ => None,
+            };
+            if let Some(last) = last {
+                let id = tab.id;
+                let text = retry_text(r);
+                egui::Area::new(egui::Id::unique(("retry", id)))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new(last).color(LOST));
+                                ui.label(format!("· {text}"));
+                                if ui.button("Reconnect now").clicked() {
+                                    self.actions.push(Action::RetryNow(id));
+                                }
+                                if ui.button("Stop").clicked() {
+                                    self.actions.push(Action::StopRetry(id));
+                                }
+                                if ui.button("Close tab").clicked() {
+                                    self.actions.push(Action::ForceCloseTab(id));
+                                }
+                            });
+                        });
+                    });
+                return;
+            }
+        }
         match status {
+            Status::Lost(msg) => {
+                let id = tab.id;
+                egui::Area::new(egui::Id::unique(("lost", id)))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(msg).color(LOST));
+                                if ui.button("Reconnect").clicked() {
+                                    self.actions.push(Action::Reconnect(id));
+                                }
+                                if ui.button("Close tab").clicked() {
+                                    self.actions.push(Action::ForceCloseTab(id));
+                                }
+                            });
+                        });
+                    });
+            }
             Status::Failed(f) => {
                 let choice = egui::Area::new(egui::Id::unique(("failed", tab.id)))
                     .order(egui::Order::Foreground)
@@ -843,7 +926,63 @@ impl App {
 
     /// Collect per-tab events: notices, clipboard writes, bells, and the
     /// open prompt of the active tab.
+    /// Start, advance or end the automatic reconnects.
+    fn retries(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut fire = Vec::new();
+        let mut toasts = Vec::new();
+        for tab in &mut self.tabs {
+            let status = tab.session.status();
+            if tab.retry.is_none()
+                && tab.profile.auto_reconnect
+                && matches!(status, Status::Lost(_))
+            {
+                tab.retry = Some(Retry::new(now));
+            }
+            let Some(r) = &mut tab.retry else { continue };
+            let seen = match &status {
+                Status::Connected(_) => Seen::Connected,
+                Status::Connecting | Status::Authenticating => Seen::Busy,
+                Status::Lost(_) | Status::Failed(Failure::Unreachable(_)) => Seen::Down,
+                Status::Failed(_) | Status::Closed(_) => Seen::Stop,
+            };
+            match r.step(seen, tab.generation, now) {
+                Step::Wait => {
+                    let left = r.wait_left(now);
+                    // Repaint for the countdown and the next attempt.
+                    ctx.request_repaint_after(
+                        left.clamp(Duration::from_millis(100), Duration::from_secs(1)),
+                    );
+                }
+                Step::Fire => fire.push(tab.id),
+                Step::Done => {
+                    let n = r.attempts();
+                    tab.retry = None;
+                    toasts.push(format!(
+                        "{}: reconnected{}",
+                        tab.profile.name,
+                        if n > 1 {
+                            format!(" after {n} attempts")
+                        } else {
+                            String::new()
+                        }
+                    ));
+                }
+                Step::GiveUp => {
+                    tab.retry = None;
+                }
+            }
+        }
+        for id in fire {
+            self.actions.push(Action::Reconnect(id));
+        }
+        for t in toasts {
+            self.toast(t);
+        }
+    }
+
     fn tab_events(&mut self, ctx: &egui::Context) {
+        self.retries(ctx);
         let keychain_name = Keychain::backend_name();
         let mut toasts = Vec::new();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -1141,9 +1280,22 @@ impl App {
                         let session = self.start_session(ctx, profile, Some(&self.tabs[i].session));
                         let tab = &mut self.tabs[i];
                         tab.session = session;
+                        tab.generation += 1;
                         tab.view.clear_selection();
                         tab.prompt = PromptState::default();
                         tab.tmux = TmuxTab::default();
+                    }
+                }
+                Action::RetryNow(id) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id)
+                        && let Some(r) = &mut t.retry
+                    {
+                        r.now(Instant::now());
+                    }
+                }
+                Action::StopRetry(id) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        t.retry = None;
                     }
                 }
                 Action::Copy => {
