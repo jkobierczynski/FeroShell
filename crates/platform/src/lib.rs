@@ -45,6 +45,21 @@ pub fn default_known_hosts() -> Option<PathBuf> {
     home_dir().map(|h| h.join(".ssh").join("known_hosts"))
 }
 
+/// The user's downloads folder (`~/Downloads` or the XDG download
+/// directory), or the home directory if there is none.
+#[must_use]
+pub fn downloads_dir() -> Option<PathBuf> {
+    let home = home_dir()?;
+    if !cfg!(windows)
+        && !cfg!(target_os = "macos")
+        && let Some(d) = env_path("XDG_DOWNLOAD_DIR").filter(|p| p.is_absolute() && p.is_dir())
+    {
+        return Some(d);
+    }
+    let d = home.join("Downloads");
+    Some(if d.is_dir() { d } else { home })
+}
+
 /// The login name of the current user (`USER` / `USERNAME`), if known.
 #[must_use]
 pub fn user_name() -> Option<String> {

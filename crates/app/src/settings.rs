@@ -51,6 +51,8 @@ pub struct Settings {
     pub side_pane_width: f32,
     /// Initial window size in points.
     pub window_size: [f32; 2],
+    /// Where downloads go. Empty: the system downloads folder.
+    pub download_dir: String,
 }
 
 impl Default for Settings {
@@ -68,6 +70,7 @@ impl Default for Settings {
             side_pane_open: false,
             side_pane_width: 260.0,
             window_size: [1000.0, 640.0],
+            download_dir: String::new(),
         }
     }
 }
@@ -90,6 +93,17 @@ pub fn default_font_family() -> &'static str {
 }
 
 impl Settings {
+    /// The download folder to use.
+    #[must_use]
+    pub fn download_dir(&self) -> std::path::PathBuf {
+        let d = self.download_dir.trim();
+        if d.is_empty() {
+            feroshell_platform::downloads_dir().unwrap_or_else(|| ".".into())
+        } else {
+            feroshell_platform::expand_home(d)
+        }
+    }
+
     /// The font family to use.
     #[must_use]
     pub fn font_family(&self) -> &str {
