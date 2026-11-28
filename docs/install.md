@@ -94,6 +94,26 @@ Use Upload… or drop files onto the window to upload them into the folder
 shown. Transfers can be cancelled and resumed; an unfinished download is kept
 as `name.feroshell-part` and never overwrites an existing file.
 
+## Automatic reconnect
+
+When the connection drops (the network goes away, the laptop sleeps, the
+server reboots), FeroShell logs in again by itself: after 1, 2, 4, 8 and
+15 seconds, then every 30 seconds, for up to 15 minutes. A bar at the
+bottom of the tab shows the last error and the countdown, with
+*Reconnect now*, *Stop* and *Close tab*. The terminal keeps its contents,
+a tmux session is reattached, and port forwards start again.
+
+It does not reconnect when the shell exits, tmux detaches or the server
+ends the session on purpose, and it stops at a failure that waiting will
+not fix, such as a changed host key or a refused login. A login that asks
+for a password or passphrase asks again.
+
+A silent drop is noticed through the keepalive: after three unanswered
+keepalives (90 seconds with the default of 30). With the keepalive off, a
+drop is only noticed when something is sent. Turn it off per session with
+*Advanced › Reconnect automatically when the connection drops*. Connecting
+gives up after 30 seconds without an answer from the server.
+
 ## Hosts from ~/.ssh/config
 
 The hosts in OpenSSH's `~/.ssh/config` (and the files it `Include`s) are
