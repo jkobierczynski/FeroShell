@@ -95,7 +95,18 @@ the current session again next to it; **Connect in split** in a session's
 context menu (side pane) opens another server there; right-click a folder
 in the session list and choose **Open all in one tab** to get its sessions
 in a grid. Click a pane or use Ctrl+Shift+arrows to move between panes,
-drag the dividers to resize, and close a pane with its × or Ctrl+Shift+W.
+drag the dividers to resize (the grab area reaches a few points into the
+panes on both sides; the pointer turns into a resize arrow), and close a
+pane with its × or Ctrl+Shift+W.
+
+To move a pane, drag its title strip: onto the edge of another pane to
+put it on that side, onto the middle of one to swap the two, onto another
+tab in the tab bar to move it into that tab, or onto an empty part of the
+tab bar to give it a tab of its own; Escape cancels. A tab's entry in the
+tab bar can be dragged the same way, to bring all its panes into another
+tab. The same moves are in the right-click menus: a pane's title strip has
+*Move to new tab* and *Move to tab*, a tab has *Move into tab* and *Split
+into separate tabs*. A moved pane keeps its connection.
 Each pane reconnects, transfers files and forwards ports on its own; the
 side pane's Files and Forwards pages follow the focused pane.
 
