@@ -14,6 +14,7 @@
 
 mod app;
 mod dialogs;
+mod files;
 mod fonts;
 mod input;
 mod profiles;

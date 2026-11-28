@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fero_core::config::{AuthPreference, Profile};
 use fero_core::hostkeys::{HostKeyPolicy, KnownHostsStore, UnknownHostKey};
+use fero_core::sftp::Sftp;
 use fero_core::ssh::{
     AuthMethod, AuthResult, ChannelEvent, KbdInteractivePrompter, KbdRequest, PtyRequest, Session,
     decode_private_key, inspect_private_key,
@@ -153,9 +154,13 @@ pub enum Answer {
     Cancel,
 }
 
+/// Result of opening SFTP on a session.
+pub type SftpResult = Result<Arc<Sftp>, String>;
+
 enum Cmd {
     Input(Vec<u8>),
     Resize(u16, u16, u32, u32),
+    OpenSftp(oneshot::Sender<SftpResult>),
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -358,6 +363,18 @@ impl SessionHandle {
         let _ = self.cmd.send(Cmd::Input(bytes));
     }
 
+    /// Open SFTP on a new channel of this connection (no new login). The
+    /// answer arrives on the returned channel; `wake` is called then.
+    pub fn open_sftp(&self) -> oneshot::Receiver<SftpResult> {
+        let (tx, rx) = oneshot::channel();
+        if matches!(self.status(), Status::Connected(_)) {
+            let _ = self.cmd.send(Cmd::OpenSftp(tx));
+        } else {
+            let _ = tx.send(Err("the session is not connected".into()));
+        }
+        rx
+    }
+
     /// The grid size in cells.
     #[must_use]
     pub fn size(&self) -> (u16, u16) {
@@ -514,6 +531,15 @@ async fn run(
                     .resize(u32::from(c), u32::from(r), pw, ph)
                     .await
                     .map_err(other)?,
+                Some(Cmd::OpenSftp(reply)) => {
+                    let r = session
+                        .open_sftp()
+                        .await
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(r);
+                    (shared.wake)();
+                }
                 None => {
                     let _ = writer.close().await;
                     break;

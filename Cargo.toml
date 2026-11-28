@@ -10,8 +10,9 @@ authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
-# Pinned to a reviewed fero-core commit (main after config/secrets, PR #6).
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "6dc05e3ce4aaee782fdc0fb43a8decbc8d074bcf" }
+# Pinned to a reviewed fero-core commit. PHASE 4: hermes/sftp (SFTP module);
+# re-pin to main once merged.
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "7892efe928505ad1bedd9a972443af606e7681b9" }
 feroshell-platform = { path = "crates/platform" }
 tokio = { version = "1", default-features = false }
 

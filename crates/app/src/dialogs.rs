@@ -585,6 +585,7 @@ pub fn shortcut_list() -> Vec<(String, &'static str)> {
         (format!("{m}C / {m}V"), "Copy / paste"),
         (format!("{m}A"), "Select all"),
         (format!("{m}B"), "Show or hide the side pane"),
+        (format!("{m}F"), "Files (SFTP) of the current tab"),
         (format!("{m}R"), "Reconnect"),
         (
             format!("{m}+ / {m}- / {m}0"),
