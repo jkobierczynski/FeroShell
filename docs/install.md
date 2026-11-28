@@ -93,6 +93,25 @@ Use Upload… or drop files onto the window to upload them into the folder
 shown. Transfers can be cancelled and resumed; an unfinished download is kept
 as `name.feroshell-part` and never overwrites an existing file.
 
+## Jump hosts
+
+To reach a server through one or more jump hosts (SSH ProxyJump), edit the
+saved session and add them under Advanced › Jump hosts, in order. A jump host
+is either another saved session (its user, port, login method and its own
+jump hosts are used) or a `user@host:port` typed in, which logs in with the
+SSH agent or asks for a password.
+
+FeroShell connects to the first jump host, asks it to open a connection to the
+next one, and so on; the connection to your server runs inside that and stays
+end-to-end encrypted, so the jump hosts cannot read it. Each jump host's host
+key is checked like any other: an unknown key is shown for you to confirm,
+and a changed key blocks the connection. Prompts and errors name the jump host
+they are about. The session list shows the route (`via bastion`).
+
+The jump hosts must allow TCP forwarding (OpenSSH: `AllowTcpForwarding`, on by
+default). Up to 8 jump hosts can be chained; a route that visits the same host
+twice is refused.
+
 ## tmux
 
 FeroShell shows tmux sessions natively: tmux windows become tabs and panes
