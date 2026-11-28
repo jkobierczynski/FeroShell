@@ -1,0 +1,26 @@
+# cargo-audit configuration.
+#
+# Every ignore is an "unmaintained" notice (no known vulnerability), with the
+# reason and a review date. PHASE 2 SPIKE: most come from the UI toolkits
+# under evaluation; drop the entries of the toolkit that is not chosen.
+[advisories]
+ignore = [
+    # chrono: via fero-core -> russh -> russh-util. Affects fero-core's own CI
+    # too; to be fixed there (russh upgrade or upstream). Review 2027-01-31.
+    "RUSTSEC-2026-0543",
+    # Both toolkits: paste (proc-macro, compile time only) and the zbus
+    # D-Bus stack (Linux portals / accessibility). Review 2027-01-31.
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
+    # gpui 0.2.2 only (the crates.io release is from October 2025).
+    # Review 2027-01-31 or drop if gpui is not chosen.
+    "RUSTSEC-2025-0052", # async-std
+    "RUSTSEC-2024-0384", # instant
+    "RUSTSEC-2026-0441", # pin-utils
+    "RUSTSEC-2026-0173", # proc-macro-error2
+    "RUSTSEC-2025-0134", # rustls-pemfile
+    "RUSTSEC-2026-0206", # rustybuzz
+    "RUSTSEC-2026-0192", # ttf-parser
+]

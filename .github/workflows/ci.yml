@@ -23,8 +23,9 @@ jobs:
   ci:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # Nothing may hang for GitHub's 6-hour default (jobs take ~1 min).
-    timeout-minutes: 10
+    # Nothing may hang for GitHub's 6-hour default. 60 minutes, not 10: the
+    # phase 2 gpui prototype (~600 crates) makes a cold build slow.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +35,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Headers for the phase 2 UI prototypes (gpui links xkbcommon,
+      # fontconfig and freetype; eframe needs none of these to build).
+      - name: Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -50,7 +61,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          missing=$(git ls-files '*.rs' | while read -r f; do
+          missing=$(git ls-files '*.rs' ':!:patches/**' | while read -r f; do
             head -n 3 "$f" | grep -q 'SPDX-License-Identifier: Apache-2.0' || echo "$f"
           done)
           if [ -n "$missing" ]; then
