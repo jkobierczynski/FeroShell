@@ -64,6 +64,9 @@ struct Tab {
     group: u64,
     /// Left out when input is broadcast.
     no_broadcast: bool,
+    /// This terminal's own font size (`None`: the default from the
+    /// settings). Changed with the zoom keys while it has the keyboard.
+    font_size: Option<f32>,
 }
 
 impl Tab {
@@ -156,6 +159,8 @@ enum Action {
     NextTab(isize),
     Zoom(f32),
     ZoomReset,
+    /// Make the focused terminal's font size the default for all.
+    ZoomForAll,
     ShowModal(Modal),
     Quit,
     ForceQuit,
@@ -329,8 +334,14 @@ impl App {
         });
     }
 
-    fn font(&self) -> FontId {
-        FontId::monospace(self.settings.settings.font_size)
+    /// The font of terminal `index`: its own size, or the default.
+    fn font_of(&self, index: usize) -> FontId {
+        let size = self
+            .tabs
+            .get(index)
+            .and_then(|t| t.font_size)
+            .unwrap_or(self.settings.settings.font_size);
+        FontId::monospace(size)
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -407,6 +418,7 @@ impl App {
             retry: None,
             group: group.unwrap_or(id),
             no_broadcast: false,
+            font_size: None,
         }
     }
 
@@ -433,7 +445,10 @@ impl App {
             self.toast(format!("A tab holds at most {MAX_PANES} panes"));
             return;
         }
-        let tab = self.new_terminal(ctx, profile, Some(group));
+        let size = cur.font_size;
+        let mut tab = self.new_terminal(ctx, profile, Some(group));
+        // A split starts at the size of the pane it was split from.
+        tab.font_size = size;
         let id = tab.id;
         let Some(layout) = self.layouts.get_mut(&group) else {
             return;
@@ -861,6 +876,10 @@ impl App {
         let has_tab = !self.tabs.is_empty();
         let mut chosen_scope = None;
         let split = self.active_is_split();
+        let own_size = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.font_size.is_some());
         let in_tmux = self.tabs.get(self.active).is_some_and(|t| t.tmux.active);
         let mut act =
             |ui: &mut egui::Ui, label: &str, shortcut: Option<String>, enabled: bool, a: Action| {
@@ -1052,6 +1071,13 @@ impl App {
                     Some(key("0")),
                     true,
                     Action::ZoomReset,
+                );
+                act(
+                    ui,
+                    "Use this font size everywhere",
+                    None,
+                    own_size,
+                    Action::ZoomForAll,
                 );
                 ui.separator();
                 act(
@@ -1489,6 +1515,19 @@ impl App {
                     });
                 });
                 ui.separator();
+                for (label, a) in [
+                    ("Larger font", Action::Zoom(1.0)),
+                    ("Smaller font", Action::Zoom(-1.0)),
+                    ("Default font size", Action::ZoomReset),
+                ] {
+                    if ui.button(label).clicked() {
+                        // Zoom acts on the focused pane: this one.
+                        self.actions.push(Action::Focus(id));
+                        self.actions.push(a);
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui.button("Close pane").clicked() {
                     self.actions.push(Action::ClosePane(id));
                     ui.close();
@@ -1515,9 +1554,21 @@ impl App {
                 .selectable(false),
         );
         let no_broadcast = t.no_broadcast;
+        let own_size = t.font_size;
         child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button("×").on_hover_text("Close pane").clicked() {
                 self.actions.push(Action::ClosePane(id));
+            }
+            if let Some(size) = own_size {
+                // Its own font size: click to go back to the default.
+                if ui
+                    .small_button(RichText::new(format!("{size:.0} pt")).small())
+                    .on_hover_text("This pane's font size; click for the default")
+                    .clicked()
+                {
+                    self.actions.push(Action::Focus(id));
+                    self.actions.push(Action::ZoomReset);
+                }
             }
             if self.broadcast != Scope::Off && !focused {
                 let (label, tip) = if no_broadcast {
@@ -1626,7 +1677,7 @@ impl App {
         split: bool,
         broadcast_to: &[Box<dyn TermIo>],
     ) -> bool {
-        let font = self.font();
+        let font = self.font_of(index);
         let copy_on_select = self.settings.settings.copy_on_select;
         let close_label = if split { "Close pane" } else { "Close tab" };
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -2413,13 +2464,32 @@ impl App {
                     }
                 }
                 Action::Zoom(d) => {
-                    let s = &mut self.settings.settings;
-                    s.font_size =
-                        (s.font_size + d).clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
+                    // The focused terminal only; without one, the default.
+                    let default = self.settings.settings.font_size;
+                    let clamp = |v: f32| v.clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
+                    match self.tabs.get_mut(self.active) {
+                        Some(t) => {
+                            let size = clamp(t.font_size.unwrap_or(default) + d);
+                            t.font_size = (size != default).then_some(size);
+                        }
+                        None => self.settings.settings.font_size = clamp(default + d),
+                    }
                 }
-                Action::ZoomReset => {
-                    self.settings.settings.font_size =
-                        crate::settings::Settings::default().font_size;
+                Action::ZoomReset => match self.tabs.get_mut(self.active) {
+                    Some(t) => t.font_size = None,
+                    None => {
+                        self.settings.settings.font_size =
+                            crate::settings::Settings::default().font_size;
+                    }
+                },
+                Action::ZoomForAll => {
+                    // This terminal's size becomes everyone's default.
+                    if let Some(size) = self.tabs.get(self.active).and_then(|t| t.font_size) {
+                        self.settings.settings.font_size = size;
+                    }
+                    for t in &mut self.tabs {
+                        t.font_size = None;
+                    }
                 }
                 Action::ShowModal(m) => self.modal = Some(m),
                 Action::Quit => {
