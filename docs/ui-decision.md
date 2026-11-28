@@ -1,7 +1,8 @@
 # Phase 2: UI toolkit decision — egui or gpui
 
-Status: **prototypes done, waiting for Jurgen's decision** (docs/PROJECT.md §6).
-Nothing after phase 2 has been started.
+Status: **decided: egui** (Jurgen, 2026-11-28). The gpui prototype has been
+removed from the tree; this document and its screenshots are kept as the
+record of the comparison. Phase 3 builds on egui.
 
 ## What was built
 
@@ -143,7 +144,7 @@ and the widgets phase 3 needs (menu bar, side pane, dialogs, settings).
 
 gpui's real advantage is terminal text quality (true bold/italic, native
 rasterisers, exact grid placement), and it is noticeable. But using it means
-either a 13-month-old crates.io release that needs patching and carries nine
+either a 13-month-old crates.io release that needs patching and carries seven
 unmaintained crates, or tracking Zed's monorepo / a third-party fork, plus
 building every widget ourselves. The egui text gaps can be closed in our own
 code: draw box-drawing and block characters as shapes (as Alacritty, kitty
@@ -153,10 +154,11 @@ separate egui font families instead of fake bold.
 If gpui is chosen: decide first between crates.io 0.2.2 (+ patch), Zed git,
 or a fork, since that choice drives everything else.
 
-## Removing the loser
+## Decision
 
-Delete `crates/spike-<loser>`, its `[workspace] members` entry, its rows in
-`.github/workflows/spike-release.yml`, its licence exceptions in `deny.toml`
-and its ignores in `.cargo/audit.toml`. If gpui is dropped, also delete
-`patches/` and the `[patch.crates-io]` section, and the Linux header install
-steps in CI.
+Jurgen chose **egui**. Done on this branch: `crates/spike-gpui`, `patches/`
+(the xattr fix) and the `[patch.crates-io]` section are deleted, the gpui-only
+ignores are gone from `.cargo/audit.toml`, the release workflow builds only
+`feroshell-egui`, and CI no longer installs Linux GUI headers (eframe does not
+need them to build). The gpui source stays available in git history
+(commit `0ad959f`).

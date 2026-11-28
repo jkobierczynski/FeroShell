@@ -3,7 +3,7 @@
 
 //! Toolkit-independent glue for the phase 2 UI prototypes.
 //!
-//! Both prototypes (egui and gpui) use exactly the same code for everything
+//! The phase 2 prototypes (egui, and gpui until it was dropped) used exactly the same code for everything
 //! that is not drawing or input handling, so that the comparison in
 //! `docs/ui-decision.md` measures the toolkits and nothing else:
 //!

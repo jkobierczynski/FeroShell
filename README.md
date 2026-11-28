@@ -8,7 +8,7 @@ macOS**, written in Rust with a single UI codebase. It is a sibling of
 AppContainer); both share the [`fero-core`](https://github.com/jkobierczynski/fero-core)
 library.
 
-> **Status:** phase 2 (UI toolkit spike, see [docs/ui-decision.md](docs/ui-decision.md)). Not usable yet.
+> **Status:** phase 2 done, UI toolkit: **egui** (see [docs/ui-decision.md](docs/ui-decision.md)). Not usable yet.
 
 ## Goals
 

@@ -4,7 +4,7 @@
 //! Phase 2 UI spike: one SSH terminal drawn with egui (eframe + glow).
 //!
 //! Everything that is not drawing or input lives in `feroshell-spike-common`,
-//! shared with the gpui prototype.
+//! shared with the (removed) gpui prototype.
 
 use std::time::Instant;
 

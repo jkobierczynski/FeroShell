@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Phase 2: release builds of both UI prototypes, uploaded as artifacts.
+# Phase 2: release builds of the egui prototype, uploaded as artifacts.
 name: Spike release builds
 
 on:
@@ -37,14 +37,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Linux GUI build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config \
-            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libx11-dev \
-            libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
@@ -52,13 +44,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: build
-        run: cargo build --release --locked -p feroshell-spike-egui -p feroshell-spike-gpui
+        run: cargo build --release --locked -p feroshell-spike-egui
 
       - name: collect
         shell: bash
         run: |
           mkdir dist
-          for b in feroshell-egui feroshell-gpui; do
+          for b in feroshell-egui; do
             cp "target/release/$b${{ matrix.ext }}" "dist/$b-${{ matrix.name }}${{ matrix.ext }}"
           done
           ls -l dist | tee dist/sizes.txt
