@@ -293,9 +293,26 @@ Split into four PRs (Jurgen, 2026-11-29):
   every length capped, streams with per-direction credit windows, each
   side refusing what only the other may send. Fuzzed with cargo-fuzz in a
   CI job (`fuzz/`: message decoding, framing, the signing check).
-- **13b, Linux sandbox:** seccomp-bpf (seccompiler) and Landlock (landlock
-  crate): no file access, no new sockets, no new processes; falls back to
-  seccomp only on older kernels.
+- **13b, Linux sandbox (built, `hermes/phase13b-linux-sandbox`):**
+  - Applied in the worker right after its tokio runtime exists (event
+    loop and signal pipe made) and before any I/O, so it covers every
+    later thread.
+  - Landlock first, best effort up to ABI 6: every file access right, TCP
+    bind and connect, and the signal and abstract-socket scopes, with no
+    rules, so nothing is allowed.
+  - Then a seccomp allowlist of 43 system calls, measured with strace over
+    real sessions (shell, forwards, SFTP, jump host, keepalive): the pipes,
+    epoll, memory, futex, time, getrandom and mlock.
+    - `clone` is allowed only with `CLONE_VM|CLONE_THREAD` (threads, not
+      processes).
+    - `clone3` is refused, so glibc falls back to `clone`.
+    - `prctl` is allowed only to name threads, and `tgkill` only for its
+      own threads.
+    - Everything else fails with `ENOSYS`.
+  - Fails closed. If seccomp cannot be installed, the worker reports
+    `Sandbox::Failed` in `Ready` and serves nothing, and the window refuses
+    the connection with the reason and points to `--no-sandbox`.
+  - The status line shows "sandboxed" or "no sandbox".
 - **13c, macOS sandbox:** `sandbox_init` with a deny-all profile (no files
   outside the binary, no network).
 - **13d, Windows sandbox:** AppContainer with no capabilities, a job
