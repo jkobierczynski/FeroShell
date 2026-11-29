@@ -26,7 +26,9 @@ use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
     SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
-use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
+use windows_sys::Win32::Security::Isolation::{
+    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+};
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation, NO_INHERITANCE,
     PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, TOKEN_QUERY,
@@ -131,9 +133,40 @@ impl Drop for Local {
     }
 }
 
+/// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
+#[allow(clippy::cast_possible_wrap)]
+const ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
+
+/// The container's SID. Windows only starts a process in an AppContainer
+/// that is registered (a profile: a folder under
+/// `%LOCALAPPDATA%\Packages` and a registry key), so register it the first
+/// time; afterwards it already exists.
 fn container_sid() -> io::Result<Sid> {
     let name = wide(OsStr::new(CONTAINER));
+    let display = wide(OsStr::new("FeroShell SSH worker"));
     let mut sid: PSID = null_mut();
+    // SAFETY: the strings are NUL-terminated; no capabilities (null, 0);
+    // `sid` receives one pointer.
+    let hr = unsafe {
+        CreateAppContainerProfile(
+            name.as_ptr(),
+            display.as_ptr(),
+            display.as_ptr(),
+            null(),
+            0,
+            &raw mut sid,
+        )
+    };
+    if hr >= 0 && !sid.is_null() {
+        return Ok(Sid(sid));
+    }
+    if hr != ALREADY_EXISTS {
+        #[allow(clippy::cast_sign_loss)]
+        return Err(io::Error::other(format!(
+            "could not register the AppContainer (HRESULT 0x{:08x})",
+            hr as u32
+        )));
+    }
     // SAFETY: `name` is NUL-terminated; `sid` receives one pointer.
     let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &raw mut sid) };
     if hr < 0 || sid.is_null() {
@@ -404,6 +437,12 @@ impl Process {
 /// # Errors
 /// Any step failing; nothing is left running then.
 pub async fn spawn(exe: &Path, args: &[&str]) -> io::Result<Contained> {
+    spawn_with(exe, args, MITIGATIONS).await
+}
+
+/// [`spawn`] with other mitigation flags (diagnosis only).
+#[doc(hidden)]
+pub async fn spawn_with(exe: &Path, args: &[&str], mitigations: u64) -> io::Result<Contained> {
     let sid = container_sid()?;
     static GRANTED: OnceLock<()> = OnceLock::new();
     if GRANTED.get().is_none() {
@@ -426,7 +465,6 @@ pub async fn spawn(exe: &Path, args: &[&str]) -> io::Result<Contained> {
         handles.push(e.as_raw_handle());
     }
     let child_policy: u32 = CHILD_PROCESS_RESTRICTED;
-    let mitigations: u64 = MITIGATIONS;
     let attrs = Attributes::new(4)?;
     // SAFETY: each value is a local declared above `attrs`'s use in
     // CreateProcessW below and not changed until then; sizes match.

@@ -239,3 +239,37 @@ async fn no_sandbox_is_reported() {
         }
     );
 }
+
+/// TEMPORARY (phase 13d diagnosis): which mitigation flags let the
+/// worker start in its AppContainer on this Windows.
+#[cfg(windows)]
+#[tokio::test]
+async fn diagnose_windows_mitigations() {
+    use tokio::io::AsyncReadExt;
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_feroshell-worker"));
+    let mut report = String::new();
+    let bits = [12u32, 16, 20, 24, 28, 32, 36, 44, 48, 52, 56, 60];
+    let mut sets: Vec<(String, u64)> = vec![("none".into(), 0)];
+    for b in bits {
+        sets.push((format!("bit {b}"), 1u64 << b));
+    }
+    sets.push(("all".into(), bits.iter().fold(0, |a, b| a | (1u64 << b))));
+    for (name, m) in sets {
+        let r = feroshell_appcontainer::spawn_with(exe, &["--check-sandbox"], m).await;
+        match r {
+            Err(e) => report.push_str(&format!("{name}: spawn error {e}\n")),
+            Ok(mut c) => {
+                drop(c.stdin);
+                let mut out = Vec::new();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(20), c.stdout.read_to_end(&mut out))
+                        .await;
+                let code = c.process.wait().await;
+                let text = String::from_utf8_lossy(&out);
+                let first: Vec<&str> = text.lines().take(12).collect();
+                report.push_str(&format!("{name}: exit {code:?} | {}\n", first.join(" | ")));
+            }
+        }
+    }
+    panic!("DIAGNOSIS\n{report}");
+}
