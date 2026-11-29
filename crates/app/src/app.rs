@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, FontId, Key, KeyboardShortcut, Modifiers, Rect, RichText, Vec2};
+use eframe::egui::{self, Color32, FontId, Key, Rect, RichText, Vec2};
 use fero_core::config::{AuthPreference, Profile};
 use fero_core::term::TerminalSettings;
 use fero_core::traits::{SecretId, Secrets};
@@ -19,9 +19,12 @@ use crate::dialogs::{
     self, Editor, EditorResult, FailedChoice, PromptState, QuickConnect, QuickResult,
 };
 use crate::files::{ActiveTab, Files};
+use crate::find::FindBar;
 use crate::fonts;
 use crate::forwards::{ForwardsPage, ForwardsTab};
+use crate::keys::{Command, Keymap};
 use crate::logging::{LogSink, SinkKind};
+use crate::palette::{EditorOutcome, Entry as PaletteEntry, KeyEditor, PaletteState, Target};
 use crate::profiles::ProfileStore;
 use crate::reconnect::{Retry, Seen, Step};
 use crate::session::{Failure, LogSlot, SessionConfig, SessionHandle, SessionLog, Status, TmuxCmd};
@@ -31,7 +34,7 @@ use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview,
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 use crate::view::TermIo;
-use crate::view::{TerminalView, app_mods};
+use crate::view::TerminalView;
 use fero_core::tmux::{PaneId, Split, WindowId};
 
 /// Everything the app needs from `main`.
@@ -70,6 +73,8 @@ struct Tab {
     font_size: Option<f32>,
     /// A recording played back (no connection) from this file.
     playback: Option<std::path::PathBuf>,
+    /// The find bar, while open.
+    find: Option<FindBar>,
 }
 
 impl Tab {
@@ -217,6 +222,16 @@ enum Action {
     Play(std::path::PathBuf),
     /// The Logs page of the side pane.
     ShowLogs,
+    /// Open the find bar on the current terminal (or focus it).
+    Find,
+    /// The next match: older (up) or newer.
+    FindStep(bool),
+    /// Open the command palette.
+    Palette,
+    /// Open the key bindings editor.
+    KeyBindings,
+    /// Open the side pane on this page.
+    ShowPage(Page),
     /// Show the log folder in the file manager.
     OpenLogFolder,
 }
@@ -265,6 +280,12 @@ pub struct App {
     tab_rects: Vec<(u64, Rect)>,
     /// The tab bar (dropping a pane there gives it a new tab).
     tab_bar_rect: Rect,
+    /// The keys of every command (defaults plus the user's changes).
+    keymap: Keymap,
+    /// The command palette, while open.
+    palette: Option<PaletteState>,
+    /// The key bindings editor, while open.
+    key_editor: Option<KeyEditor>,
 }
 
 /// What is being dragged to a new place.
@@ -306,6 +327,7 @@ impl App {
         let (settings, settings_warning) = startup.settings;
         let (profiles, profiles_warning) = startup.profiles;
         let font_family = settings.settings.font_family().to_owned();
+        let (keymap, key_problems) = Keymap::with_overrides(&settings.settings.key_bindings);
         if let Err(e) = fonts::install(&cc.egui_ctx, &font_family) {
             eprintln!("{e}");
         }
@@ -340,9 +362,18 @@ impl App {
             pane_rects: Vec::new(),
             tab_rects: Vec::new(),
             tab_bar_rect: Rect::NOTHING,
+            keymap,
+            palette: None,
+            key_editor: None,
         };
         for w in [settings_warning, profiles_warning].into_iter().flatten() {
             app.toast(w);
+        }
+        if !key_problems.is_empty() {
+            app.toast(format!(
+                "Some key bindings in the settings were skipped: {}",
+                key_problems.join("; ")
+            ));
         }
         if let Some(p) = startup.connect {
             app.actions.push(Action::Connect(p));
@@ -484,10 +515,96 @@ impl App {
             no_broadcast: true,
             font_size: None,
             playback: Some(path.to_owned()),
+            find: None,
         };
         self.layouts.insert(tab.group, Layout::single(tab.id));
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Open the find bar on the current terminal, or put the keyboard in
+    /// it. It starts with the selected text (one line), or what was
+    /// searched last.
+    fn open_find(&mut self) {
+        let regex = self.settings.settings.find_regex;
+        let Some(t) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if t.tmux.active {
+            self.toast(
+                "Find works in plain terminals; in a tmux window use tmux's own search for now",
+            );
+            return;
+        }
+        let selected = t
+            .view
+            .selected_text(&t.session)
+            .filter(|s| !s.contains('\n') && !s.trim().is_empty());
+        match &mut t.find {
+            Some(bar) => {
+                if let Some(s) = selected {
+                    bar.text = s;
+                }
+                bar.focus = true;
+            }
+            None => {
+                let text = selected.unwrap_or_default();
+                t.find = Some(FindBar::new(&text, regex));
+            }
+        }
+    }
+
+    /// Everything the palette offers now: the commands that apply, the
+    /// saved sessions and the `~/.ssh/config` hosts.
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        let mut out: Vec<PaletteEntry> = Command::ALL
+            .iter()
+            .filter(|c| **c != Command::Palette && self.command_action(**c).is_some())
+            .map(|c| PaletteEntry {
+                target: Target::Command(*c),
+                title: c.info().title.to_owned(),
+                detail: c.info().menu.to_owned(),
+                keys: self.keymap.labels(*c),
+            })
+            .collect();
+        for p in &self.profiles.list.profiles {
+            out.push(PaletteEntry {
+                target: Target::Session(p.id.clone()),
+                title: p.name.clone(),
+                detail: format!("connect · {}", p.destination()),
+                keys: String::new(),
+            });
+        }
+        for h in self.ssh_config.hosts() {
+            out.push(PaletteEntry {
+                target: Target::Host(h.profile.id.clone()),
+                title: h.profile.name.clone(),
+                detail: format!("connect · ~/.ssh/config · {}", h.profile.destination()),
+                keys: String::new(),
+            });
+        }
+        out
+    }
+
+    /// Run what was picked in the palette.
+    fn run_target(&mut self, target: &Target) {
+        crate::palette::remember(&mut self.settings.settings.palette_recent, target.key());
+        match target {
+            Target::Command(c) => match self.command_action(*c) {
+                Some(a) => self.actions.push(a),
+                None => self.toast(format!("{} does not apply here", c.info().title)),
+            },
+            Target::Session(id) => {
+                if let Some(p) = self.profiles.list.get(id).cloned() {
+                    self.actions.push(Action::Connect(p));
+                }
+            }
+            Target::Host(id) => {
+                if let Some(h) = self.ssh_config.get(id) {
+                    self.actions.push(Action::Connect(h.profile.clone()));
+                }
+            }
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -591,6 +708,7 @@ impl App {
             no_broadcast: false,
             font_size: None,
             playback: None,
+            find: None,
         }
     }
 
@@ -947,109 +1065,135 @@ impl App {
     /// App-level keyboard shortcuts. They are consumed, so the terminal
     /// never sees them.
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let m = app_mods();
-        let take = |mods: Modifiers, key: Key| {
-            ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(mods, key)))
-        };
-        let map = [
-            (Key::T, 0),
-            (Key::N, 1),
-            (Key::W, 2),
-            (Key::C, 3),
-            (Key::V, 4),
-            (Key::A, 5),
-            (Key::B, 6),
-            (Key::F, 11),
-            (Key::P, 14),
-            (Key::E, 12),
-            (Key::O, 13),
-            (Key::R, 7),
-            (Key::Plus, 8),
-            (Key::Equals, 8),
-            (Key::Minus, 9),
-            (Key::Num0, 10),
-        ];
-        for (key, what) in map {
-            if take(m, key) {
-                self.actions.push(match what {
-                    0 => Action::QuickConnect,
-                    1 => Action::NewProfile,
-                    2 => match self.active_tab() {
-                        // In a tmux window: close the focused tmux pane;
-                        // in a split tab: the focused pane.
-                        Some(t) => match t.tmux_focus() {
-                            Some((_, p)) => Action::ShowModal(Modal::ConfirmKillPane(t.id, p)),
-                            None if self.active_is_split() => Action::ClosePane(t.id),
-                            None => Action::CloseTab(t.id),
-                        },
-                        None => continue,
-                    },
-                    3 => Action::Copy,
-                    4 => Action::Paste,
-                    5 => Action::SelectAll,
-                    6 => Action::ToggleSidePane,
-                    7 => match self.active_tab() {
-                        Some(t) => Action::Reconnect(t.id),
-                        None => continue,
-                    },
-                    8 => Action::Zoom(1.0),
-                    9 => Action::Zoom(-1.0),
-                    11 => Action::ShowFiles,
-                    14 => Action::ShowForwards,
-                    12 => Action::Split(Split::Right),
-                    13 => Action::Split(Split::Down),
-                    _ => Action::ZoomReset,
-                });
+        // Copy, paste and select all belong to a text field that has the
+        // keyboard (the find bar).
+        let field = ctx.text_edit_focused();
+        let pressed = self.keymap.take_pressed(ctx, self.active_is_split(), |c| {
+            !(field && matches!(c, Command::Copy | Command::Paste | Command::SelectAll))
+        });
+        for c in pressed {
+            if let Some(a) = self.command_action(c) {
+                self.actions.push(a);
             }
-        }
-        if take(m, Key::L)
-            && let Some(t) = self.active_tab()
-        {
-            self.actions.push(Action::ToggleLog(t.id));
-        }
-        if take(m, Key::I) {
-            self.actions
-                .push(Action::Broadcast(if self.broadcast == Scope::Off {
-                    Scope::Tab
-                } else {
-                    Scope::Off
-                }));
-        }
-        // Between the panes of a split tab (otherwise the keys are the
-        // shell's): Ctrl+Shift+arrows, Cmd+Option+arrows on macOS.
-        if self.active_is_split() {
-            let pane_mods = if cfg!(target_os = "macos") {
-                Modifiers::MAC_CMD | Modifiers::ALT
-            } else {
-                Modifiers::CTRL | Modifiers::SHIFT
-            };
-            for (key, toward) in [
-                (Key::ArrowLeft, Toward::Left),
-                (Key::ArrowRight, Toward::Right),
-                (Key::ArrowUp, Toward::Up),
-                (Key::ArrowDown, Toward::Down),
-            ] {
-                if take(pane_mods, key) {
-                    self.actions.push(Action::FocusMove(toward));
-                }
-            }
-        }
-        if take(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
-            self.actions.push(Action::NextTab(-1));
-        } else if take(Modifiers::CTRL, Key::Tab) {
-            self.actions.push(Action::NextTab(1));
         }
     }
 
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        let mac = cfg!(target_os = "macos");
-        let key = |k: &str| {
-            if mac {
-                format!("⌘{k}")
-            } else {
-                format!("Ctrl+Shift+{k}")
+    /// What `cmd` does now, or `None` when it does not apply (no tab, not
+    /// a split …). Shortcuts, menus and the palette all go through here.
+    fn command_action(&self, cmd: Command) -> Option<Action> {
+        let tab = self.active_tab();
+        let id = tab.map(|t| t.id);
+        let split = self.active_is_split();
+        Some(match cmd {
+            Command::QuickConnect => Action::QuickConnect,
+            Command::NewProfile => Action::NewProfile,
+            Command::Reconnect => Action::Reconnect(id?),
+            Command::Close => {
+                let t = tab?;
+                // In a tmux window: the focused tmux pane; in a split tab:
+                // the focused pane; otherwise the tab.
+                match t.tmux_focus() {
+                    Some((_, p)) => Action::ShowModal(Modal::ConfirmKillPane(t.id, p)),
+                    None if split => Action::ClosePane(t.id),
+                    None => Action::CloseTab(t.id),
+                }
             }
-        };
+            Command::ToggleLog => Action::ToggleLog(id?),
+            Command::ToggleRecording => Action::ToggleRecording(id?),
+            Command::SaveOutput => Action::SaveOutput(id?),
+            Command::SaveAllOutput => {
+                tab?;
+                Action::SaveAllOutput
+            }
+            Command::ShowLogs => Action::ShowLogs,
+            Command::OpenLogFolder => Action::OpenLogFolder,
+            Command::SplitRight => {
+                tab?;
+                Action::Split(Split::Right)
+            }
+            Command::SplitDown => {
+                tab?;
+                Action::Split(Split::Down)
+            }
+            Command::Broadcast => Action::Broadcast(if self.broadcast == Scope::Off {
+                Scope::Tab
+            } else {
+                Scope::Off
+            }),
+            Command::BroadcastOff => Action::Broadcast(Scope::Off),
+            Command::BroadcastTab => Action::Broadcast(Scope::Tab),
+            Command::BroadcastAll => Action::Broadcast(Scope::All),
+            Command::Quit => Action::Quit,
+            Command::Copy => {
+                tab?;
+                Action::Copy
+            }
+            Command::Paste => {
+                tab?;
+                Action::Paste
+            }
+            Command::SelectAll => {
+                tab?;
+                Action::SelectAll
+            }
+            Command::Find => {
+                tab?;
+                Action::Find
+            }
+            Command::FindNext => {
+                tab?.find.as_ref()?;
+                Action::FindStep(true)
+            }
+            Command::FindPrevious => {
+                tab?.find.as_ref()?;
+                Action::FindStep(false)
+            }
+            Command::Palette => Action::Palette,
+            Command::KeyBindings => Action::KeyBindings,
+            Command::ToggleSidePane => Action::ToggleSidePane,
+            Command::ShowSessions => Action::ShowPage(Page::Sessions),
+            Command::ShowFiles => {
+                tab?;
+                Action::ShowFiles
+            }
+            Command::ShowForwards => {
+                tab?;
+                Action::ShowForwards
+            }
+            Command::ShowSettings => Action::ShowPage(Page::Settings),
+            Command::ZoomIn => Action::Zoom(1.0),
+            Command::ZoomOut => Action::Zoom(-1.0),
+            Command::ZoomReset => Action::ZoomReset,
+            Command::ZoomForAll => {
+                tab?.font_size?;
+                Action::ZoomForAll
+            }
+            Command::NextTab | Command::PreviousTab => {
+                if self.tabs.len() < 2 {
+                    return None;
+                }
+                Action::NextTab(if cmd == Command::NextTab { 1 } else { -1 })
+            }
+            Command::FocusLeft | Command::FocusRight | Command::FocusUp | Command::FocusDown => {
+                if !split {
+                    return None;
+                }
+                Action::FocusMove(match cmd {
+                    Command::FocusLeft => Toward::Left,
+                    Command::FocusRight => Toward::Right,
+                    Command::FocusUp => Toward::Up,
+                    _ => Toward::Down,
+                })
+            }
+            Command::ShowShortcuts => Action::ShowModal(Modal::Shortcuts),
+            Command::About => Action::ShowModal(Modal::About),
+        })
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        // Every shortcut shown comes from the key table.
+        let keymap = self.keymap.clone();
+        let k = |c: Command| keymap.label(c);
         let has_tab = !self.tabs.is_empty();
         let mut chosen_scope = None;
         let mut log_click = false;
@@ -1082,14 +1226,14 @@ impl App {
                 act(
                     ui,
                     "Quick connect…",
-                    Some(key("T")),
+                    k(Command::QuickConnect),
                     true,
                     Action::QuickConnect,
                 );
                 act(
                     ui,
                     "New saved session…",
-                    Some(key("N")),
+                    k(Command::NewProfile),
                     true,
                     Action::NewProfile,
                 );
@@ -1098,14 +1242,14 @@ impl App {
                 act(
                     ui,
                     "Reconnect",
-                    Some(key("R")),
+                    k(Command::Reconnect),
                     has_tab,
                     Action::Reconnect(active.unwrap_or(0)),
                 );
                 act(
                     ui,
                     "Close tab",
-                    (!split).then(|| key("W")),
+                    if split { None } else { k(Command::Close) },
                     has_tab,
                     Action::CloseTab(active.unwrap_or(0)),
                 );
@@ -1117,7 +1261,7 @@ impl App {
                     } else {
                         "Start logging"
                     },
-                    Some(key("L")),
+                    k(Command::ToggleLog),
                     has_tab,
                     Action::ToggleLog(active.unwrap_or(0)),
                 );
@@ -1129,48 +1273,60 @@ impl App {
                         } else {
                             "Record this terminal"
                         },
-                        None,
+                        k(Command::ToggleRecording),
                         has_tab,
                         Action::ToggleRecording(active.unwrap_or(0)),
                     );
                     act(
                         ui,
                         "Save this terminal's output to a log",
-                        None,
+                        k(Command::SaveOutput),
                         has_tab,
                         Action::SaveOutput(active.unwrap_or(0)),
                     );
                     act(
                         ui,
                         "Save output of all terminals to logs",
-                        None,
+                        k(Command::SaveAllOutput),
                         has_tab,
                         Action::SaveAllOutput,
                     );
                     ui.separator();
-                    act(ui, "Logs… (check, play)", None, true, Action::ShowLogs);
-                    act(ui, "Open log folder", None, true, Action::OpenLogFolder);
+                    act(
+                        ui,
+                        "Logs… (check, play)",
+                        k(Command::ShowLogs),
+                        true,
+                        Action::ShowLogs,
+                    );
+                    act(
+                        ui,
+                        "Open log folder",
+                        k(Command::OpenLogFolder),
+                        true,
+                        Action::OpenLogFolder,
+                    );
                 });
                 if !in_tmux {
                     ui.separator();
                     act(
                         ui,
                         "Split right",
-                        Some(key("E")),
+                        k(Command::SplitRight),
                         has_tab,
                         Action::Split(Split::Right),
                     );
                     act(
                         ui,
                         "Split below",
-                        Some(key("O")),
+                        k(Command::SplitDown),
                         has_tab,
                         Action::Split(Split::Down),
                     );
                     act(
                         ui,
                         "Close pane",
-                        Some(key("W")),
+                        k(Command::Close),
                         split,
                         Action::ClosePane(active.unwrap_or(0)),
                     );
@@ -1179,9 +1335,12 @@ impl App {
                 let current = self.broadcast;
                 ui.menu_button("Broadcast input", |ui| {
                     for (scope, shortcut) in [
-                        (Scope::Off, None),
-                        (Scope::Tab, Some(key("I"))),
-                        (Scope::All, None),
+                        (Scope::Off, k(Command::BroadcastOff)),
+                        (
+                            Scope::Tab,
+                            k(Command::BroadcastTab).or_else(|| k(Command::Broadcast)),
+                        ),
+                        (Scope::All, k(Command::BroadcastAll)),
                     ] {
                         let mut b = egui::Button::selectable(current == scope, scope.label());
                         if let Some(s) = shortcut {
@@ -1211,14 +1370,14 @@ impl App {
                         act(
                             ui,
                             "Split right",
-                            Some(key("E")),
+                            k(Command::SplitRight),
                             focus.is_some(),
                             Action::Split(Split::Right),
                         );
                         act(
                             ui,
                             "Split below",
-                            Some(key("O")),
+                            k(Command::SplitDown),
                             focus.is_some(),
                             Action::Split(Split::Down),
                         );
@@ -1226,7 +1385,7 @@ impl App {
                             act(
                                 ui,
                                 "Close pane…",
-                                Some(key("W")),
+                                k(Command::Close),
                                 true,
                                 Action::ShowModal(Modal::ConfirmKillPane(id, p)),
                             );
@@ -1250,18 +1409,34 @@ impl App {
                     });
                 }
                 ui.separator();
-                act(
-                    ui,
-                    "Quit",
-                    if mac { Some("⌘Q".into()) } else { None },
-                    true,
-                    Action::Quit,
-                );
+                act(ui, "Quit", k(Command::Quit), true, Action::Quit);
             });
             ui.menu_button("Edit", |ui| {
-                act(ui, "Copy", Some(key("C")), has_tab, Action::Copy);
-                act(ui, "Paste", Some(key("V")), has_tab, Action::Paste);
-                act(ui, "Select all", Some(key("A")), has_tab, Action::SelectAll);
+                act(ui, "Copy", k(Command::Copy), has_tab, Action::Copy);
+                act(ui, "Paste", k(Command::Paste), has_tab, Action::Paste);
+                act(
+                    ui,
+                    "Select all",
+                    k(Command::SelectAll),
+                    has_tab,
+                    Action::SelectAll,
+                );
+                ui.separator();
+                act(ui, "Find…", k(Command::Find), has_tab, Action::Find);
+                act(
+                    ui,
+                    "Command palette…",
+                    k(Command::Palette),
+                    true,
+                    Action::Palette,
+                );
+                act(
+                    ui,
+                    "Key bindings…",
+                    k(Command::KeyBindings),
+                    true,
+                    Action::KeyBindings,
+                );
             });
             ui.menu_button("View", |ui| {
                 act(
@@ -1271,38 +1446,64 @@ impl App {
                     } else {
                         "Show side pane"
                     },
-                    Some(key("B")),
+                    k(Command::ToggleSidePane),
                     true,
                     Action::ToggleSidePane,
                 );
                 act(
                     ui,
+                    "Sessions",
+                    k(Command::ShowSessions),
+                    true,
+                    Action::ShowPage(Page::Sessions),
+                );
+                act(
+                    ui,
                     "Files (SFTP)",
-                    Some(key("F")),
+                    k(Command::ShowFiles),
                     has_tab,
                     Action::ShowFiles,
                 );
                 act(
                     ui,
                     "Port forwards",
-                    Some(key("P")),
+                    k(Command::ShowForwards),
                     has_tab,
                     Action::ShowForwards,
                 );
+                act(
+                    ui,
+                    "Settings",
+                    k(Command::ShowSettings),
+                    true,
+                    Action::ShowPage(Page::Settings),
+                );
                 ui.separator();
-                act(ui, "Larger font", Some(key("+")), true, Action::Zoom(1.0));
-                act(ui, "Smaller font", Some(key("-")), true, Action::Zoom(-1.0));
+                act(
+                    ui,
+                    "Larger font",
+                    k(Command::ZoomIn),
+                    true,
+                    Action::Zoom(1.0),
+                );
+                act(
+                    ui,
+                    "Smaller font",
+                    k(Command::ZoomOut),
+                    true,
+                    Action::Zoom(-1.0),
+                );
                 act(
                     ui,
                     "Default font size",
-                    Some(key("0")),
+                    k(Command::ZoomReset),
                     true,
                     Action::ZoomReset,
                 );
                 act(
                     ui,
                     "Use this font size everywhere",
-                    None,
+                    k(Command::ZoomForAll),
                     own_size,
                     Action::ZoomForAll,
                 );
@@ -1310,14 +1511,14 @@ impl App {
                 act(
                     ui,
                     "Next tab",
-                    Some("Ctrl+Tab".into()),
+                    k(Command::NextTab),
                     self.tabs.len() > 1,
                     Action::NextTab(1),
                 );
                 act(
                     ui,
                     "Previous tab",
-                    Some("Ctrl+Shift+Tab".into()),
+                    k(Command::PreviousTab),
                     self.tabs.len() > 1,
                     Action::NextTab(-1),
                 );
@@ -1326,14 +1527,14 @@ impl App {
                 act(
                     ui,
                     "Keyboard shortcuts",
-                    None,
+                    k(Command::ShowShortcuts),
                     true,
                     Action::ShowModal(Modal::Shortcuts),
                 );
                 act(
                     ui,
                     "About FeroShell",
-                    None,
+                    k(Command::About),
                     true,
                     Action::ShowModal(Modal::About),
                 );
@@ -1971,6 +2172,31 @@ impl App {
         }
         let status = tab.session.status();
         let tmux = tab.session.tmux();
+        // The find bar over this terminal, and its matches on screen. A
+        // bar about to take the keyboard keeps the terminal from taking it
+        // back this frame.
+        let keyboard = keyboard && !tab.find.as_ref().is_some_and(|b| b.focus || b.had_focus);
+        let mut close_find = false;
+        if let Some(bar) = &mut tab.find {
+            let mut term = tab.session.terminal();
+            let regex = &mut self.settings.settings.find_regex;
+            if bar.show(ui.ctx(), tab.id, area, &mut term, regex).is_some() {
+                close_find = true;
+            }
+            bar.finder.follow_output(&term);
+            tab.view.marks = bar.finder.visible(&term);
+            tab.view.current_mark = bar.finder.current;
+        }
+        if close_find || (tab.find.is_none() && !tab.view.marks.is_empty()) {
+            // The terminal gets the keyboard back at once (egui would keep
+            // the field focused for another frame and drop the next key).
+            let field = egui::Id::unique(("find-text", tab.id));
+            ui.ctx().memory_mut(|m| m.surrender_focus(field));
+            tab.find = None;
+            tab.view.marks.clear();
+            tab.view.current_mark = None;
+            ui.ctx().request_repaint();
+        }
         let out = match &tmux {
             Some(view) => {
                 let window = tab
@@ -2260,6 +2486,25 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(p) = &mut self.palette {
+            match p.show(ctx, &self.settings.settings.palette_recent) {
+                Some(Some(target)) => {
+                    self.palette = None;
+                    self.run_target(&target);
+                }
+                Some(None) => self.palette = None,
+                None => {}
+            }
+        }
+        if let Some(ed) = &mut self.key_editor {
+            match ed.show(ctx, &mut self.keymap) {
+                Some(EditorOutcome::Changed) => {
+                    self.settings.settings.key_bindings = self.keymap.overrides();
+                }
+                Some(EditorOutcome::Close) => self.key_editor = None,
+                None => {}
+            }
+        }
         if let Some(ed) = &mut self.editor {
             match ed.show(ctx, &self.profiles.list) {
                 Some(EditorResult::Save { profile, connect }) => {
@@ -2304,13 +2549,19 @@ impl App {
             }),
             Modal::Shortcuts => dialogs::info(ctx, "shortcuts", |ui| {
                 ui.heading("Keyboard shortcuts");
-                egui::Grid::new("keys").striped(true).show(ui, |ui| {
-                    for (k, what) in dialogs::shortcut_list() {
-                        ui.monospace(k);
-                        ui.label(what);
-                        ui.end_row();
-                    }
-                });
+                let height = (ctx.content_rect().height() - 160.0).max(200.0);
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        egui::Grid::new("keys").striped(true).show(ui, |ui| {
+                            for (k, what) in dialogs::shortcut_list(&self.keymap) {
+                                ui.monospace(k);
+                                ui.label(what);
+                                ui.end_row();
+                            }
+                        });
+                    });
+                ui.weak("Edit → Key bindings… changes them.");
             }),
             Modal::ConfirmQuit => {
                 let n = self.tabs.iter().filter(|t| t.connected()).count();
@@ -2755,6 +3006,22 @@ impl App {
                     self.side_pane_open = true;
                     self.side_pane.page = Page::Logs;
                 }
+                Action::ShowPage(page) => {
+                    self.side_pane_open = true;
+                    self.side_pane.page = page;
+                }
+                Action::Find => self.open_find(),
+                Action::FindStep(older) => {
+                    if let Some(t) = self.tabs.get_mut(self.active)
+                        && let Some(bar) = &mut t.find
+                    {
+                        bar.step(&mut t.session.terminal(), older);
+                    }
+                }
+                Action::Palette => {
+                    self.palette = Some(PaletteState::new(self.palette_entries()));
+                }
+                Action::KeyBindings => self.key_editor = Some(KeyEditor::default()),
                 Action::OpenLogFolder => {
                     let s = &self.settings.settings;
                     let dir = s.log_dir().unwrap_or_else(|| self.paths.log_dir.clone());
@@ -2984,6 +3251,8 @@ impl eframe::App for App {
         let modal_open = self.editor.is_some()
             || self.quick.is_some()
             || self.modal.is_some()
+            || self.palette.is_some()
+            || self.key_editor.is_some()
             || self
                 .active_tab()
                 .is_some_and(|t| t.session.prompt().is_some());
