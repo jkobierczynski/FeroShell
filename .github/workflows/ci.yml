@@ -100,8 +100,10 @@ jobs:
       - name: fuzz (2 minutes per target)
         working-directory: fuzz
         run: |
+          # cargo fuzz has no --locked; fail here if Cargo.lock is stale.
+          cargo metadata --locked --format-version 1 > /dev/null
           for t in $(cargo fuzz list); do
             echo "::group::$t"
-            cargo fuzz run --locked "$t" -- -max_total_time=120
+            cargo fuzz run "$t" -- -max_total_time=120
             echo "::endgroup::"
           done
