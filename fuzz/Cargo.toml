@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fuzz targets for what one FeroShell process accepts from another (the
+# window from an SSH worker and back). Outside the workspace: libFuzzer
+# needs a C++ compiler and nightly Rust, so this builds only in the fuzz
+# CI job, never in the app or its releases.
+#
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run ipc_decode -- -max_total_time=60
+
+[package]
+name = "feroshell-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+feroshell-ipc = { path = "../crates/ipc" }
+
+[[bin]]
+name = "ipc_decode"
+path = "fuzz_targets/ipc_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_frames"
+path = "fuzz_targets/ipc_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "userauth_check"
+path = "fuzz_targets/userauth_check.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
