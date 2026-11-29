@@ -68,7 +68,14 @@ jobs:
         run: cargo build --workspace --all-targets --locked
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo clippy --workspace --all-targets --locked --message-format=short -- -D warnings 2>&1 | tee clippy.log; then
+            msg=$(grep -E '(error|warning)' clippy.log | head -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=clippy failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
 
       - name: test
         shell: bash
