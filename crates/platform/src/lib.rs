@@ -395,6 +395,124 @@ pub fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
     spawn_detached(program, dir.as_os_str())
 }
 
+/// The longest notification title and text passed on (characters).
+const NOTIFY_TITLE_MAX: usize = 80;
+const NOTIFY_BODY_MAX: usize = 300;
+
+/// `text` fit for a notification: control characters made spaces, at
+/// most `max` characters.
+#[must_use]
+pub fn notification_text(text: &str, max: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max + 1)
+        .collect();
+    if out.chars().count() > max {
+        out = out.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+    }
+    out.trim().to_owned()
+}
+
+/// Show a desktop notification with the system's own tool: `notify-send`
+/// (Linux, BSD), `osascript` (macOS) or Windows PowerShell (a toast). The
+/// texts come from servers, so they never pass through a shell or a
+/// script's source: they are program arguments (`notify-send`, the
+/// AppleScript's `argv`) or environment variables (PowerShell).
+///
+/// # Errors
+/// When the tool cannot be started (not installed). Whether the system
+/// shows the notification is not known.
+pub fn notify(title: &str, body: &str) -> std::io::Result<()> {
+    let title = notification_text(title, NOTIFY_TITLE_MAX);
+    let body = notification_text(body, NOTIFY_BODY_MAX);
+    let mut cmd = notify_command(&title, &body);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn().map(|mut child| {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn notify_command(title: &str, body: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("osascript");
+    c.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        title,
+        body,
+    ]);
+    c
+}
+
+// Windows PowerShell 5.1 (WinRT types load there, not in pwsh 7). The
+// toast is shown under PowerShell's app id: a desktop app needs an
+// installed shortcut for its own.
+#[cfg(windows)]
+const NOTIFY_SCRIPT: &str = "$ErrorActionPreference='Stop';\
+[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];\
+[void][Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime];\
+$t=[Security.SecurityElement]::Escape([string]$env:FEROSHELL_NOTIFY_TITLE);\
+$b=[Security.SecurityElement]::Escape([string]$env:FEROSHELL_NOTIFY_BODY);\
+$x=New-Object Windows.Data.Xml.Dom.XmlDocument;\
+$x.LoadXml(\"<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>\");\
+$id='{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe';\
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))";
+
+/// A PowerShell script for `-EncodedCommand`: UTF-16LE, base64.
+#[cfg(any(windows, test))]
+fn encoded_command(script: &str) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ABC[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn notify_command(title: &str, body: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    // No console window flashes up.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut c = std::process::Command::new("powershell.exe");
+    // -EncodedCommand: no quoting of the script on the command line.
+    let encoded = encoded_command(NOTIFY_SCRIPT);
+    c.args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .env("FEROSHELL_NOTIFY_TITLE", title)
+        .env("FEROSHELL_NOTIFY_BODY", body)
+        .creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn notify_command(title: &str, body: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("notify-send");
+    // `--`: a text starting with `-` is not an option.
+    c.args(["--app-name=FeroShell", "--", title, body]);
+    c
+}
+
 /// Start `program` with one argument, its output discarded, and reap it
 /// when it exits.
 fn spawn_detached(program: &str, arg: &std::ffi::OsStr) -> std::io::Result<()> {
@@ -418,6 +536,37 @@ mod tests {
 
     fn temp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("feroshell-test-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn notification_text_is_cleaned_and_cut() {
+        assert_eq!(notification_text("a\x1b[31mb\nc", 80), "a [31mb c");
+        assert_eq!(notification_text("abcdef", 4), "abc…");
+        assert_eq!(notification_text("abcd", 4), "abcd");
+    }
+
+    #[test]
+    fn encoded_command_is_utf16_base64() {
+        // [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('dir'))
+        assert_eq!(encoded_command("dir"), "ZABpAHIA");
+        assert_eq!(encoded_command("ab"), "YQBiAA==");
+    }
+
+    /// The toast script at least parses (showing a toast needs a desktop).
+    #[cfg(windows)]
+    #[test]
+    fn toast_script_parses() {
+        let ok = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$null=[scriptblock]::Create($env:FEROSHELL_TEST_SCRIPT)",
+            ])
+            .env("FEROSHELL_TEST_SCRIPT", NOTIFY_SCRIPT)
+            .status()
+            .expect("powershell.exe runs");
+        assert!(ok.success());
     }
 
     #[test]

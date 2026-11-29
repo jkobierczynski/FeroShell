@@ -704,6 +704,32 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> O
     ui.checkbox(&mut s.copy_on_select, "Copy selected text automatically");
     ui.checkbox(&mut s.allow_title_change, "Let servers set the tab title");
     ui.checkbox(
+        &mut s.desktop_notifications,
+        "Desktop notifications from programs (OSC 9, OSC 777)",
+    )
+    .on_hover_text("Shown when the tab is not in view; the tab is marked either way");
+    ui.checkbox(
+        &mut s.bell_notifies,
+        "The bell raises a desktop notification too",
+    );
+    if (s.desktop_notifications || s.bell_notifies)
+        && ui.small_button("Test notification").clicked()
+        && let Err(e) = feroshell_platform::notify("FeroShell", "Notifications work.")
+    {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("notify-error"),
+                format!("Could not notify: {e}"),
+            );
+        });
+    }
+    if let Some(e) = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::unique("notify-error")))
+    {
+        ui.weak(e);
+    }
+    ui.checkbox(
         &mut s.allow_clipboard_write,
         "Let servers write to the clipboard (OSC 52)",
     );

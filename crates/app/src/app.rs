@@ -58,6 +58,11 @@ struct Tab {
     view: TerminalView,
     prompt: PromptState,
     activity: bool,
+    /// The last notification a program asked for while the tab was not in
+    /// view (cleared when it is shown).
+    notice: Option<String>,
+    /// When the last desktop notification for this tab went out.
+    notified_at: Option<Instant>,
     tmux: TmuxTab,
     /// Bumped whenever the session is replaced (a reconnect).
     generation: u64,
@@ -706,6 +711,8 @@ impl App {
             view: TerminalView::default(),
             prompt: PromptState::default(),
             activity: false,
+            notice: None,
+            notified_at: None,
             tmux: TmuxTab::default(),
             generation: 0,
             retry: None,
@@ -807,8 +814,13 @@ impl App {
     }
 
     fn toast(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        // The same message again (a notification repeated) is not stacked.
+        if self.toasts.iter().any(|t| t.text == text) {
+            return;
+        }
         self.toasts.push(Toast {
-            text: text.into(),
+            text,
             until: Instant::now() + Duration::from_secs(6),
         });
     }
@@ -1005,6 +1017,8 @@ impl App {
             view: TerminalView::default(),
             prompt: PromptState::default(),
             activity: false,
+            notice: None,
+            notified_at: None,
             tmux: TmuxTab::default(),
             generation: 0,
             retry: None,
@@ -2128,6 +2142,11 @@ impl App {
                 let rep_id = layout.map_or(t.id, |l| l.focused);
                 let t = self.tabs.iter().find(|x| x.id == rep_id).unwrap_or(t);
                 let activity = self.tabs.iter().any(|x| x.group == t.group && x.activity);
+                let notice = self
+                    .tabs
+                    .iter()
+                    .filter(|x| x.group == t.group)
+                    .find_map(|x| x.notice.clone());
                 // Any terminal of the tab being logged.
                 let logged = self
                     .tabs
@@ -2160,6 +2179,12 @@ impl App {
                         }
                         if recorded {
                             ui.label(RichText::new("REC").small().color(REC));
+                        }
+                        if let Some(n) = &notice
+                            && !selected
+                        {
+                            ui.label(RichText::new("⚑").color(Color32::from_rgb(0xe0, 0xa0, 0x40)))
+                                .on_hover_text(n);
                         }
                         let mut title = RichText::new(if t.tmux.active {
                             format!("{} · tmux", t.title())
@@ -2617,6 +2642,7 @@ impl App {
         };
         if keyboard {
             tab.activity = false;
+            tab.notice = None;
         }
         tab.tmux.theme.clone_from(&theme);
         tab.view.theme = theme;
@@ -2896,7 +2922,41 @@ impl App {
         self.retries(ctx);
         let keychain_name = Keychain::backend_name();
         let mut toasts = Vec::new();
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let (desktop, bell_desktop) = (
+            self.settings.settings.desktop_notifications,
+            self.settings.settings.bell_notifies,
+        );
+        let mut attention = false;
+        // The tab's group (all its panes) is in view when it is active.
+        let shown_group = self.tabs.get(self.active).map(|t| t.group);
         for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let in_view = focused && Some(tab.group) == shown_group;
+            for n in tab.session.take_notes() {
+                let text = match &n.title {
+                    Some(t) if !n.body.is_empty() => format!("{t}: {}", n.body),
+                    Some(t) => t.clone(),
+                    None => n.body.clone(),
+                };
+                toasts.push(format!("{}: {text}", tab.profile.name));
+                if in_view {
+                    continue;
+                }
+                if Some(tab.group) != shown_group {
+                    tab.activity = true;
+                    tab.notice = Some(text);
+                }
+                if !focused {
+                    attention = true;
+                }
+                if desktop && notify_allowed(&mut tab.notified_at) {
+                    let title = n.title.as_deref().map_or_else(
+                        || tab.profile.name.clone(),
+                        |t| format!("{t} · {}", tab.profile.name),
+                    );
+                    let _ = feroshell_platform::notify(&title, &n.body);
+                }
+            }
             tab.tmux.sync(tab.session.tmux().as_ref());
             for n in tab.session.take_notices() {
                 toasts.push(format!("{}: {n}", tab.profile.name));
@@ -2905,9 +2965,22 @@ impl App {
                 ctx.copy_text(text);
                 toasts.push(format!("{} wrote to the clipboard", tab.profile.name));
             }
-            if tab.session.take_bell() && i != self.active {
-                tab.activity = true;
+            if tab.session.take_bell() {
+                if i != self.active {
+                    tab.activity = true;
+                }
+                if !in_view && !focused {
+                    attention = true;
+                }
+                if bell_desktop && !in_view && notify_allowed(&mut tab.notified_at) {
+                    let _ = feroshell_platform::notify(&tab.profile.name, "Bell");
+                }
             }
+        }
+        if attention {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
         }
         for t in toasts {
             self.toast(t);
@@ -4077,4 +4150,18 @@ pub fn resolve_destination(
     p.name = p.destination();
     p.auth = AuthPreference::Agent;
     p
+}
+
+/// Seconds between two desktop notifications for one tab: more are only
+/// marked in the app.
+const NOTIFY_GAP: Duration = Duration::from_secs(3);
+
+/// Whether a tab may raise a desktop notification now (then noted).
+fn notify_allowed(last: &mut Option<Instant>) -> bool {
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t) < NOTIFY_GAP) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
