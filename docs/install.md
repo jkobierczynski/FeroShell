@@ -344,10 +344,11 @@ PS1="$PS1"$'%{\e]133;B\a%}'
 
 A new terminal starts in the folder by asking the server to run
 `cd 'folder'; exec "$SHELL" -l` instead of a plain shell. That reads the
-same in sh, bash, zsh and fish; a login shell of another kind (csh, a
-Windows shell) or a folder name with a quote or backslash in it gets the
-plain shell in the home folder instead (the folder is then simply not
-used). Reports from another machine (an `ssh` typed into the shell) are
+same in sh, bash, zsh and fish. A folder that no longer exists leaves
+the shell in the home folder, and one with a quote or backslash in its
+name is not used (a plain shell starts). With a login shell of another
+kind (csh, a Windows shell) the line may not run: such a shell does not
+report its folder by itself, so this only matters if you made it. Reports from another machine (an `ssh` typed into the shell) are
 not followed: only the host named in the shell's first report counts.
 In tmux tabs, tmux decides where its new panes start.
 
