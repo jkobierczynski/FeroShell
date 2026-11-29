@@ -767,9 +767,29 @@ impl SessionHandle {
     /// a tmux pane when `pane` is given.
     #[must_use]
     pub fn cwd(&self, pane: Option<PaneId>) -> Option<crate::shell::Cwd> {
-        lock(&self.shared.scanners)
-            .get(&pane)
-            .and_then(|s| s.cwd().cloned())
+        // A shell that does not report it: its prompt on the cursor's line.
+        let terminal = match pane {
+            Some(p) => lock(&self.shared.panes).get(&p).cloned(),
+            None => Some(self.terminal.clone()),
+        };
+        let line = terminal.map(|t| {
+            let t = lock(&t);
+            let row = i32::try_from(t.cursor().0).unwrap_or(0);
+            crate::selection::Selection {
+                anchor: crate::selection::GridPoint { line: row, col: 0 },
+                head: crate::selection::GridPoint {
+                    line: row,
+                    col: t.cols().saturating_sub(1),
+                },
+            }
+            .text(&t)
+        });
+        let mut scanners = lock(&self.shared.scanners);
+        let s = scanners.entry(pane).or_default();
+        if let Some(line) = line {
+            s.see_line(&line);
+        }
+        s.cwd().cloned()
     }
 
     /// A tmux pane, for drawing and typing.

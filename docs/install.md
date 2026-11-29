@@ -325,7 +325,11 @@ follow `cd`:
   its path bar is on (the default; off for a tab opened from an
   `sftp://` link with a folder).
 
-fish 4 does both by itself. For bash (4.4 or later), add to `~/.bashrc`
+fish 4 does both by itself. Without the folder report, FeroShell reads the
+folder from a `user@host:dir$ ` prompt, bash's default on Debian and
+Ubuntu, so splits and Files follow `cd` there too (the jumps and the
+failed-command marks still need the lines below). For both with any
+prompt in bash (4.4 or later), add to `~/.bashrc`
 on the server:
 
 ```bash
