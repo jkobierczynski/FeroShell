@@ -40,6 +40,7 @@ mod shell;
 mod sidepane;
 mod splits;
 mod ssh_hosts;
+mod testpattern;
 mod theme;
 mod tmux_ui;
 mod view;

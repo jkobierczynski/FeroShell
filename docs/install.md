@@ -362,6 +362,26 @@ them under a key the server never sees. Without the marks these commands
 say so and do nothing else. In tmux (control mode) they work when tmux
 passes the marks on.
 
+## Full screen, menu bar, test pattern
+
+- **View › Full screen** (F11; ⌃⌘F on macOS) fills the screen with the
+  window; the same key, or *Leave full screen* in the terminal's
+  right-click menu, ends it. Programs that use F11 themselves (some
+  editors) then need another key for it: Edit › Keyboard shortcuts.
+- **View › Hide menu bar** (Ctrl+Shift+M, ⇧⌘M on macOS) gives its row to
+  the terminals; the shortcut, *Show menu bar* in the right-click menu
+  or the command palette (Ctrl+Shift+K) bring it back. The choice is
+  remembered. The connection details shown at the right of the menu bar
+  are hidden with it.
+- **Help › Test pattern** opens a page, played like a recording (no
+  connection), with what the terminal can draw: the 16 theme colours,
+  the 256-colour palette, true-colour ramps, text attributes, box drawing
+  and block characters, wide (CJK, emoji) and combining characters and
+  an 80-column ruler. Use it to check a font or a theme, or attach a
+  screenshot to a bug report. Characters your font does not have show
+  as boxes; curly and double underlines are drawn as a single line and
+  blinking text does not blink.
+
 ## Keyword highlighting
 
 Words in the output are coloured as they appear: errors (`error`,

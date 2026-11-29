@@ -50,6 +50,8 @@ pub struct Settings {
     pub offer_keychain: bool,
     /// Tab bar visibility.
     pub tab_bar: TabBar,
+    /// Show the menu bar (View › Hide menu bar, Ctrl+Shift+M).
+    pub show_menu_bar: bool,
     /// Side pane open at startup.
     pub side_pane_open: bool,
     /// Side pane width in points.
@@ -104,6 +106,7 @@ impl Default for Settings {
             confirm_close: true,
             offer_keychain: true,
             tab_bar: TabBar::Auto,
+            show_menu_bar: true,
             side_pane_open: false,
             side_pane_width: 260.0,
             window_size: [1000.0, 640.0],

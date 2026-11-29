@@ -390,6 +390,7 @@ none for macOS; cargo-fuzz (libFuzzer, needs C++) only in its CI job.
 - Notifications: bell and OSC 9/777 mark the tab and optionally raise a desktop notification. S
 - **14f done (branch `hermes/phase14f-highlight`, stacked on 14e):** keyword highlighting of the rows on screen with regex-automata (already in the tree via alacritty_terminal, now a direct dependency), default rules errors/warnings/`@ip` (checked with std's address parser), user rules (text whole-word or regex, case, colour, background, stop) in Settings; stop rules checked per output line in the stream scanner (escapes stripped, CR overwrites), the view stops a third from the top with a notice, Shift+End/click/scroll to the bottom follows again. Not yet: matches across wrapped rows, per-host rule sets.
 - Keyword highlighting (errors, warnings, IPs) with user rules; "stop following at a match". M
+- **14g done (branch `hermes/phase14g-fullscreen`, stacked on 14f):** View › Full screen (F11, ⌃⌘F on macOS; egui viewport fullscreen), View › Hide menu bar (Ctrl+Shift+M, remembered), both undone from the terminal context menu too; Help › Test pattern (16/256/true colour, attributes, box drawing, wide and combining characters, ruler) played as an in-memory recording. Not verified: full screen itself (the Xvfb test display has no window manager).
 - Full screen (F11), hide the menu bar, a test pattern page. S
 - Images in the terminal (Sixel, kitty, iTerm2) behind an option. L (later in the order)
 

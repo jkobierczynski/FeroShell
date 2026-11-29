@@ -46,6 +46,9 @@ pub enum Command {
     Palette,
     KeyBindings,
     ToggleSidePane,
+    FullScreen,
+    ToggleMenuBar,
+    TestPattern,
     ShowSessions,
     ShowFiles,
     ShowForwards,
@@ -108,6 +111,9 @@ impl Command {
         Command::Palette,
         Command::KeyBindings,
         Command::ToggleSidePane,
+        Command::FullScreen,
+        Command::ToggleMenuBar,
+        Command::TestPattern,
         Command::ShowSessions,
         Command::ShowFiles,
         Command::ShowForwards,
@@ -185,6 +191,9 @@ impl Command {
             Command::Palette => ("command-palette", "Command palette", "Edit"),
             Command::KeyBindings => ("key-bindings", "Key bindings…", "Edit"),
             Command::ToggleSidePane => ("side-pane", "Show or hide the side pane", "View"),
+            Command::FullScreen => ("full-screen", "Full screen", "View"),
+            Command::ToggleMenuBar => ("menu-bar", "Show or hide the menu bar", "View"),
+            Command::TestPattern => ("test-pattern", "Test pattern", "Help"),
             Command::ShowSessions => ("show-sessions", "Sessions", "View"),
             Command::ShowFiles => ("show-files", "Files (SFTP)", "View"),
             Command::ShowForwards => ("show-forwards", "Port forwards", "View"),
@@ -236,6 +245,27 @@ impl Command {
             Command::Palette => vec![app(Key::K)],
             Command::KeyBindings => vec![app(Key::J)],
             Command::ToggleSidePane => vec![app(Key::B)],
+            // F11; ⌃⌘F on macOS, its own full-screen key.
+            Command::FullScreen if mac => vec![Chord::new(
+                Mods {
+                    ctrl: true,
+                    cmd: true,
+                    ..Mods::NONE
+                },
+                Key::F,
+            )],
+            Command::FullScreen => vec![Chord::new(Mods::NONE, Key::F11)],
+            // ⌘M minimizes on macOS: ⇧⌘M there.
+            Command::ToggleMenuBar if mac => vec![Chord::new(
+                Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::NONE
+                },
+                Key::M,
+            )],
+            Command::ToggleMenuBar => vec![app(Key::M)],
+            Command::TestPattern => vec![],
             Command::ShowFiles => vec![app(Key::U)],
             Command::ShowForwards => vec![app(Key::P)],
             Command::ZoomIn => vec![app(Key::Plus), app(Key::Equals)],
