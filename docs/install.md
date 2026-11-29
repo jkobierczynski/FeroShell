@@ -66,15 +66,21 @@ Passwords are never stored.
 
 ## Keyboard
 
+These are the defaults; **Edit → Key bindings…** (Ctrl+Shift+J) changes
+them, and the menus, the command palette and Help → Keyboard shortcuts
+always show the keys in use.
+
 | Keys (macOS: ⌘ instead of Ctrl+Shift) | Action |
 |---|---|
+| Ctrl+Shift+K | Command palette |
+| Ctrl+Shift+F | Find in scrollback |
 | Ctrl+Shift+T | Quick connect |
 | Ctrl+Shift+N | New saved session |
 | Ctrl+Shift+W | Close tab (in a split or a tmux window: close the pane) |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste (Shift+Insert also pastes) |
 | Ctrl+Shift+A | Select all |
 | Ctrl+Shift+B | Side pane |
-| Ctrl+Shift+F | Files (SFTP) of the current tab |
+| Ctrl+Shift+U | Files (SFTP) of the current tab (was Ctrl+Shift+F before find) |
 | Ctrl+Shift+P | Port forwards of the current tab |
 | Ctrl+Shift+E / Ctrl+Shift+O | Split: the same session again to the right / below (tmux: a tmux split) |
 | Ctrl+Shift+arrows (macOS: ⌘⌥ arrows) | Move to the pane that way, in a split tab |
@@ -88,6 +94,39 @@ Passwords are never stored.
 Plain Ctrl+C, Ctrl+V and every other Ctrl/Alt combination go to the server.
 Double-click selects a word, triple-click a line. When a program uses the
 mouse (htop, vim, tmux), hold Shift to select text or open the context menu.
+
+## Find, command palette and key bindings
+
+**Find** (Ctrl+Shift+F, or Edit → Find…) opens a bar at the top right of
+the terminal. It searches the whole scrollback as you type and jumps to
+the newest match; Enter goes to the next older match, Shift+Enter to a
+newer one (the ↑ ↓ buttons do the same), and Esc closes the bar. Matches
+are marked in amber, the current one in orange, and the bar counts them
+("3 of 12", where 1 is the newest). The search ignores case unless you
+type a capital letter. The **.\*** button makes it a regular expression
+(Rust regex syntax); a pattern that does not parse says why. If text is
+selected when you open the bar, it starts with that text. Find works on
+plain terminals; in a tmux window use tmux's own search for now.
+
+**Command palette** (Ctrl+Shift+K, or Edit → Command palette…) lists every
+menu action that applies right now, every saved session and every host
+from `~/.ssh/config`. Type a few letters in order, for example `splr` for
+*Split right* or `prod` for a host called `prod-db`; ↑ ↓ choose, Enter
+runs it. What you picked recently comes first.
+
+**Key bindings** (Ctrl+Shift+J, or Edit → Key bindings…) lists every
+command with its keys. *Add key* waits for a key (Esc cancels), the ×
+on a key removes it, *Default* and *Reset all* go back to the defaults.
+Plain letters and Shift+letters are refused, since you could no longer
+type them into the terminal. Keys that programs in the terminal use (such
+as Ctrl+R in a shell) and keys that belong to another command ask first.
+Only your changes are stored, in `settings.toml` under `[key_bindings]`:
+
+```toml
+[key_bindings]
+find = ["Ctrl+Shift+F", "F4"]
+split-right = []        # no key
+```
 
 ## Tools rail
 
