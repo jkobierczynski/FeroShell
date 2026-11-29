@@ -10,7 +10,12 @@
 //! Linux: Landlock (no file access, no TCP, no signals or abstract
 //! sockets outside the worker) and a seccomp-bpf allowlist of system calls.
 //! seccomp is required; Landlock is used as far as the kernel has it.
-//! macOS and Windows follow (phases 13c and 13d).
+//!
+//! macOS: the system sandbox (`sandbox_init`, see `feroshell-seatbelt`)
+//! with a profile that denies everything except signals to itself and
+//! reading a few CPU facts.
+//!
+//! Windows follows (phase 13d).
 
 use std::process::ExitCode;
 
@@ -36,6 +41,11 @@ pub fn check(rt: &tokio::runtime::Runtime) -> ExitCode {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+    // Something live to connect to, opened before the sandbox, so that
+    // "connect" is refused by the sandbox and not by an empty port.
+    let target = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| Ok((l.local_addr()?, l)))
+        .ok();
     let state = apply(false);
     let mut ok = true;
     match &state {
@@ -61,7 +71,7 @@ pub fn check(rt: &tokio::runtime::Runtime) -> ExitCode {
         let mark = if good { "ok" } else { "WRONG" };
         println!("  {what:<34} {word:<8} {mark}");
     };
-    for (what, blocked) in probes::blocked() {
+    for (what, blocked) in probes::blocked(target.as_ref().map(|t| t.0)) {
         line(what, blocked, true);
     }
     // What the worker needs must still work.
@@ -90,7 +100,8 @@ pub fn check(rt: &tokio::runtime::Runtime) -> ExitCode {
 /// The probes for `--check-sandbox`. Each returns `true` when the action
 /// was refused.
 mod probes {
-    pub fn blocked() -> Vec<(&'static str, bool)> {
+    pub fn blocked(target: Option<std::net::SocketAddr>) -> Vec<(&'static str, bool)> {
+        let target = target.unwrap_or_else(|| ([127, 0, 0, 1], 22).into());
         vec![
             ("read a file", std::fs::read("/etc/hosts").is_err()),
             ("list a directory", std::fs::read_dir("/").is_err()),
@@ -105,8 +116,8 @@ mod probes {
             (
                 "connect over TCP",
                 std::net::TcpStream::connect_timeout(
-                    &([127, 0, 0, 1], 22).into(),
-                    std::time::Duration::from_millis(200),
+                    &target,
+                    std::time::Duration::from_millis(500),
                 )
                 .is_err(),
             ),
@@ -348,7 +359,40 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::Sandbox;
+
+    /// Deny everything. A running worker needs no file, network, process,
+    /// Mach service or IPC permission: reading and writing descriptors it
+    /// already has (its pipes, kqueue) is not checked by the sandbox, nor
+    /// are threads, memory, clocks or `getentropy`. What is allowed:
+    /// - signals to itself (`abort`);
+    /// - reading the CPU count and page and cache sizes, which std and
+    ///   tokio ask for when they size things.
+    const PROFILE: &std::ffi::CStr = cr#"(version 1)
+(deny default)
+(allow signal (target self))
+(allow sysctl-read
+  (sysctl-name "hw.activecpu" "hw.availcpu" "hw.logicalcpu" "hw.logicalcpu_max"
+               "hw.ncpu" "hw.physicalcpu" "hw.physicalcpu_max" "hw.pagesize"
+               "hw.pagesize_compat" "hw.cachelinesize" "hw.cachelinesize_compat"
+               "hw.l1dcachesize" "hw.l2cachesize" "hw.l3cachesize"))
+"#;
+
+    pub fn apply() -> Sandbox {
+        match feroshell_seatbelt::init(PROFILE) {
+            Ok(()) => Sandbox::On {
+                detail: "macOS sandbox, deny all".to_owned(),
+            },
+            Err(e) => Sandbox::Failed {
+                reason: format!("sandbox_init: {}", e.trim()),
+            },
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
     use super::Sandbox;
 

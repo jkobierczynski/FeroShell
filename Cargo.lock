@@ -1544,11 +1544,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "feroshell-seatbelt"
+version = "0.1.0"
+
+[[package]]
 name = "feroshell-worker"
 version = "0.1.0"
 dependencies = [
  "fero-core",
  "feroshell-ipc",
+ "feroshell-seatbelt",
  "landlock",
  "libc",
  "seccompiler",

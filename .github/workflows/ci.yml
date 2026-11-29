@@ -18,6 +18,9 @@ env:
   CARGO_TERM_COLOR: always
   # Minimum supported macOS is 13 (docs/PROJECT.md §10).
   MACOSX_DEPLOYMENT_TARGET: "13.0"
+  # The end-to-end worker test (crates/app/tests/worker_ssh.rs) must find
+  # the runner's sshd instead of skipping (Linux and macOS; it is Unix only).
+  FEROSHELL_REQUIRE_SSHD: "1"
 
 jobs:
   ci:

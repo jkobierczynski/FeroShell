@@ -126,7 +126,7 @@ async fn the_worker_refuses_messages_it_may_not_get() {
 }
 
 /// `--check-sandbox` passes here (Linux CI runs it with and without
-/// Landlock; elsewhere it says there is no sandbox yet).
+/// Landlock, macOS with its sandbox; Windows says there is none yet).
 #[test]
 fn the_sandbox_check_passes() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
@@ -138,6 +138,11 @@ fn the_sandbox_check_passes() {
     assert!(out.status.success(), "{text}");
     if cfg!(target_os = "linux") {
         assert!(text.contains("sandbox: on (seccomp"), "{text}");
+    }
+    if cfg!(target_os = "macos") {
+        assert!(text.contains("sandbox: on (macOS sandbox"), "{text}");
+    }
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
         assert!(text.contains("All checks passed."), "{text}");
     }
 }

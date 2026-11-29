@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/ipc", "crates/platform", "crates/worker"]
+members = ["crates/app", "crates/ipc", "crates/platform", "crates/seatbelt", "crates/worker"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -16,6 +16,7 @@ fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "0650c1
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
 feroshell-worker = { path = "crates/worker" }
+feroshell-seatbelt = { path = "crates/seatbelt" }
 tokio = { version = "1", default-features = false }
 
 [workspace.lints.rust]

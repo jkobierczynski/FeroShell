@@ -79,9 +79,11 @@ holds none of your keys or files.
 
 ### Sandbox
 
-On Linux the worker also locks itself in as soon as it starts, so the
-operating system refuses anything beyond reading and writing its pipes to
-the window:
+On Linux and macOS the worker also locks itself in as soon as it starts,
+so the operating system refuses anything beyond reading and writing its
+pipes to the window.
+
+On Linux:
 
 - **seccomp:** a short list of allowed system calls. Opening files,
   creating sockets, starting programs and creating new processes are all
@@ -89,6 +91,11 @@ the window:
 - **Landlock** (Linux 5.13 and later, if enabled): no access to any file,
   no TCP, and from Linux 6.12 no signals to other processes. On older
   kernels seccomp alone still blocks all of this.
+
+On macOS the worker puts itself in the system sandbox (the one App Store
+apps use) with a profile that denies everything: no files, no network, no
+other programs, no system services. It may only signal itself and read
+the number of CPUs.
 
 The status line of a connected tab ends in "sandboxed". To see what your
 system allows, run:
@@ -104,8 +111,7 @@ numbers still work.
 If the sandbox cannot be set up (an unusual kernel, or a container that
 forbids seccomp), FeroShell refuses to connect and says why. Start it as
 `feroshell --no-sandbox` to connect anyway; the status line then says
-"no sandbox". macOS (`sandbox_init`) and Windows (AppContainer) get their
-sandbox in a later version.
+"no sandbox". Windows (AppContainer) gets its sandbox in a later version.
 
 `feroshell-worker` must be next to `feroshell` (in macOS, inside
 `FeroShell.app/Contents/MacOS`). Packagers can point to it elsewhere with

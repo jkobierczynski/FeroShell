@@ -21,5 +21,9 @@ landlock = "0.4"
 seccompiler = { version = "0.5", default-features = false }
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# sandbox_init (phase 13c); no outside dependencies.
+feroshell-seatbelt.workspace = true
+
 [lints]
 workspace = true

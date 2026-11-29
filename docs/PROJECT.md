@@ -313,8 +313,25 @@ Split into four PRs (Jurgen, 2026-11-29):
     `Sandbox::Failed` in `Ready` and serves nothing, and the window refuses
     the connection with the reason and points to `--no-sandbox`.
   - The status line shows "sandboxed" or "no sandbox".
-- **13c, macOS sandbox:** `sandbox_init` with a deny-all profile (no files
-  outside the binary, no network).
+- **13c, macOS sandbox (built, `hermes/phase13c-macos-sandbox`):**
+  - `sandbox_init(3)` with an SBPL profile, applied at the same point as
+    on Linux: `(deny default)`, plus only `signal (target self)` and
+    `sysctl-read` of a fixed list of `hw.*` CPU, page and cache names.
+    Reading and writing descriptors the worker already has is not
+    checked by the sandbox, so its pipes and kqueue keep working.
+  - The FFI is in its own crate, `crates/seatbelt` (`feroshell-seatbelt`,
+    no dependencies): FeroShell's only `unsafe`, two documented blocks.
+    The worker stays `forbid(unsafe_code)`.
+  - Fails closed as on Linux (`sandbox_init`'s error text goes into
+    `Sandbox::Failed`).
+  - Checked in CI on macOS: `--check-sandbox`, and an end-to-end test
+    (`crates/app/tests/worker_ssh.rs`, Linux and macOS) that drives the
+    sandboxed worker as the window does through a real `sshd` and
+    `ssh-agent`: key exchange, host key question, agent login, a command
+    and its exit status, and a tunnel.
+  - `--check-sandbox` now connects to a listener it opened before the
+    sandbox, so "connect over TCP" is refused by the sandbox and not by an
+    empty port.
 - **13d, Windows sandbox:** AppContainer with no capabilities, a job
   object (killed with the window, no child processes, memory cap) and
   process mitigation policies.
