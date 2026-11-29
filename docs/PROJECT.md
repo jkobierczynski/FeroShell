@@ -395,6 +395,7 @@ none for macOS; cargo-fuzz (libFuzzer, needs C++) only in its CI job.
 - Images in the terminal (Sixel, kitty, iTerm2) behind an option. L (later in the order)
 
 **Phase 15: sessions and layout**
+- **15a done (branch `hermes/phase15a-shared-connection`):** `connections.rs` pool keyed by host/port/user/auth/algorithm switches/keepalive/jump chain; new terminals join a live connection (lease counting, last one disconnects), profile forwards only in the first, setting `share_connections` (on). No fero-core change was needed: the app's `Remote` already opens several channels.
 - New tabs and splits on a host already connected open another channel on the same connection (no second login). M (fero-core: channel API, additive)
 - Rename a terminal; session manager listing open sessions (state, forwards, logging, tmux); hide a pane and show it again. M
 - Workspaces: save tabs, splits and their sessions under a name, reopen (also `--workspace NAME`), optionally the last layout at start. M

@@ -16,6 +16,7 @@ mod agent;
 mod app;
 mod broadcast;
 mod cast;
+mod connections;
 mod dialogs;
 mod files;
 mod find;

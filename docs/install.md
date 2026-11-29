@@ -498,7 +498,34 @@ can rewrite a log, its chain and the index together. Copy
 
 ## Split panes and broadcast input
 
-A tab can hold up to 16 terminals side by side, each its own connection.
+### One login per host
+
+A new tab, split or *Duplicate tab* on a host that is already connected
+does not log in again: it opens another channel on the connection that is
+up, so there is no second password, one-time code or security-key touch,
+and it opens at once. The status line says *shared connection*.
+
+- A connection is shared only with terminals that would connect the same
+  way: same host, port and user, same authentication, the same algorithm
+  settings and the same jump hosts. A profile that differs in any of
+  these gets its own connection.
+- The connection stays up until its last terminal closes. If it drops,
+  every terminal on it is disconnected together.
+- The profile's own port forwards run once, in the terminal that made
+  the connection; terminals that join it do not start them again (the
+  ports would be taken).
+- Several terminals on one connection share one worker process (see
+  *One process per connection*).
+- Turn it off under Settings › *New tabs and splits on a connected host
+  share its connection* if a server limits channels per connection
+  (OpenSSH's `MaxSessions`, 10 by default) or you want each terminal to
+  be independent. It applies to terminals opened afterwards.
+- Terminals that reconnect at the same moment after a drop (automatic
+  reconnect) may each log in again; the next ones you open join one of
+  those connections.
+
+A tab can hold up to 16 terminals side by side, each its own shell (on a
+shared connection, see above, unless that is turned off).
 **Session › Split right / Split below** (Ctrl+Shift+E / Ctrl+Shift+O) opens
 the current session again next to it; **Connect in split** in a session's
 context menu (side pane) opens another server there; right-click a folder
