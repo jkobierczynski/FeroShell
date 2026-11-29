@@ -889,6 +889,7 @@ impl App {
             extra_forwards: Vec::new(),
             mark_reconnect: false,
             start_dir: None,
+            share: s.share_connections,
             log: SessionLog::default(),
         }
     }

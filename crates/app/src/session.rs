@@ -82,6 +82,9 @@ pub struct SessionConfig {
     /// Start the shell in this folder (the one another terminal on the
     /// host reported with OSC 7), instead of the home folder.
     pub start_dir: Option<String>,
+    /// Open a channel on a connection to the same host that is already
+    /// up, instead of logging in again ([`crate::connections`]).
+    pub share: bool,
     /// The terminal's log (shared with the sessions before and after a
     /// reconnect, so one log covers them all).
     pub log: SessionLog,
@@ -1100,23 +1103,34 @@ async fn run(
 ) -> Result<String, Failure> {
     cfg.profile.validate().map_err(other)?;
     let jumps = cfg.jumps.clone().map_err(Failure::Other)?;
-    let mut via: Option<(Arc<Session>, String)> = None;
-    for (i, hop) in jumps.iter().enumerate() {
-        *lock(&shared.hop) = Some(Hop {
-            name: hop.name.clone(),
-            destination: hop.destination(),
-            index: i + 1,
-            count: jumps.len(),
-        });
+    let key = cfg
+        .share
+        .then(|| crate::connections::key(&cfg.profile, &jumps));
+    // A connection to this host that is already up: another channel on it.
+    let joined = key.as_ref().and_then(crate::connections::join);
+    let (session, lease, shared_conn) = if let Some((session, lease)) = joined {
+        (session, Some(lease), true)
+    } else {
+        let mut via: Option<(Arc<Session>, String)> = None;
+        for (i, hop) in jumps.iter().enumerate() {
+            *lock(&shared.hop) = Some(Hop {
+                name: hop.name.clone(),
+                destination: hop.destination(),
+                index: i + 1,
+                count: jumps.len(),
+            });
+            shared.set_status(Status::Connecting);
+            let s = connect_one(hop, via.take(), cfg, &secrets, shared)
+                .await
+                .map_err(|f| f.on_jump_host(&hop.name))?;
+            via = Some((Arc::new(s), hop.name.clone()));
+        }
+        *lock(&shared.hop) = None;
         shared.set_status(Status::Connecting);
-        let s = connect_one(hop, via.take(), cfg, &secrets, shared)
-            .await
-            .map_err(|f| f.on_jump_host(&hop.name))?;
-        via = Some((Arc::new(s), hop.name.clone()));
-    }
-    *lock(&shared.hop) = None;
-    shared.set_status(Status::Connecting);
-    let session = Arc::new(connect_one(&cfg.profile, via, cfg, &secrets, shared).await?);
+        let session = Arc::new(connect_one(&cfg.profile, via, cfg, &secrets, shared).await?);
+        let lease = key.and_then(|k| crate::connections::register(k, &session));
+        (session, lease, false)
+    };
 
     // The size may have changed while connecting.
     let (cols, rows) = {
@@ -1146,7 +1160,12 @@ async fn run(
             feroshell_ipc::Sandbox::Off => " · no sandbox",
             feroshell_ipc::Sandbox::Failed { .. } | feroshell_ipc::Sandbox::Unsupported => "",
         };
-        format!("{} · {} · {}{sandbox}", n.kex, n.host_key, n.cipher)
+        let joined = if shared_conn {
+            " · shared connection"
+        } else {
+            ""
+        };
+        format!("{} · {} · {}{sandbox}{joined}", n.kex, n.host_key, n.cipher)
     };
     shared.set_status(Status::Connected(summary));
     let mut forwarder = Forwarder::new(
@@ -1154,8 +1173,12 @@ async fn run(
         shared.forwards.clone(),
         shared.wake.clone(),
     );
-    for f in &cfg.profile.forwards {
-        forwarder.add(f.clone(), true);
+    // The profile's forwards belong to the terminal that made the
+    // connection: a second one on it would find the ports taken.
+    if !shared_conn {
+        for f in &cfg.profile.forwards {
+            forwarder.add(f.clone(), true);
+        }
     }
     for f in &cfg.extra_forwards {
         forwarder.add(f.clone(), false);
@@ -1284,7 +1307,11 @@ async fn run(
         }
         return Err(Failure::Dropped(end_text(&end)));
     }
-    let _ = session.disconnect().await;
+    // Others may still use the connection: only the last one closes it.
+    if lease.as_ref().is_none_or(crate::connections::Lease::last) {
+        let _ = session.disconnect().await;
+    }
+    drop(lease);
     if ctl.is_some() {
         // The connection ended in control mode: keep the session name for
         // a reconnect, drop the panes.

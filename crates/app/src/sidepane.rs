@@ -788,6 +788,14 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> O
     ui.checkbox(&mut s.copy_on_select, "Copy selected text automatically");
     ui.checkbox(&mut s.allow_title_change, "Let servers set the tab title");
     ui.checkbox(
+        &mut s.share_connections,
+        "New tabs and splits on a connected host share its connection",
+    )
+    .on_hover_text(
+        "No second login, one-time code or key touch: another channel on the same \
+         connection. Applies to terminals opened from now on.",
+    );
+    ui.checkbox(
         &mut s.desktop_notifications,
         "Desktop notifications from programs (OSC 9, OSC 777)",
     )

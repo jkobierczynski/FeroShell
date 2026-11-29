@@ -52,6 +52,9 @@ pub struct Settings {
     pub tab_bar: TabBar,
     /// Show the menu bar (View › Hide menu bar, Ctrl+Shift+M).
     pub show_menu_bar: bool,
+    /// New terminals on a host already connected open another channel on
+    /// that connection (no second login).
+    pub share_connections: bool,
     /// Side pane open at startup.
     pub side_pane_open: bool,
     /// Side pane width in points.
@@ -107,6 +110,7 @@ impl Default for Settings {
             offer_keychain: true,
             tab_bar: TabBar::Auto,
             show_menu_bar: true,
+            share_connections: true,
             side_pane_open: false,
             side_pane_width: 260.0,
             window_size: [1000.0, 640.0],
