@@ -135,7 +135,7 @@ fn run_check(path: &Path, args: &[&str]) -> std::io::Result<i32> {
 /// A running worker process: plain, or (Windows) in its AppContainer and
 /// job. Either way it is killed when this is dropped.
 enum WorkerProcess {
-    Plain(#[allow(dead_code)] tokio::process::Child),
+    Plain(#[allow(dead_code)] Box<tokio::process::Child>),
     #[cfg(windows)]
     Contained(#[allow(dead_code)] feroshell_appcontainer::Process),
 }
@@ -172,7 +172,7 @@ async fn start_worker() -> Result<(Mux, mpsc::UnboundedReceiver<Inbound>, Worker
         return Err(Error::Worker("no pipe to the worker".into()));
     };
     let (mux, inbound) = Mux::start(Side::Window, stdout, stdin);
-    Ok((mux, inbound, WorkerProcess::Plain(child)))
+    Ok((mux, inbound, WorkerProcess::Plain(Box::new(child))))
 }
 
 /// Where the worker binary is: next to this program, or
