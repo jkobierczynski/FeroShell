@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use feroshell_ipc::mux::{Inbound, Mux, StreamEvent};
+#[cfg(unix)]
+use feroshell_ipc::mux::StreamEvent;
+use feroshell_ipc::mux::{Inbound, Mux};
 use feroshell_ipc::{AuthMethod, AuthResult, Connect, Message, Reply, Sandbox, Side};
 use tokio::sync::mpsc;
 
