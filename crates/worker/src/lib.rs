@@ -10,9 +10,13 @@
 //! signs with (and checks every signature), decides about host keys and
 //! holds the local end of forwards and file transfers. What the worker
 //! does is the part that parses what the server sends: the SSH protocol,
-//! SFTP, forwarded channels.
+//! SFTP, forwarded channels. So it can be locked into an operating
+//! system sandbox (see [`sandbox`]) that allows little more than reading
+//! and writing its pipes.
 
 #![forbid(unsafe_code)]
+
+pub mod sandbox;
 
 use std::collections::HashMap;
 use std::io;
@@ -29,7 +33,7 @@ use fero_core::traits::{AgentConnector, BoxFuture, BoxedStream, Connector, Stora
 use feroshell_ipc::mux::{Inbound, Mux, MuxStream, StreamEvent};
 use feroshell_ipc::{
     AuthMethod, AuthResult, Entry, EntryKind, ErrorInfo, IoKind, Message, Negotiated, Pty, Reply,
-    SftpErrorKind, SftpOp, Side,
+    Sandbox, SftpErrorKind, SftpOp, Side,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -38,6 +42,18 @@ use zeroize::Zeroizing;
 /// Run the worker on standard input and output until the window closes
 /// the pipe. Returns the process exit code.
 pub fn main() -> std::process::ExitCode {
+    let mut no_sandbox = false;
+    let mut check_sandbox = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--no-sandbox" => no_sandbox = true,
+            "--check-sandbox" => check_sandbox = true,
+            a => {
+                eprintln!("feroshell-worker: unknown option {a} (it is started by FeroShell)");
+                return std::process::ExitCode::from(2);
+            }
+        }
+    }
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -48,9 +64,15 @@ pub fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    if check_sandbox {
+        return sandbox::check(&rt);
+    }
+    // The runtime made its event loop; from here on the worker only uses
+    // what it already has.
+    let sandbox = sandbox::apply(no_sandbox);
     rt.block_on(async {
         let (mux, inbound) = Mux::start(Side::Worker, tokio::io::stdin(), tokio::io::stdout());
-        serve(mux, inbound).await;
+        serve(mux, inbound, sandbox).await;
     });
     std::process::ExitCode::SUCCESS
 }
@@ -72,8 +94,14 @@ struct Worker {
 
 /// Serve the window until it goes. Public for tests that run a worker in
 /// a task over an in-memory pipe.
-pub async fn serve(mux: Mux, mut inbound: mpsc::UnboundedReceiver<Inbound>) {
-    let _ = mux.send(&Message::Ready);
+pub async fn serve(mux: Mux, mut inbound: mpsc::UnboundedReceiver<Inbound>, sandbox: Sandbox) {
+    let failed = matches!(sandbox, Sandbox::Failed { .. });
+    let _ = mux.send(&Message::Ready { sandbox });
+    if failed {
+        // Unconfined: serve nothing, wait for the window to close the pipe.
+        while inbound.recv().await.is_some() {}
+        return;
+    }
     let w = Arc::new(Worker::default());
     while let Some(ib) = inbound.recv().await {
         let w = w.clone();

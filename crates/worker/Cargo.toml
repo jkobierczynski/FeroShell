@@ -14,5 +14,12 @@ feroshell-ipc.workspace = true
 tokio = { workspace = true, features = ["rt", "io-std", "io-util", "sync", "time", "macros"] }
 zeroize = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Approved for phase 13b (2026-11-29). Both are safe APIs over the kernel
+# interfaces; libc was already in the tree.
+landlock = "0.4"
+seccompiler = { version = "0.5", default-features = false }
+libc = "0.2"
+
 [lints]
 workspace = true
