@@ -450,8 +450,16 @@ pub async fn spawn_with(exe: &Path, args: &[&str], mitigations: u64) -> io::Resu
         let _ = grant_exe(exe, &sid);
         let _ = GRANTED.set(());
     }
+    // One worker start at a time: its pipe ends are inheritable until it
+    // has them, and must not end up in another worker.
+    static SPAWNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = SPAWNING.lock().await;
     let (stdin, child_in) = pipe(true)?;
     let (stdout, child_out) = pipe(false)?;
+    // The worker's ends are open, so these return at once; a pipe must be
+    // connected before it can be used.
+    stdin.connect().await?;
+    stdout.connect().await?;
     let child_err = inheritable_stderr();
 
     let caps = SECURITY_CAPABILITIES {

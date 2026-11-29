@@ -123,11 +123,15 @@ fn run_check(path: &Path, args: &[&str]) -> std::io::Result<i32> {
         let mut c = feroshell_appcontainer::spawn(path, args).await?;
         drop(c.stdin);
         let mut text = Vec::new();
-        c.stdout.read_to_end(&mut text).await?;
+        tokio::time::timeout(WORKER_START, c.stdout.read_to_end(&mut text))
+            .await
+            .map_err(|_| std::io::Error::other("the check did not finish"))??;
         let mut out = std::io::stdout();
         let _ = out.write_all(&text);
         let _ = out.flush();
-        let code = c.process.wait().await?;
+        let code = tokio::time::timeout(WORKER_START, c.process.wait())
+            .await
+            .map_err(|_| std::io::Error::other("the check did not finish"))??;
         Ok(i32::try_from(code).unwrap_or(1))
     })
 }

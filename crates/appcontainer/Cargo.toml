@@ -10,7 +10,7 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 # Approved 2026-11-29: more features of windows-sys, already in the tree.
-tokio = { workspace = true, features = ["net", "rt"] }
+tokio = { workspace = true, features = ["net", "rt", "sync"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

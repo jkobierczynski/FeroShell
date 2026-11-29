@@ -264,7 +264,8 @@ async fn diagnose_windows_mitigations() {
                 let _ =
                     tokio::time::timeout(Duration::from_secs(20), c.stdout.read_to_end(&mut out))
                         .await;
-                let code = c.process.wait().await;
+                let code = tokio::time::timeout(Duration::from_secs(20), c.process.wait()).await;
+                c.process.kill();
                 let text = String::from_utf8_lossy(&out);
                 let first: Vec<&str> = text.lines().take(12).collect();
                 report.push_str(&format!("{name}: exit {code:?} | {}\n", first.join(" | ")));

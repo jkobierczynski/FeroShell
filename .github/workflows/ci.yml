@@ -79,6 +79,8 @@ jobs:
 
       - name: test
         shell: bash
+        # A hung test must not hold the job for its full hour.
+        timeout-minutes: 15
         run: |
           set -o pipefail
           if ! cargo test --workspace --locked 2>&1 | tee test.log; then
