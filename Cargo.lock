@@ -1487,7 +1487,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 [[package]]
 name = "fero-core"
 version = "0.0.0"
-source = "git+https://github.com/jkobierczynski/fero-core?rev=99672891c039208b2953aa299891b6575b5555e0#99672891c039208b2953aa299891b6575b5555e0"
+source = "git+https://github.com/jkobierczynski/fero-core?rev=6f4ca32ccc38fd38c7b13287852d5c7cbaa3cdda#6f4ca32ccc38fd38c7b13287852d5c7cbaa3cdda"
 dependencies = [
  "alacritty_terminal",
  "data-encoding",
@@ -1510,7 +1510,9 @@ dependencies = [
  "fero-core",
  "feroshell-platform",
  "fontique",
+ "jiff",
  "serde",
+ "sha2",
  "tokio",
  "toml",
  "zeroize",
@@ -2102,12 +2104,14 @@ checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
 dependencies = [
  "jiff-core",
  "jiff-static",
+ "jiff-tzdb-platform",
  "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
  "wasm-bindgen",
+ "windows-link",
 ]
 
 [[package]]
@@ -2129,6 +2133,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb",
 ]
 
 [[package]]

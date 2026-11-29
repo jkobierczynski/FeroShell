@@ -579,6 +579,8 @@ impl Editor {
                         "Reconnect automatically when the connection drops",
                     );
                     ui.weak("Not when the shell exits or the server ends the session. Drops are noticed through the keepalive.");
+                    ui.checkbox(&mut self.profile.log_session, "Log this session")
+                        .on_hover_text("Write the terminal's output to a file from the moment it connects (Settings › Logging says where and how)");
                     ui.checkbox(
                         &mut self.profile.allow_rsa_sha2,
                         "Allow RSA keys (rsa-sha2-256/512)",
@@ -772,6 +774,7 @@ pub fn shortcut_list() -> Vec<(String, &'static str)> {
             format!("{m}I"),
             "Broadcast input to all panes of the tab, or stop",
         ),
+        (format!("{m}L"), "Start or stop logging this terminal"),
         (format!("{m}R"), "Reconnect"),
         (
             format!("{m}+ / {m}- / {m}0"),

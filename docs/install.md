@@ -59,6 +59,7 @@ there is no way to connect anyway.
 |---|---|---|---|
 | Settings, saved sessions | `~/.config/feroshell/` | `~/Library/Application Support/FeroShell/` | `%APPDATA%\FeroShell\` |
 | Known hosts (shared with OpenSSH) | `~/.ssh/known_hosts` | `~/.ssh/known_hosts` | `%USERPROFILE%\.ssh\known_hosts` |
+| Session logs and recordings | `~/.local/state/feroshell/logs/` | `~/Library/Logs/FeroShell/` | `%LOCALAPPDATA%\FeroShell\logs\` |
 | Remembered key passphrases (opt-in) | Secret Service (GNOME Keyring, KWallet) | Keychain | Credential Manager |
 
 Passwords are never stored.
@@ -78,6 +79,7 @@ Passwords are never stored.
 | Ctrl+Shift+E / Ctrl+Shift+O | Split: the same session again to the right / below (tmux: a tmux split) |
 | Ctrl+Shift+arrows (macOS: ⌘⌥ arrows) | Move to the pane that way, in a split tab |
 | Ctrl+Shift+I | Broadcast input to all panes of the tab, or stop |
+| Ctrl+Shift+L | Start or stop logging the current terminal |
 | Ctrl+Shift+R | Reconnect |
 | Ctrl+Shift+Plus / Minus / 0, Ctrl+wheel | Font size of the current terminal, or of the one under the pointer for the wheel (0: back to the default) |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
@@ -97,6 +99,66 @@ off (Settings › Keep tools open), an opened tool is a peek: a click in a
 terminal or connecting somewhere closes it again. Settings › Tools rail
 hides the rail; the tools then open from the View menu, their shortcuts and
 the page row at the top of the side pane, as before.
+
+## Logs and recordings
+
+**Logging.** Session › Start logging (Ctrl+Shift+L) writes what the
+terminal shows to a file in the log folder, one new file each time,
+named after the session and the time (`web-01_2026-11-29_101500.log`).
+A red **LOG** mark in the status line, the tab and the pane's title strip
+shows it is on; click the mark in the status line to stop. A saved
+session can log itself from the moment it connects (session editor ›
+Advanced › Log this session), and Settings › Logging › Log every session
+does it for all of them. One log goes on through automatic reconnects,
+with a line for the start, a lost connection, the reconnect and the end.
+
+Settings › Logging chooses the folder, the format and timestamps:
+
+- **Text** (the default) keeps what you would read: no colours or escape
+  sequences, and each line as it ended up (progress bars, backspaces and
+  edited command lines are applied). Full-screen programs such as vim,
+  less or htop are left out, with a note. *Time at the start of each
+  line* adds `[2026-11-29 10:15:02] ` in front of each line.
+- **Raw** keeps every byte as the server sent it; `cat` it in a terminal
+  to see it with colours.
+
+The log folder is `~/.local/state/feroshell/logs` on Linux (or
+`$XDG_STATE_HOME/feroshell/logs`), `~/Library/Logs/FeroShell` on macOS and
+`%LOCALAPPDATA%\FeroShell\logs` on Windows; `FEROSHELL_LOG_DIR` overrides
+it. Logs are readable by you only (0600 in a 0700 folder on Linux and
+macOS). They hold everything the terminal shows, including secrets a
+program prints; what you type at a password prompt is not echoed by the
+server, so it is not in the log.
+
+**Turned on late?** Session › Logs and recordings › Save this terminal's
+output to a log writes everything the terminal still holds, scrollback
+and screen, as text (`…_saved.log`); Save output of all terminals to logs
+does that for every terminal, one file each.
+
+**Recordings.** Session › Logs and recordings › Record this terminal
+records what the host sends from then on, with its timing, as an
+asciicast v2 file (`.cast`, the format of asciinema); a **REC** mark shows
+it is on. Only the host's output is recorded, never your keystrokes.
+Recordings play in FeroShell (below) or with `asciinema play`.
+
+**Logs page.** The Logs icon on the tools rail (or Session › Logs and
+recordings › Logs…) lists the log folder, newest first:
+
+- **Check** compares a log or recording with its seals (see below) and
+  says whether it is intact, or where it was changed, cut short or added
+  to.
+- **Play** opens a recording in a new tab: Space pauses, Left and Right
+  seek 5 seconds, Up and Down change the speed, Home starts over.
+
+**Tamper evidence.** Every log and recording is sealed as it is written:
+`<file>.chain` beside it holds a SHA-256 hash chain over its bytes, with
+a seal at least every 10 seconds while output comes and one at the end,
+and when a log ends its last seal goes into `log-index.chain` in the log
+folder, where every line also hashes the one before. A log rewritten
+together with its own chain then no longer matches the index. This makes
+changes visible, not impossible: someone who can write to the log folder
+can rewrite a log, its chain and the index together. Copy
+`log-index.chain` somewhere else when a log has to hold up later.
 
 ## Split panes and broadcast input
 

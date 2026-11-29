@@ -27,7 +27,7 @@ pub enum RailItem {
 }
 
 /// The tools, top to bottom; Settings sits at the bottom, above the pin.
-const TOP: [Page; 3] = [Page::Sessions, Page::Files, Page::Forwards];
+const TOP: [Page; 4] = [Page::Sessions, Page::Files, Page::Forwards, Page::Logs];
 
 impl RailItem {
     /// The tooltip, without the shortcut.
@@ -38,6 +38,7 @@ impl RailItem {
             RailItem::Tool(Page::Files) => "Files (SFTP)",
             RailItem::Tool(Page::Forwards) => "Port forwards",
             RailItem::Tool(Page::Settings) => "Settings",
+            RailItem::Tool(Page::Logs) => "Logs and recordings",
             RailItem::Pin if pinned => "Tools stay open (click: a click in a terminal closes them)",
             RailItem::Pin => "Tools close after use (click: keep them open)",
         }
@@ -187,6 +188,23 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
             p.line_segment([at(0.0, 0.72), at(0.25, 0.52)], s);
             p.line_segment([at(0.0, 0.72), at(0.25, 0.92)], s);
         }
+        // A page of lines with a record dot.
+        RailItem::Tool(Page::Logs) => {
+            p.rect_stroke(
+                Rect::from_min_max(at(0.1, 0.0), at(0.8, 1.0)),
+                2.0,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            for y in [0.25, 0.45, 0.65] {
+                p.line_segment([at(0.25, y), at(0.65, y)], s);
+            }
+            p.circle_filled(
+                at(0.85, 0.85),
+                w * 0.16,
+                Color32::from_rgb(0xe0, 0x50, 0x50),
+            );
+        }
         // A gear: a ring with eight teeth.
         RailItem::Tool(Page::Settings) => {
             let centre = r.center();
@@ -231,18 +249,19 @@ mod tests {
                 RailItem::Tool(Page::Sessions),
                 RailItem::Tool(Page::Files),
                 RailItem::Tool(Page::Forwards),
+                RailItem::Tool(Page::Logs),
                 RailItem::Pin,
                 RailItem::Tool(Page::Settings),
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
-        assert_eq!(l[3].1.max.y, 596.0, "the pin is lowest");
-        assert!(l[4].1.max.y < l[3].1.min.y);
+        assert_eq!(l[4].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[5].1.max.y < l[4].1.min.y);
     }
 
     #[test]
     fn a_short_window_keeps_the_tools() {
-        let l = layout(Pos2::ZERO, 130.0);
-        assert_eq!(l.len(), 3);
+        let l = layout(Pos2::ZERO, 160.0);
+        assert_eq!(l.len(), 4);
     }
 }

@@ -48,10 +48,13 @@ use fero_core::term::{Terminal, TerminalEvent, TerminalSettings};
 use fero_core::tmux::{self, Controller, Demux, Layout, PaneId, Segment, Split, WindowId};
 use fero_core::traits::{BoxFuture, SecretId, Secrets};
 use feroshell_platform::{FileStorage, SystemAgent, TcpConnector};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use crate::cast::Recording;
 use crate::forwards::{ForwardInfo, Forwarder, FwdCmd};
+use crate::logging::LogSink;
 
 /// Everything a session needs to start.
 #[derive(Debug, Clone)]
@@ -75,6 +78,43 @@ pub struct SessionConfig {
     pub extra_forwards: Vec<Forward>,
     /// Write "--- reconnecting ---" into a reused terminal.
     pub mark_reconnect: bool,
+    /// The terminal's log (shared with the sessions before and after a
+    /// reconnect, so one log covers them all).
+    pub log: SessionLog,
+}
+
+/// A terminal's log and recording, when they are being written.
+pub type SessionLog = Arc<Mutex<Logs>>;
+
+/// The files a terminal's output goes to.
+#[derive(Debug, Default)]
+pub struct Logs {
+    /// The session log (text or raw).
+    pub log: Option<LogSink>,
+    /// The asciicast recording.
+    pub recording: Option<LogSink>,
+    /// The session that writes notes (the newest one after a reconnect,
+    /// so the one it replaced does not note its end after the new start).
+    owner: u64,
+}
+
+/// Numbers sessions for [`Logs::owner`].
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+/// Which of a terminal's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSlot {
+    Log,
+    Recording,
+}
+
+impl Logs {
+    fn slot(&mut self, which: LogSlot) -> &mut Option<LogSink> {
+        match which {
+            LogSlot::Log => &mut self.log,
+            LogSlot::Recording => &mut self.recording,
+        }
+    }
 }
 
 /// The jump host a session is connecting to or authenticating with.
@@ -382,6 +422,9 @@ struct Shared {
     was_connected: AtomicBool,
     /// The forwards added to the tab that this session was to restore.
     extra_forwards: Vec<Forward>,
+    log: SessionLog,
+    /// This session's number, for [`Logs::owner`].
+    serial: u64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -389,10 +432,53 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    fn new(
+        wake: Wake,
+        reattach: Option<TmuxTarget>,
+        extra_forwards: Vec<Forward>,
+        log: SessionLog,
+    ) -> Arc<Self> {
+        Arc::new(Shared {
+            status: Mutex::new(Status::Connecting),
+            prompt: Mutex::new(None),
+            next_prompt_id: AtomicU64::new(1),
+            title: Mutex::new(None),
+            notices: Mutex::new(Vec::new()),
+            clipboard: Mutex::new(None),
+            bell: AtomicBool::new(false),
+            wake,
+            tmux: Mutex::new(None),
+            panes: Mutex::new(HashMap::new()),
+            // Kept through attempts that fail before attaching.
+            tmux_session: Mutex::new(reattach),
+            tmux_exit: Mutex::new(None),
+            hop: Mutex::new(None),
+            forwards: Arc::new(Mutex::new(Vec::new())),
+            was_connected: AtomicBool::new(false),
+            extra_forwards,
+            log,
+            serial: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+        })
+    }
+
     fn set_status(&self, s: Status) {
         if matches!(s, Status::Connected(_)) {
             self.was_connected.store(true, Ordering::Relaxed);
         }
+        // Only the ends of a connection that was up.
+        let mut logs = lock(&self.log);
+        let owner = logs.owner == self.serial;
+        if self.was_connected.load(Ordering::Relaxed)
+            && owner
+            && let Some(log) = logs.log.as_mut()
+        {
+            match &s {
+                Status::Lost(m) => log.note(&format!("connection lost: {m}")),
+                Status::Closed(m) => log.note(&format!("session ended: {m}")),
+                _ => {}
+            }
+        }
+        drop(logs);
         *lock(&self.status) = s;
         (self.wake)();
     }
@@ -466,25 +552,22 @@ impl SessionHandle {
                 config.terminal.clone(),
             ))),
         };
-        let shared = Arc::new(Shared {
-            status: Mutex::new(Status::Connecting),
-            prompt: Mutex::new(None),
-            next_prompt_id: AtomicU64::new(1),
-            title: Mutex::new(None),
-            notices: Mutex::new(Vec::new()),
-            clipboard: Mutex::new(None),
-            bell: AtomicBool::new(false),
-            wake: Arc::new(wake),
-            tmux: Mutex::new(None),
-            panes: Mutex::new(HashMap::new()),
-            // Kept through attempts that fail before attaching.
-            tmux_session: Mutex::new(config.reattach_tmux.clone()),
-            tmux_exit: Mutex::new(None),
-            hop: Mutex::new(None),
-            forwards: Arc::new(Mutex::new(Vec::new())),
-            was_connected: AtomicBool::new(false),
-            extra_forwards: config.extra_forwards.clone(),
-        });
+        let shared = Shared::new(
+            Arc::new(wake),
+            config.reattach_tmux.clone(),
+            config.extra_forwards.clone(),
+            config.log.clone(),
+        );
+        {
+            let mut logs = lock(&shared.log);
+            // The one before it no longer notes anything.
+            logs.owner = shared.serial;
+            if config.mark_reconnect
+                && let Some(log) = logs.log.as_mut()
+            {
+                log.note("reconnecting");
+            }
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let task_term = terminal.clone();
@@ -511,6 +594,40 @@ impl SessionHandle {
         }
     }
 
+    /// Play a recording in a terminal of this size: no connection; Space
+    /// pauses, Left and Right seek 5 seconds, Up and Down change the
+    /// speed, Home starts over.
+    pub fn play(
+        runtime: &tokio::runtime::Handle,
+        recording: Recording,
+        settings: TerminalSettings,
+        cols: u16,
+        rows: u16,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        let terminal = Arc::new(Mutex::new(Terminal::new(cols, rows, settings)));
+        let shared = Shared::new(Arc::new(wake), None, Vec::new(), SessionLog::default());
+        *lock(&shared.title) = Some(format!("▶ {}", recording.title));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let (task_term, task_shared) = (terminal.clone(), shared.clone());
+        runtime.spawn(async move {
+            tokio::select! {
+                () = player(recording, &task_term, &task_shared, rx) => {}
+                _ = cancel_rx => {}
+            }
+            task_shared.set_status(Status::Closed("closed".into()));
+        });
+        Self {
+            terminal,
+            shared,
+            cmd: tx,
+            size: Mutex::new((cols, rows)),
+            _cancel: cancel_tx,
+        }
+    }
+
     /// The jump host being connected or authenticated with, while that
     /// happens.
     pub fn hop(&self) -> Option<Hop> {
@@ -526,6 +643,55 @@ impl SessionHandle {
     #[must_use]
     pub fn terminal_arc(&self) -> Arc<Mutex<Terminal>> {
         self.terminal.clone()
+    }
+
+    /// The terminal's log, kept across reconnects.
+    pub fn log_arc(&self) -> SessionLog {
+        self.shared.log.clone()
+    }
+
+    /// Where the terminal is being logged to, if it is.
+    pub fn log_path(&self) -> Option<PathBuf> {
+        self.file_path(LogSlot::Log)
+    }
+
+    /// Where the terminal's log or recording goes, if one runs.
+    pub fn file_path(&self, which: LogSlot) -> Option<PathBuf> {
+        lock(&self.shared.log)
+            .slot(which)
+            .as_ref()
+            .map(|l| l.path().to_owned())
+    }
+
+    /// Start writing the log `sink`; a log already running is closed
+    /// first. Returns the path of the log closed.
+    pub fn set_log(&self, sink: Option<LogSink>) -> Option<PathBuf> {
+        self.set_file(LogSlot::Log, sink)
+    }
+
+    /// Start or stop the log or recording; returns the path of the one
+    /// closed.
+    pub fn set_file(&self, which: LogSlot, sink: Option<LogSink>) -> Option<PathBuf> {
+        let old = std::mem::replace(lock(&self.shared.log).slot(which), sink);
+        old.map(LogSink::close)
+    }
+
+    /// A write error of a running log or recording (it has stopped then).
+    pub fn log_error(&self) -> Option<(LogSlot, String)> {
+        let mut logs = lock(&self.shared.log);
+        [LogSlot::Log, LogSlot::Recording]
+            .into_iter()
+            .find_map(|w| {
+                logs.slot(w)
+                    .as_ref()
+                    .and_then(LogSink::error)
+                    .map(|e| (w, e))
+            })
+    }
+
+    /// Everything the terminal holds, scrollback first, as text lines.
+    pub fn all_text_lines(&self) -> Vec<String> {
+        self.terminal().all_text_lines()
     }
 
     /// Current connection state.
@@ -695,6 +861,9 @@ impl SessionHandle {
             *size = (cols, rows);
         }
         self.terminal().resize(cols, rows);
+        if let Some(rec) = lock(&self.shared.log).recording.as_mut() {
+            rec.resize(cols, rows);
+        }
         let _ = self
             .cmd
             .send(Cmd::Resize(cols, rows, pixel_width, pixel_height));
@@ -947,6 +1116,9 @@ async fn run(
                                 }
                             }
                             Segment::ControlStart => {
+                                if let Some(log) = lock(&shared.log).log.as_mut() {
+                                    log.note("tmux control mode: tmux windows are not logged");
+                                }
                                 ctl = Some(start_control(terminal, shared, cfg));
                             }
                             Segment::Control(item) => {
@@ -1054,12 +1226,157 @@ async fn run(
 
 /// Feed terminal bytes; returns the terminal's answers (device attributes,
 /// cursor reports) for the other side. Pane terminals don't set the title.
+/// What a key does in the player.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PlayKey {
+    Pause,
+    Seek(f64),
+    Faster,
+    Slower,
+    Restart,
+}
+
+fn play_keys(bytes: &[u8]) -> Vec<PlayKey> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let (key, len) = if rest.starts_with(b"\x1b[C") || rest.starts_with(b"\x1bOC") {
+            (Some(PlayKey::Seek(5.0)), 3)
+        } else if rest.starts_with(b"\x1b[D") || rest.starts_with(b"\x1bOD") {
+            (Some(PlayKey::Seek(-5.0)), 3)
+        } else if rest.starts_with(b"\x1b[A") || rest.starts_with(b"\x1bOA") {
+            (Some(PlayKey::Faster), 3)
+        } else if rest.starts_with(b"\x1b[B") || rest.starts_with(b"\x1bOB") {
+            (Some(PlayKey::Slower), 3)
+        } else if rest.starts_with(b"\x1b[H") || rest.starts_with(b"\x1bOH") {
+            (Some(PlayKey::Restart), 3)
+        } else if rest[0] == b' ' {
+            (Some(PlayKey::Pause), 1)
+        } else {
+            (None, 1)
+        };
+        out.extend(key);
+        i += len;
+    }
+    out
+}
+
+fn clock(secs: f64) -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Play `rec` into `terminal`, at its own pace, until the tab closes.
+async fn player(
+    rec: Recording,
+    terminal: &Mutex<Terminal>,
+    shared: &Shared,
+    mut cmd: mpsc::UnboundedReceiver<Cmd>,
+) {
+    let total = rec.duration();
+    let (mut pos, mut next, mut speed, mut paused) = (0.0f64, 0usize, 1.0f64, false);
+    let mut last = Instant::now();
+    let mut shown = String::new();
+    loop {
+        if !paused {
+            pos = (pos + last.elapsed().as_secs_f64() * speed).min(total);
+        }
+        last = Instant::now();
+        let mut fed = false;
+        {
+            let mut t = lock(terminal);
+            while next < rec.events.len() && rec.events[next].0 <= pos {
+                t.advance(rec.events[next].1.as_bytes());
+                next += 1;
+                fed = true;
+            }
+            // A recording cannot be answered or change anything here.
+            let _ = (t.take_responses(), t.take_events());
+        }
+        let ended = next >= rec.events.len();
+        let state = if ended {
+            "■ end".to_owned()
+        } else if paused {
+            "❚❚ paused".to_owned()
+        } else {
+            "▶".to_owned()
+        };
+        let text = format!(
+            "recording {state} {} / {} · ×{speed} · Space pause, ←/→ 5 s, ↑/↓ speed, Home restart",
+            clock(pos),
+            clock(total)
+        );
+        if text != shown {
+            shared.set_status(Status::Connected(text.clone()));
+            shown = text;
+        } else if fed {
+            (shared.wake)();
+        }
+        let wait = if paused || ended {
+            0.5
+        } else {
+            ((rec.events[next].0 - pos) / speed).clamp(0.0, 0.25)
+        };
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+            c = cmd.recv() => match c {
+                None => return,
+                Some(Cmd::Input(bytes)) => {
+                    for k in play_keys(&bytes) {
+                        if !paused {
+                            pos = (pos + last.elapsed().as_secs_f64() * speed).min(total);
+                        }
+                        last = Instant::now();
+                        let target = match k {
+                            PlayKey::Pause => {
+                                paused = !paused;
+                                None
+                            }
+                            PlayKey::Faster => {
+                                speed = (speed * 2.0).min(16.0);
+                                None
+                            }
+                            PlayKey::Slower => {
+                                speed = (speed / 2.0).max(0.25);
+                                None
+                            }
+                            PlayKey::Seek(d) => Some((pos + d).clamp(0.0, total)),
+                            PlayKey::Restart => Some(0.0),
+                        };
+                        if let Some(target) = target {
+                            if target < pos {
+                                // Back: from the start again, at once.
+                                lock(terminal).advance(b"\x1bc");
+                                next = 0;
+                            }
+                            pos = target;
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+}
+
 fn feed_terminal(terminal: &Mutex<Terminal>, shared: &Shared, bytes: &[u8], pane: bool) -> Vec<u8> {
     let (responses, events) = {
         let mut t = lock(terminal);
         t.advance(bytes);
         (t.take_responses(), t.take_events())
     };
+    // The shell's output; tmux windows (panes) are not logged.
+    if !pane {
+        let mut logs = lock(&shared.log);
+        if let Some(log) = logs.log.as_mut() {
+            log.write(bytes);
+        }
+        if let Some(rec) = logs.recording.as_mut() {
+            rec.write(bytes);
+        }
+    }
     for e in events {
         match e {
             TerminalEvent::Title(s) if !pane => *lock(&shared.title) = Some(s),
@@ -1493,6 +1810,22 @@ async fn key_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_keys() {
+        assert_eq!(
+            play_keys(b" \x1b[C\x1bOD\x1b[A\x1b[Bx\x1b[H"),
+            [
+                PlayKey::Pause,
+                PlayKey::Seek(5.0),
+                PlayKey::Seek(-5.0),
+                PlayKey::Faster,
+                PlayKey::Slower,
+                PlayKey::Restart
+            ]
+        );
+        assert_eq!(clock(75.9), "1:15");
+    }
 
     #[test]
     fn reattach_command_is_quoted() {

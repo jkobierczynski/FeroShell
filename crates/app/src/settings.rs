@@ -57,6 +57,14 @@ pub struct Settings {
     pub tools_rail: bool,
     /// Tools stay open; off: a click in a terminal closes them again.
     pub tools_pinned: bool,
+    /// Log every session from the start, not only those that ask for it.
+    pub log_all_sessions: bool,
+    /// Where logs go. Empty: the platform's log folder.
+    pub log_dir: String,
+    /// Plain text or the raw output.
+    pub log_format: crate::logging::LogFormat,
+    /// Start each line of a text log with the time.
+    pub log_timestamps: bool,
 }
 
 impl Default for Settings {
@@ -77,6 +85,10 @@ impl Default for Settings {
             download_dir: String::new(),
             tools_rail: true,
             tools_pinned: true,
+            log_all_sessions: false,
+            log_dir: String::new(),
+            log_format: crate::logging::LogFormat::Text,
+            log_timestamps: false,
         }
     }
 }
@@ -108,6 +120,13 @@ impl Settings {
         } else {
             feroshell_platform::expand_home(d)
         }
+    }
+
+    /// The log folder chosen in the settings (`None`: the default).
+    #[must_use]
+    pub fn log_dir(&self) -> Option<std::path::PathBuf> {
+        let d = self.log_dir.trim();
+        (!d.is_empty()).then(|| feroshell_platform::expand_home(d))
     }
 
     /// The font family to use.

@@ -95,6 +95,11 @@ pub struct Paths {
     /// OpenSSH's client configuration (`~/.ssh/config`), read only.
     /// `FEROSHELL_SSH_CONFIG` overrides it (used by tests).
     pub ssh_config: PathBuf,
+    /// Default folder for session logs: `$XDG_STATE_HOME/feroshell/logs`
+    /// (or `~/.local/state/feroshell/logs`) on Linux,
+    /// `~/Library/Logs/FeroShell` on macOS, `%LOCALAPPDATA%\FeroShell\logs`
+    /// on Windows. `FEROSHELL_LOG_DIR` overrides it.
+    pub log_dir: PathBuf,
 }
 
 impl Paths {
@@ -125,6 +130,22 @@ impl Paths {
                 .unwrap_or_else(|| home.join(".ssh").join("known_hosts")),
             ssh_config: env_path("FEROSHELL_SSH_CONFIG")
                 .unwrap_or_else(|| home.join(".ssh").join("config")),
+            log_dir: env_path("FEROSHELL_LOG_DIR").unwrap_or_else(|| {
+                if cfg!(windows) {
+                    env_path("LOCALAPPDATA")
+                        .unwrap_or_else(|| home.join("AppData").join("Local"))
+                        .join("FeroShell")
+                        .join("logs")
+                } else if cfg!(target_os = "macos") {
+                    home.join("Library").join("Logs").join("FeroShell")
+                } else {
+                    env_path("XDG_STATE_HOME")
+                        .filter(|p| p.is_absolute())
+                        .unwrap_or_else(|| home.join(".local").join("state"))
+                        .join("feroshell")
+                        .join("logs")
+                }
+            }),
         })
     }
 
@@ -327,6 +348,32 @@ impl AgentConnector for SystemAgent {
             }
         })
     }
+}
+
+/// Show `dir` in the system's file manager.
+///
+/// # Errors
+/// When the file manager cannot be started.
+pub fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut child| {
+            // Reaped when it exits, so no zombie is left behind.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        })
 }
 
 #[cfg(test)]
