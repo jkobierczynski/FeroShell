@@ -37,6 +37,8 @@ pub enum Command {
     Copy,
     Paste,
     SelectAll,
+    SelectOutput,
+    CopyLastOutput,
     Find,
     FindNext,
     FindPrevious,
@@ -57,6 +59,8 @@ pub enum Command {
     FocusRight,
     FocusUp,
     FocusDown,
+    PreviousPrompt,
+    NextPrompt,
     ShowShortcuts,
     About,
 }
@@ -94,6 +98,8 @@ impl Command {
         Command::Copy,
         Command::Paste,
         Command::SelectAll,
+        Command::SelectOutput,
+        Command::CopyLastOutput,
         Command::Find,
         Command::FindNext,
         Command::FindPrevious,
@@ -114,6 +120,8 @@ impl Command {
         Command::FocusRight,
         Command::FocusUp,
         Command::FocusDown,
+        Command::PreviousPrompt,
+        Command::NextPrompt,
         Command::ShowShortcuts,
         Command::About,
     ];
@@ -166,6 +174,8 @@ impl Command {
             Command::Copy => ("copy", "Copy", "Edit"),
             Command::Paste => ("paste", "Paste", "Edit"),
             Command::SelectAll => ("select-all", "Select all", "Edit"),
+            Command::SelectOutput => ("select-output", "Select command output", "Edit"),
+            Command::CopyLastOutput => ("copy-last-output", "Copy last command's output", "Edit"),
             Command::Find => ("find", "Find in scrollback", "Edit"),
             Command::FindNext => ("find-next", "Find older match", "Edit"),
             Command::FindPrevious => ("find-previous", "Find newer match", "Edit"),
@@ -186,6 +196,8 @@ impl Command {
             Command::FocusRight => ("focus-right", "Pane to the right (split tabs)", "View"),
             Command::FocusUp => ("focus-up", "Pane above (split tabs)", "View"),
             Command::FocusDown => ("focus-down", "Pane below (split tabs)", "View"),
+            Command::PreviousPrompt => ("previous-command", "Previous command", "View"),
+            Command::NextPrompt => ("next-command", "Next command", "View"),
             Command::ShowShortcuts => ("shortcuts", "Keyboard shortcuts", "Help"),
             Command::About => ("about", "About FeroShell", "Help"),
         };
@@ -231,6 +243,8 @@ impl Command {
             Command::FocusRight => vec![Chord::pane(Key::ArrowRight, mac)],
             Command::FocusUp => vec![Chord::pane(Key::ArrowUp, mac)],
             Command::FocusDown => vec![Chord::pane(Key::ArrowDown, mac)],
+            Command::PreviousPrompt => vec![app(Key::PageUp)],
+            Command::NextPrompt => vec![app(Key::PageDown)],
             _ => Vec::new(),
         }
     }

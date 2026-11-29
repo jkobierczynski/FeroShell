@@ -18,6 +18,11 @@ use crate::input::{
 use crate::render::{CursorKind, Frame, Rgb, TermMode, snapshot};
 use crate::selection::{GridPoint, Selection};
 
+/// The mark beside a failed command.
+const FAILED: Color32 = Color32::from_rgb(0xe0, 0x50, 0x50);
+/// Seconds a prompt jumped to stays outlined.
+const JUMP_FLASH: f32 = 1.2;
+
 fn color(c: Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
 }
@@ -93,6 +98,9 @@ pub struct TerminalView {
     pub theme: crate::theme::Theme,
     /// The link under the pointer when the context menu opened.
     menu_link: Option<crate::render::Link>,
+    /// The prompt last jumped to, and when (it is marked for a moment and
+    /// is the command *Select command output* takes).
+    jumped: Option<(u64, Instant)>,
     /// The find bar's current match.
     pub current_mark: Option<crate::find::Hit>,
 }
@@ -149,6 +157,67 @@ impl TerminalView {
         let sel = self.selection.as_ref()?;
         let text = sel.text(&session.terminal());
         (!text.is_empty()).then_some(text)
+    }
+
+    /// Scroll to the previous or next command's prompt (shell integration).
+    /// Returns `false` when the shell marks no prompts.
+    pub fn jump_command(&mut self, session: &dyn TermIo, up: bool) -> bool {
+        let mut t = session.terminal();
+        let prompts = crate::shell::prompts(&t);
+        if prompts.is_empty() {
+            return false;
+        }
+        let offset = i32::try_from(t.term().grid().display_offset()).unwrap_or(0);
+        // From the prompt last jumped to if it is still at the top, so
+        // repeated jumps move on even when the view cannot scroll further.
+        let from = self
+            .jumped
+            .and_then(|(id, _)| prompts.iter().find(|p| p.id == id))
+            .map_or(-offset, |p| p.first);
+        match crate::shell::jump(&prompts, from, up) {
+            Some(p) => {
+                // The prompt at the top of the view (as far as scrollback
+                // allows), or the live screen when it is on it.
+                let history = i32::try_from(t.history_size()).unwrap_or(0);
+                let target = (-p.first).clamp(0, history);
+                t.scroll(target - offset);
+                self.jumped = Some((p.id, Instant::now()));
+            }
+            None => {
+                t.scroll_to_bottom();
+                self.jumped = None;
+            }
+        }
+        true
+    }
+
+    /// Select the output of the command last jumped to, or else of the
+    /// last finished one. `false` if there is none.
+    pub fn select_output(&mut self, session: &dyn TermIo) -> bool {
+        let t = session.terminal();
+        let prompts = crate::shell::prompts(&t);
+        let index = self
+            .jumped
+            .and_then(|(id, _)| prompts.iter().position(|p| p.id == id))
+            .or_else(|| crate::shell::last_finished(&prompts));
+        let sel = index.and_then(|i| crate::shell::output(&t, &prompts, i));
+        drop(t);
+        match sel {
+            Some(s) => {
+                self.selection = Some(s);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The text of the last finished command's output.
+    #[must_use]
+    pub fn last_output(&self, session: &dyn TermIo) -> Option<String> {
+        let t = session.terminal();
+        let prompts = crate::shell::prompts(&t);
+        let i = crate::shell::last_finished(&prompts)?;
+        crate::shell::output(&t, &prompts, i).map(|s| s.text(&t))
     }
 
     /// Select everything (scrollback and screen).
@@ -219,6 +288,7 @@ impl TerminalView {
         );
         paint(ui.painter(), &frame, area, cell, font);
         let hovered_link = self.link_hover(ui, &response, &frame, area, cell);
+        self.paint_prompts(ui, &response, &frame, area, cell);
 
         if keyboard {
             if let Some(c) = &frame.cursor {
@@ -253,6 +323,55 @@ impl TerminalView {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
         out
+    }
+
+    /// Shell integration on screen: a red bar beside the prompt of a
+    /// command that failed (its exit code on hover), and the prompt just
+    /// jumped to outlined for a moment.
+    fn paint_prompts(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        frame: &Frame,
+        area: Rect,
+        cell: Vec2,
+    ) {
+        let painter = ui.painter();
+        let hover = response.hover_pos();
+        for &(row, id) in &frame.prompts {
+            #[allow(clippy::cast_precision_loss)]
+            let y = area.min.y + row as f32 * cell.y;
+            if let Some(code) = crate::shell::exit_code(id).filter(|c| *c != 0) {
+                let bar = Rect::from_min_size(Pos2::new(area.min.x, y), Vec2::new(3.0, cell.y));
+                painter.rect_filled(bar, CornerRadius::ZERO, FAILED);
+                if hover.is_some_and(|p| p.y >= y && p.y < y + cell.y && p.x < area.min.x + cell.x)
+                {
+                    response.clone().on_hover_text_at_pointer(format!(
+                        "This command failed (exit code {code})"
+                    ));
+                }
+            }
+            if let Some((jid, at)) = self.jumped
+                && jid == id
+            {
+                let t = at.elapsed().as_secs_f32();
+                if t < JUMP_FLASH {
+                    #[allow(clippy::cast_precision_loss)]
+                    let line = Rect::from_min_size(
+                        Pos2::new(area.min.x, y),
+                        Vec2::new(frame.cols as f32 * cell.x, cell.y),
+                    );
+                    let accent = ui.visuals().selection.stroke.color;
+                    painter.rect_stroke(
+                        line,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.5, accent.gamma_multiply(1.0 - t / JUMP_FLASH)),
+                        StrokeKind::Inside,
+                    );
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
     }
 
     /// The link under the pointer: underlined, with its real target in a

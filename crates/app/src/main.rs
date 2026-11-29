@@ -35,6 +35,7 @@ mod seal;
 mod selection;
 mod session;
 mod settings;
+mod shell;
 mod sidepane;
 mod splits;
 mod ssh_hosts;

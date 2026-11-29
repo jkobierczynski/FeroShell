@@ -301,7 +301,17 @@ fn retry_text(r: &Retry) -> String {
 
 /// Commands from menus, shortcuts, buttons and the side pane, applied at
 /// the end of the frame.
+/// Shell integration commands on the focused terminal.
+#[derive(Debug, Clone, Copy)]
+enum ShellCmd {
+    /// Up (true) or down to the next prompt.
+    Jump(bool),
+    SelectOutput,
+    CopyLastOutput,
+}
+
 enum Action {
+    Shell(ShellCmd),
     /// Open a link from a terminal (checked again here).
     OpenLink(crate::render::Link),
     /// Open it without asking (after the confirmation).
@@ -1478,6 +1488,22 @@ impl App {
                 tab?;
                 Action::SelectAll
             }
+            Command::SelectOutput => {
+                tab?;
+                Action::Shell(ShellCmd::SelectOutput)
+            }
+            Command::CopyLastOutput => {
+                tab?;
+                Action::Shell(ShellCmd::CopyLastOutput)
+            }
+            Command::PreviousPrompt => {
+                tab?;
+                Action::Shell(ShellCmd::Jump(true))
+            }
+            Command::NextPrompt => {
+                tab?;
+                Action::Shell(ShellCmd::Jump(false))
+            }
             Command::Find => {
                 tab?;
                 Action::Find
@@ -1779,6 +1805,20 @@ impl App {
                     has_tab,
                     Action::SelectAll,
                 );
+                act(
+                    ui,
+                    "Select command output",
+                    k(Command::SelectOutput),
+                    has_tab,
+                    Action::Shell(ShellCmd::SelectOutput),
+                );
+                act(
+                    ui,
+                    "Copy last command's output",
+                    k(Command::CopyLastOutput),
+                    has_tab,
+                    Action::Shell(ShellCmd::CopyLastOutput),
+                );
                 ui.separator();
                 act(ui, "Find…", k(Command::Find), has_tab, Action::Find);
                 act(
@@ -1880,6 +1920,21 @@ impl App {
                         );
                     });
                 });
+                ui.separator();
+                act(
+                    ui,
+                    "Previous command",
+                    k(Command::PreviousPrompt),
+                    has_tab,
+                    Action::Shell(ShellCmd::Jump(true)),
+                );
+                act(
+                    ui,
+                    "Next command",
+                    k(Command::NextPrompt),
+                    has_tab,
+                    Action::Shell(ShellCmd::Jump(false)),
+                );
                 ui.separator();
                 act(
                     ui,
@@ -3307,6 +3362,40 @@ impl App {
                             Some((_, p)) => t.tmux.view_mut(p).request_paste(ctx),
                             None => t.view.request_paste(ctx),
                         }
+                    }
+                }
+                Action::Shell(cmd) => {
+                    let Some(t) = self.tabs.get_mut(self.active) else {
+                        continue;
+                    };
+                    let pane = t.tmux_focus().map(|(_, p)| p);
+                    let io = pane.and_then(|p| t.session.tmux_pane(p));
+                    let (view, io): (&mut TerminalView, &dyn TermIo) = match (pane, &io) {
+                        (Some(p), Some(io)) => (t.tmux.view_mut(p), io),
+                        _ => (&mut t.view, &t.session),
+                    };
+                    let done = match cmd {
+                        ShellCmd::Jump(up) => view.jump_command(io, up),
+                        ShellCmd::SelectOutput => view.select_output(io),
+                        ShellCmd::CopyLastOutput => match view.last_output(io) {
+                            Some(text) => {
+                                ctx.copy_text(text);
+                                true
+                            }
+                            None => false,
+                        },
+                    };
+                    if !done {
+                        let any = !crate::shell::prompts(&io.terminal()).is_empty();
+                        self.toast(if !any {
+                            "The shell does not mark its prompts: see Shell integration in the guide"
+                        } else if matches!(cmd, ShellCmd::CopyLastOutput) {
+                            "The last command printed nothing"
+                        } else if matches!(cmd, ShellCmd::SelectOutput) {
+                            "That command printed nothing"
+                        } else {
+                            "No command to go to"
+                        });
                     }
                 }
                 Action::SelectAll => {
