@@ -31,4 +31,6 @@
 mod imp;
 
 #[cfg(windows)]
-pub use imp::{Contained, Process, attach_parent_console, in_app_container, spawn, spawn_with};
+pub use imp::{
+    Contained, Diag, Process, attach_parent_console, in_app_container, spawn, spawn_with,
+};

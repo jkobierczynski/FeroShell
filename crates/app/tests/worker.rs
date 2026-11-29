@@ -240,23 +240,82 @@ async fn no_sandbox_is_reported() {
     );
 }
 
-/// TEMPORARY (phase 13d diagnosis): which mitigation flags let the
-/// worker start in its AppContainer on this Windows.
+/// TEMPORARY (phase 13d diagnosis): which part of the sandbox stops the
+/// worker from starting on this Windows.
 #[cfg(windows)]
 #[tokio::test]
-async fn diagnose_windows_mitigations() {
+async fn diagnose_windows_sandbox() {
+    use feroshell_appcontainer::Diag;
     use tokio::io::AsyncReadExt;
     let exe = std::path::Path::new(env!("CARGO_BIN_EXE_feroshell-worker"));
+    let all = Diag::default();
+    let none = Diag {
+        mitigations: 0,
+        app_container: false,
+        job: false,
+        ui_limits: false,
+        child_policy: false,
+        system_dir: false,
+    };
+    let sets = [
+        ("nothing", none),
+        ("job only", Diag { job: true, ..none }),
+        (
+            "job + ui",
+            Diag {
+                job: true,
+                ui_limits: true,
+                ..none
+            },
+        ),
+        (
+            "child policy only",
+            Diag {
+                child_policy: true,
+                ..none
+            },
+        ),
+        (
+            "appcontainer only",
+            Diag {
+                app_container: true,
+                ..none
+            },
+        ),
+        (
+            "appcontainer + system dir",
+            Diag {
+                app_container: true,
+                system_dir: true,
+                ..none
+            },
+        ),
+        (
+            "all but appcontainer",
+            Diag {
+                app_container: false,
+                ..all
+            },
+        ),
+        (
+            "all but ui limits",
+            Diag {
+                ui_limits: false,
+                ..all
+            },
+        ),
+        (
+            "all + system dir",
+            Diag {
+                system_dir: true,
+                ..all
+            },
+        ),
+        ("all", all),
+    ];
     let mut report = String::new();
-    let bits = [12u32, 16, 20, 24, 28, 32, 36, 44, 48, 52, 56, 60];
-    let mut sets: Vec<(String, u64)> = vec![("none".into(), 0)];
-    for b in bits {
-        sets.push((format!("bit {b}"), 1u64 << b));
-    }
-    sets.push(("all".into(), bits.iter().fold(0, |a, b| a | (1u64 << b))));
-    for (name, m) in sets {
-        let r = feroshell_appcontainer::spawn_with(exe, &["--check-sandbox"], m).await;
-        match r {
+    for (name, d) in sets {
+        match feroshell_appcontainer::spawn_with(exe, &["--check-sandbox"], d).await {
             Err(e) => report.push_str(&format!("{name}: spawn error {e}\n")),
             Ok(mut c) => {
                 drop(c.stdin);
@@ -267,10 +326,48 @@ async fn diagnose_windows_mitigations() {
                 let code = tokio::time::timeout(Duration::from_secs(20), c.process.wait()).await;
                 c.process.kill();
                 let text = String::from_utf8_lossy(&out);
-                let first: Vec<&str> = text.lines().take(12).collect();
-                report.push_str(&format!("{name}: exit {code:?} | {}\n", first.join(" | ")));
+                let lines: Vec<&str> = text.lines().take(12).collect();
+                report.push_str(&format!("{name}: exit {code:?} | {}\n", lines.join(" | ")));
             }
         }
     }
+    // The worker's imports, to see what loads at start.
+    report.push_str(&imports(exe));
     panic!("DIAGNOSIS\n{report}");
+}
+
+/// The DLL names in the import table of a PE file (diagnosis only).
+#[cfg(windows)]
+fn imports(exe: &std::path::Path) -> String {
+    let b = std::fs::read(exe).unwrap();
+    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
+    let pe = u32_at(0x3c);
+    let sections = u16_at(pe + 6);
+    let opt = pe + 24;
+    let opt_size = u16_at(pe + 20);
+    let import_rva = u32_at(opt + 120);
+    let sec = opt + opt_size;
+    let to_off = |rva: usize| {
+        (0..sections).find_map(|i| {
+            let s = sec + i * 40;
+            let (va, size, raw) = (
+                u32_at(s + 12),
+                u32_at(s + 8).max(u32_at(s + 16)),
+                u32_at(s + 20),
+            );
+            (rva >= va && rva < va + size).then(|| rva - va + raw)
+        })
+    };
+    let mut names = Vec::new();
+    if let Some(mut d) = to_off(import_rva) {
+        while u32_at(d + 12) != 0 {
+            if let Some(n) = to_off(u32_at(d + 12)) {
+                let end = b[n..].iter().position(|&c| c == 0).unwrap_or(0);
+                names.push(String::from_utf8_lossy(&b[n..n + end]).into_owned());
+            }
+            d += 20;
+        }
+    }
+    format!("imports: {}\n", names.join(", "))
 }
