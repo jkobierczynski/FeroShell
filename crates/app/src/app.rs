@@ -4060,6 +4060,10 @@ impl eframe::App for App {
             let clicked = egui::Panel::left("rail")
                 .resizable(false)
                 .exact_size(crate::rail::WIDTH)
+                // No inner margin: the rail lays its buttons out across its
+                // whole width, centred (the panel's default margin pushed
+                // them to the right).
+                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(0))
                 .show(ui, |ui| crate::rail::show(ui, look))
                 .inner;
             match clicked {
