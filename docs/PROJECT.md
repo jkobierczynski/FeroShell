@@ -264,8 +264,30 @@ S about a day, M a few days, L a week or more.
 - Command palette: every menu action, saved session and ssh_config host, fuzzy matching, recent picks first. M
 - Key bindings editor (shortcuts shown everywhere from one table). M
 
-**Phase 13: terminal comfort**
-- Colour themes: a built-in set (dark, light, classic) and custom theme files; Production/Staging warning themes; theme per saved session and rules by host pattern. M
+**Phase 13: process separation (decided 2026-11-29: yes)**
+
+The network side moves out of the UI process into a sandboxed worker
+process per connection, as FeroSSH does with AppContainer, on all three
+platforms:
+- A `feroshell-worker` binary (same release archive) that runs fero-core's SSH connection; the UI process never speaks SSH and never parses what a server sends beyond the terminal stream.
+- Private keys stay in the UI process or the agent: the worker asks the UI to sign, and the UI checks that a sign request is a well-formed login for that user and key before signing.
+- A small, length-limited IPC protocol over a pipe or socket pair, with a fuzz-tested parser on both sides.
+- Sandboxing per OS, network access only:
+  - Linux: seccomp-bpf filter plus Landlock (no file access), new user/network namespaces where allowed; falls back to seccomp only on older kernels.
+  - macOS: `sandbox_init` profile (network client only, no file reads outside the binary).
+  - Windows: AppContainer with only the network capability, a job object (killed with the window, no child processes, memory cap) and process mitigation policies.
+- Jump hosts get a worker per hop; forwards, SFTP and agent forwarding cross the IPC as streams.
+- A `--check-sandbox` option reports what the system allows; `--no-sandbox` for hosts the sandbox cannot reach (for example localhost on Windows).
+- fero-core stays as it is (no process spawning): the worker is in the feroshell repo, and fero-core's traits (connector, secrets, signer) are what the IPC implements.
+
+Size L. It comes right after phase 12, before more features cross the
+connection boundary (agent forwarding, proxies, scripts), because each
+of those is cheaper to build once on top of the worker than to move later.
+New dependencies for the sandbox (seccomp/landlock crates, Windows API
+bindings already in the tree) will be listed in the PR for approval.
+
+**Phase 14: terminal comfort**
+- Colour themes (decided 2026-11-29: port FeroSSH's palette values): its 42 built-in themes (dark, light, classics), each a few dozen bytes of published palette colours (MIT, Tokyo Night Apache-2.0, credited in NOTICE), 4.5:1 contrast checked by a test; Production and Staging warning themes; custom theme files; theme per saved session and rules by host pattern or tag, with an optional tint. M
 - Clickable links: OSC 8 and plain URLs, Ctrl+click after showing the real target; `ssh://` and `sftp://` open a tab. S
 - Shell integration (OSC 133): jump between commands, select or copy a command's output, mark failed commands. M
 - OSC 7 working directory: new tabs, splits and the SFTP browser follow `cd`. S
@@ -274,14 +296,14 @@ S about a day, M a few days, L a week or more.
 - Full screen (F11), hide the menu bar, a test pattern page. S
 - Images in the terminal (Sixel, kitty, iTerm2) behind an option. L (later in the order)
 
-**Phase 14: sessions and layout**
+**Phase 15: sessions and layout**
 - New tabs and splits on a host already connected open another channel on the same connection (no second login). M (fero-core: channel API, additive)
 - Rename a terminal; session manager listing open sessions (state, forwards, logging, tmux); hide a pane and show it again. M
 - Workspaces: save tabs, splits and their sessions under a name, reopen (also `--workspace NAME`), optionally the last layout at start. M
 - Recent connections. S
 - Join a tab into another as a pane by keyboard; tab reorder by drag (check against what exists). S
 
-**Phase 15: connection reach**
+**Phase 16: connection reach**
 - SOCKS5 and HTTP proxies per session (and the usual `nc -X` ProxyCommand forms done natively). M (fero-core: connector, additive)
 - ProxyCommand support after a confirmation per command line (app only; fero-core stays process-free). S
 - OpenSSH escape sequences (`~.`, `~C` with `-L/-R/-D/-K`, `~#`, `~?`). S
@@ -291,7 +313,7 @@ S about a day, M a few days, L a week or more.
 - FIDO2 security keys (`sk-` keys) from files and through the agent. L (brief §5 asks for it; needs a cross-platform FIDO path, see open questions)
 - Per-session older algorithms ("legacy" switch with no SHA-1, CBC or DSA). S
 
-**Phase 16: files**
+**Phase 17: files**
 - Two-pane Local/Remote browser, sort, filter, bookmarks, sync browsing. M
 - Rename, delete, new folder, permissions; overwrite/skip/keep-both on conflicts; safe local names. M
 - Download by dragging out to the desktop (platform drag-out support permitting). M
@@ -300,37 +322,38 @@ S about a day, M a few days, L a week or more.
 - SFTP-only sessions (`sftp://` and accounts without a shell). S
 - ZMODEM (`rz`/`sz`), off by default. M
 
-**Phase 17: keys, secrets and data**
+**Phase 18: keys, secrets and data**
 - New key (Ed25519, with passphrase) and "Copy public key to this server" (ssh-copy-id). S
 - Known hosts manager: list, search, remove. S
 - Password sources: commands for 1Password, Bitwarden, KeePassXC CLIs, run without a shell and confirmed once. M
 - Encrypted export/import of sessions and settings (Argon2id + ChaCha20-Poly1305); optional master-password vault. M
 - Portable mode (data folder next to the binary). S
 
-**Phase 18: scripts and automation**
+**Phase 19: scripts and automation**
 - Script library (per category, files on disk), run in a pane or broadcast; arguments with defaults. M
 - Login scripts (`expect`/`send`/`password`/`pause`) and script steps (`@expect`, `@capture`, `@key`, labels and jumps). L
 - Run a script on many hosts without tabs, with a live report and CSV export. L
 - Auto-responses (`--More--` and the like) with rate limits; production guard; record keystrokes as a script. M
 
-**Phase 19: other transports**
+**Phase 20: other transports**
 - Serial consoles (port, speed, framing, flow control, break). M
 - Telnet, clearly marked as unencrypted. M
 - Mosh (SSH login, then UDP, own protocol implementation). L
 
-**Phase 20: extras**
+**Phase 21: extras**
 - Server status bar (CPU, memory, disk, network) on its own channel. M
 - Coding-agent helpers: start an agent in tmux, an agent dashboard, paste images/files to the host. L
 - Signed update check (opt-in, never downloads). S
 - Remote apps through FeroStream. L (depends on FeroStream for Linux/macOS)
 
 ### 11.4 Not planned (and why)
-- **AppContainer sandbox and worker processes:** Windows-only mechanism. A cross-platform equivalent (a separate network process with seccomp/sandbox-exec/AppContainer) is a large design question; see open questions.
 - **WinRM, Kerberos via Windows SSPI, Windows Hello keys, Credential Manager-specific features, imports from PuTTY/WinSCP/MobaXterm/mRemoteNG/SecureCRT, standby hotkey:** Windows-specific. Kerberos (GSSAPI) on all platforms can come later if asked.
 - **RDP and VNC viewers, virtual desktops:** non-goal in §3.
 
 ### 11.5 Open questions for Jurgen
-1. Order of phases 13 to 20: is this the right priority?
+1. Order of phases 14 to 21: is this the right priority?
 2. FIDO2 keys: acceptable to use a crate such as `ctap-hid-fido2` (pure Rust, HID) plus the platform APIs where they exist, or wait?
-3. Process separation (network in a sandboxed helper) on Linux/macOS/Windows: wanted, and if so before or after the feature work?
-4. Themes: port FeroSSH's palette values (published theme colours, MIT/Apache) or start from a smaller set?
+
+### 11.6 Decisions
+- 2026-11-29: the network side goes into a sandboxed worker process on all three platforms (phase 13, right after phase 12).
+- 2026-11-29: themes port FeroSSH's palette values (phase 14).
