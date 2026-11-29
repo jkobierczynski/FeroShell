@@ -71,9 +71,10 @@ pub fn check_sandbox() -> std::process::ExitCode {
     let dir = std::env::temp_dir().join(format!("feroshell-sandbox-check-{}", std::process::id()));
     let prepared = std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(dir.join("probe.txt"), b"probe"))
-        .and_then(|()| std::net::TcpListener::bind("127.0.0.1:0"));
-    let listener = match prepared {
-        Ok(l) => l,
+        .and_then(|()| std::net::TcpListener::bind("127.0.0.1:0"))
+        .and_then(|l| Ok((l, std::net::UdpSocket::bind("127.0.0.1:0")?)));
+    let (listener, udp) = match prepared {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("FeroShell: could not prepare the check: {e}");
             return std::process::ExitCode::FAILURE;
@@ -84,6 +85,7 @@ pub fn check_sandbox() -> std::process::ExitCode {
         .map(|a| a.port())
         .unwrap_or(0)
         .to_string();
+    let udp_port = udp.local_addr().map(|a| a.port()).unwrap_or(0).to_string();
     let dir_arg = dir.to_string_lossy().into_owned();
     let args = [
         "--check-sandbox",
@@ -91,31 +93,72 @@ pub fn check_sandbox() -> std::process::ExitCode {
         &dir_arg,
         "--probe-port",
         &port,
+        "--probe-udp",
+        &udp_port,
     ];
-    let code = run_check(&path, &args);
+    let result = run_check(&path, &args);
     let _ = std::fs::remove_dir_all(&dir);
     drop(listener);
-    match code {
-        Ok(0) => std::process::ExitCode::SUCCESS,
-        Ok(_) => std::process::ExitCode::FAILURE,
+    let (code, text) = match result {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("FeroShell: could not start {}: {e}", path.display());
-            std::process::ExitCode::FAILURE
+            return std::process::ExitCode::FAILURE;
         }
+    };
+    // Did the worker's datagram reach us? It must not have.
+    let _ = udp.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+    let mut buf = [0u8; 64];
+    let arrived = udp.recv(&mut buf).is_ok();
+    let (text, code) = with_udp_line(&text, code, arrived);
+    print!("{text}");
+    if code == 0 {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
     }
 }
 
+/// The worker's report with the window's own line about the UDP probe,
+/// before the verdict (which a delivered datagram turns into a failure).
+fn with_udp_line(text: &str, code: i32, arrived: bool) -> (String, i32) {
+    const PASSED: &str = "All checks passed.";
+    const FAILED: &str = "Some checks FAILED.";
+    let Some(at) = text.rfind(PASSED).or_else(|| text.rfind(FAILED)) else {
+        // No verdict: the sandbox was not on; nothing to add.
+        return (text.to_owned(), code);
+    };
+    let (word, mark) = if arrived {
+        ("allowed", "WRONG")
+    } else {
+        ("blocked", "ok")
+    };
+    let line = format!("  {:<34} {word:<8} {mark}\n", "send UDP to another process");
+    let mut verdict = text[at..].to_owned();
+    let mut code = code;
+    if arrived {
+        verdict = verdict.replacen(PASSED, FAILED, 1);
+        code = 1;
+    }
+    (format!("{}{line}{verdict}", &text[..at]), code)
+}
+
 #[cfg(not(windows))]
-fn run_check(path: &Path, args: &[&str]) -> std::io::Result<i32> {
-    let status = std::process::Command::new(path).args(args).status()?;
-    Ok(status.code().unwrap_or(1))
+fn run_check(path: &Path, args: &[&str]) -> std::io::Result<(i32, String)> {
+    let out = std::process::Command::new(path)
+        .args(args)
+        .stderr(std::process::Stdio::inherit())
+        .output()?;
+    Ok((
+        out.status.code().unwrap_or(1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
 }
 
 /// On Windows the worker must be started in its AppContainer, its report
 /// read from its pipe.
 #[cfg(windows)]
-fn run_check(path: &Path, args: &[&str]) -> std::io::Result<i32> {
-    use std::io::Write;
+fn run_check(path: &Path, args: &[&str]) -> std::io::Result<(i32, String)> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -126,13 +169,13 @@ fn run_check(path: &Path, args: &[&str]) -> std::io::Result<i32> {
         tokio::time::timeout(WORKER_START, c.stdout.read_to_end(&mut text))
             .await
             .map_err(|_| std::io::Error::other("the check did not finish"))??;
-        let mut out = std::io::stdout();
-        let _ = out.write_all(&text);
-        let _ = out.flush();
         let code = tokio::time::timeout(WORKER_START, c.process.wait())
             .await
             .map_err(|_| std::io::Error::other("the check did not finish"))??;
-        Ok(i32::try_from(code).unwrap_or(1))
+        Ok((
+            i32::try_from(code).unwrap_or(1),
+            String::from_utf8_lossy(&text).into_owned(),
+        ))
     })
 }
 
@@ -1455,6 +1498,27 @@ impl RemoteSftp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delivered_datagram_fails_the_check() {
+        let report = "  start a program  blocked  ok\nAll checks passed.\n";
+        let (text, code) = with_udp_line(report, 0, false);
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("send UDP to another process        blocked  ok\nAll checks passed.")
+        );
+        let (text, code) = with_udp_line(report, 0, true);
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("allowed  WRONG\nSome checks FAILED."),
+            "{text}"
+        );
+        // No verdict (sandbox off or failed): left alone.
+        assert_eq!(
+            with_udp_line("  sandbox: FAILED: x\n", 1, true),
+            ("  sandbox: FAILED: x\n".to_owned(), 1)
+        );
+    }
 
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIY7X8pBajSYlWnKp+YLHfZYUiROD3G8/34+3CMq0HC8";

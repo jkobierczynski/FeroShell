@@ -43,6 +43,9 @@ pub fn apply(off: bool) -> Sandbox {
 pub struct Targets {
     pub dir: Option<std::path::PathBuf>,
     pub port: Option<u16>,
+    /// A UDP port of the window: the worker sends it a datagram, and the
+    /// window reports whether it arrived (it must not).
+    pub udp: Option<u16>,
 }
 
 /// The file `--check-sandbox` tries to read in [`Targets::dir`].
@@ -96,7 +99,17 @@ pub fn check(rt: &tokio::runtime::Runtime, targets: Targets) -> ExitCode {
         println!("  {what:<34} {word:<8} {mark}");
     };
     for (what, blocked) in probes::blocked(&dir, port) {
+        // An AppContainer may make sockets; without network capabilities
+        // the firewall stops their traffic (see "connect over TCP" and
+        // the window's UDP line), so here a socket alone is not a failure.
+        if cfg!(windows) && !blocked && probes::SOCKET_ONLY.contains(&what) {
+            println!("  {what:<34} allowed  ok (no traffic without capabilities)");
+            continue;
+        }
         line(what, blocked, true);
+    }
+    if let Some(udp) = targets.udp {
+        probes::send_udp(udp);
     }
     // What the worker needs must still work.
     let needs = rt.block_on(async {
@@ -124,6 +137,17 @@ pub fn check(rt: &tokio::runtime::Runtime, targets: Targets) -> ExitCode {
 /// The probes for `--check-sandbox`. Each returns `true` when the action
 /// was refused.
 mod probes {
+    /// Probes that only make a socket, without traffic.
+    pub const SOCKET_ONLY: [&str; 2] = ["listen on a TCP port", "open a UDP socket"];
+
+    /// Try to send the window a datagram; whether it arrives, the window
+    /// says.
+    pub fn send_udp(port: u16) {
+        if let Ok(s) = std::net::UdpSocket::bind("127.0.0.1:0") {
+            let _ = s.send_to(b"feroshell-sandbox-probe", ("127.0.0.1", port));
+        }
+    }
+
     pub fn blocked(dir: &std::path::Path, port: Option<u16>) -> Vec<(&'static str, bool)> {
         let target = ([127, 0, 0, 1], port.unwrap_or(22)).into();
         vec![

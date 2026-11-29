@@ -437,37 +437,6 @@ impl Process {
 /// # Errors
 /// Any step failing; nothing is left running then.
 pub async fn spawn(exe: &Path, args: &[&str]) -> io::Result<Contained> {
-    spawn_with(exe, args, Diag::default()).await
-}
-
-/// Parts of the sandbox to leave out (diagnosis only).
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
-pub struct Diag {
-    pub mitigations: u64,
-    pub app_container: bool,
-    pub job: bool,
-    pub ui_limits: bool,
-    pub child_policy: bool,
-    pub system_dir: bool,
-}
-
-impl Default for Diag {
-    fn default() -> Self {
-        Self {
-            mitigations: MITIGATIONS,
-            app_container: true,
-            job: true,
-            ui_limits: true,
-            child_policy: true,
-            system_dir: false,
-        }
-    }
-}
-
-/// [`spawn`] with parts left out (diagnosis only).
-#[doc(hidden)]
-pub async fn spawn_with(exe: &Path, args: &[&str], diag: Diag) -> io::Result<Contained> {
     // One worker start at a time: its pipe ends are inheritable until it
     // has them, and must not end up in another worker.
     static SPAWNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -480,7 +449,7 @@ pub async fn spawn_with(exe: &Path, args: &[&str], diag: Diag) -> io::Result<Con
     stdout.connect().await?;
     // No raw pointers may live across an await (the future must be Send),
     // so the rest happens in one synchronous step.
-    let process = create(exe, args, diag, child_in, child_out)?;
+    let process = create(exe, args, child_in, child_out)?;
     Ok(Contained {
         stdin,
         stdout,
@@ -491,7 +460,6 @@ pub async fn spawn_with(exe: &Path, args: &[&str], diag: Diag) -> io::Result<Con
 fn create(
     exe: &Path,
     args: &[&str],
-    diag: Diag,
     child_in: OwnedHandle,
     child_out: OwnedHandle,
 ) -> io::Result<Process> {
@@ -515,37 +483,31 @@ fn create(
         handles.push(e.as_raw_handle());
     }
     let child_policy: u32 = CHILD_PROCESS_RESTRICTED;
-    let mitigations: u64 = diag.mitigations;
+    let mitigations: u64 = MITIGATIONS;
     let attrs = Attributes::new(4)?;
     // SAFETY: each value is a local declared above `attrs`'s use in
     // CreateProcessW below and not changed until then; sizes match.
     unsafe {
-        if diag.app_container {
-            attrs.set(
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                (&raw const caps).cast(),
-                size_of::<SECURITY_CAPABILITIES>(),
-            )?;
-        }
+        attrs.set(
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&raw const caps).cast(),
+            size_of::<SECURITY_CAPABILITIES>(),
+        )?;
         attrs.set(
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             handles.as_ptr().cast(),
             handles.len() * size_of::<HANDLE>(),
         )?;
-        if diag.child_policy {
-            attrs.set(
-                PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-                (&raw const child_policy).cast(),
-                size_of::<u32>(),
-            )?;
-        }
-        if mitigations != 0 {
-            attrs.set(
-                PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
-                (&raw const mitigations).cast(),
-                size_of::<u64>(),
-            )?;
-        }
+        attrs.set(
+            PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+            (&raw const child_policy).cast(),
+            size_of::<u32>(),
+        )?;
+        attrs.set(
+            PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+            (&raw const mitigations).cast(),
+            size_of::<u64>(),
+        )?;
     }
 
     let mut info = STARTUPINFOEXW::default();
@@ -559,12 +521,6 @@ fn create(
     info.lpAttributeList = attrs.list;
 
     let program = wide(exe.as_os_str());
-    let system = wide(OsStr::new(r"C:\Windows\System32"));
-    let dir = if diag.system_dir {
-        system.as_ptr()
-    } else {
-        null()
-    };
     let mut line = format!("\"{}\"", exe.display());
     for a in args {
         line.push(' ');
@@ -589,7 +545,7 @@ fn create(
             // worker then dies in DLL initialisation, 0xC0000142).
             EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | DETACHED_PROCESS,
             null(),
-            dir,
+            null(),
             (&raw const info).cast(),
             &raw mut pi,
         )
@@ -604,18 +560,7 @@ fn create(
     let thread = own(pi.hThread, "the worker thread")?;
     drop((child_in, child_out, child_err, attrs));
 
-    if !diag.job {
-        // SAFETY: a valid thread handle of the suspended process.
-        unsafe { ResumeThread(thread.as_raw_handle()) };
-        // SAFETY: no security attributes and no name.
-        let job = own(unsafe { CreateJobObjectW(null(), null()) }, "job object")?;
-        return Ok(Process {
-            process,
-            job,
-            id: pi.dwProcessId,
-        });
-    }
-    let job = match job_for(&process, diag.ui_limits) {
+    let job = match job_for(&process) {
         Ok(job) => job,
         Err(e) => {
             // SAFETY: a valid process handle we own; it never ran.
@@ -639,7 +584,7 @@ fn create(
 
 /// A job for the (still suspended) worker: killed with the job, one
 /// process, a memory cap, no desktop, clipboard or global atoms.
-fn job_for(process: &OwnedHandle, ui_limits: bool) -> io::Result<OwnedHandle> {
+fn job_for(process: &OwnedHandle) -> io::Result<OwnedHandle> {
     // SAFETY: no security attributes and no name, both allowed to be null.
     let job = own(unsafe { CreateJobObjectW(null(), null()) }, "job object")?;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -671,13 +616,12 @@ fn job_for(process: &OwnedHandle, ui_limits: bool) -> io::Result<OwnedHandle> {
         {
             return Err(os_error("job limits"));
         }
-        if ui_limits
-            && SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectBasicUIRestrictions,
-                (&raw const ui).cast(),
-                u32::try_from(size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>()).unwrap_or(0),
-            ) == 0
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicUIRestrictions,
+            (&raw const ui).cast(),
+            u32::try_from(size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>()).unwrap_or(0),
+        ) == 0
         {
             return Err(os_error("job UI limits"));
         }

@@ -52,6 +52,7 @@ pub fn main() -> std::process::ExitCode {
             "--check-sandbox" => check_sandbox = true,
             "--probe-dir" => targets.dir = args.next().map(Into::into),
             "--probe-port" => targets.port = args.next().and_then(|p| p.parse().ok()),
+            "--probe-udp" => targets.udp = args.next().and_then(|p| p.parse().ok()),
             a => {
                 eprintln!("feroshell-worker: unknown option {a} (it is started by FeroShell)");
                 return std::process::ExitCode::from(2);
