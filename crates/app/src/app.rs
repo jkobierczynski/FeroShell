@@ -278,6 +278,8 @@ const PANE_SMALLER: u32 = 3;
 const PANE_DEFAULT_FONT: u32 = 4;
 const PANE_RECEIVE: u32 = 5;
 const PANE_CLOSE: u32 = 6;
+const VIEW_MENU_BAR: u32 = 7;
+const VIEW_FULL_SCREEN: u32 = 8;
 /// "Move to tab" entries: this plus the index in `pane_menu_targets`.
 const PANE_INTO_TAB: u32 = 100;
 
@@ -317,6 +319,10 @@ enum ShellCmd {
 
 enum Action {
     Shell(ShellCmd),
+    ToggleFullScreen,
+    ToggleMenuBar,
+    /// Open the test pattern page in a new tab.
+    TestPattern,
     /// The active terminal's session again in a new tab, in the folder its
     /// shell is in.
     DuplicateTab,
@@ -433,6 +439,8 @@ pub struct App {
     themes: crate::theme::Library,
     /// When the theme files were last read.
     themes_read: std::time::Instant,
+    /// The window is full screen (as the system last said).
+    fullscreen: bool,
     /// The keyword rules last put in use, to notice settings changes.
     highlight_applied: Option<(bool, Vec<crate::highlight::HighlightRule>)>,
     /// The theme under the pointer in View › Theme, shown on the active
@@ -539,6 +547,7 @@ impl App {
             theme_preview: None,
             themes_read: std::time::Instant::now(),
             highlight_applied: None,
+            fullscreen: false,
             settings,
             profiles,
             tabs: Vec::new(),
@@ -674,6 +683,10 @@ impl App {
 
     /// Open recording `path` in a new tab, playing.
     fn play(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        self.play_file(ctx, path);
+    }
+
+    fn play_file(&mut self, ctx: &egui::Context, path: &std::path::Path) {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) => {
@@ -695,6 +708,19 @@ impl App {
         if rec.title.trim().is_empty() {
             rec.title.clone_from(&file);
         }
+        self.play_recording(ctx, rec, &file, Some(path.to_owned()));
+    }
+
+    /// Play `rec` in a new tab named `name`; `path` is its file, if any
+    /// (none for the test pattern; it is a recording all the same: no
+    /// logging, no reconnect).
+    fn play_recording(
+        &mut self,
+        ctx: &egui::Context,
+        rec: crate::cast::Recording,
+        name: &str,
+        path: Option<std::path::PathBuf>,
+    ) {
         let s = &self.settings.settings;
         // No clipboard writes or title changes from a recording.
         let settings = TerminalSettings::default().with_scrollback_lines(s.scrollback_lines);
@@ -703,7 +729,7 @@ impl App {
             SessionHandle::play(self.runtime.handle(), rec, settings, 80, 24, move || {
                 wake_ctx.request_repaint()
             });
-        let mut profile = Profile::new(format!("▶ {file}"), "", "");
+        let mut profile = Profile::new(format!("▶ {name}"), "", "");
         profile.auto_reconnect = false;
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -723,7 +749,7 @@ impl App {
             no_broadcast: true,
             font_size: None,
             theme: None,
-            playback: Some(path.to_owned()),
+            playback: Some(path.unwrap_or_default()),
             find: None,
         };
         self.layouts.insert(tab.group, Layout::single(tab.id));
@@ -1569,6 +1595,9 @@ impl App {
             Command::Palette => Action::Palette,
             Command::KeyBindings => Action::KeyBindings,
             Command::ToggleSidePane => Action::ToggleSidePane,
+            Command::FullScreen => Action::ToggleFullScreen,
+            Command::ToggleMenuBar => Action::ToggleMenuBar,
+            Command::TestPattern => Action::TestPattern,
             Command::ShowSessions => Action::ShowPage(Page::Sessions),
             Command::ShowFiles => {
                 tab?;
@@ -1907,6 +1936,24 @@ impl App {
                 );
                 act(
                     ui,
+                    if self.fullscreen {
+                        "Leave full screen"
+                    } else {
+                        "Full screen"
+                    },
+                    k(Command::FullScreen),
+                    true,
+                    Action::ToggleFullScreen,
+                );
+                act(
+                    ui,
+                    "Hide menu bar",
+                    k(Command::ToggleMenuBar),
+                    true,
+                    Action::ToggleMenuBar,
+                );
+                act(
+                    ui,
                     "Sessions",
                     k(Command::ShowSessions),
                     true,
@@ -2015,6 +2062,13 @@ impl App {
                     k(Command::ShowShortcuts),
                     true,
                     Action::ShowModal(Modal::Shortcuts),
+                );
+                act(
+                    ui,
+                    "Test pattern",
+                    k(Command::TestPattern),
+                    true,
+                    Action::TestPattern,
                 );
                 act(
                     ui,
@@ -2420,7 +2474,7 @@ impl App {
                     outlines.push((rect, BROADCAST));
                 }
             } else {
-                self.tabs[i].view.menu.clear();
+                self.tabs[i].view.menu = self.window_menu();
             }
             let fan: &[Box<dyn TermIo>] = if focused { &targets } else { &[] };
             // In a split every pane keeps a margin for the outline, so the
@@ -2524,6 +2578,27 @@ impl App {
         }
         items.push(MenuItem::Separator);
         items.push(MenuItem::Button("Close pane".into(), PANE_CLOSE));
+        let window = self.window_menu();
+        if !window.is_empty() {
+            items.push(MenuItem::Separator);
+            items.extend(window);
+        }
+        items
+    }
+
+    /// The way back from a hidden menu bar or full screen, in every
+    /// terminal's context menu.
+    fn window_menu(&self) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        if !self.settings.settings.show_menu_bar {
+            items.push(MenuItem::Button("Show menu bar".into(), VIEW_MENU_BAR));
+        }
+        if self.fullscreen {
+            items.push(MenuItem::Button(
+                "Leave full screen".into(),
+                VIEW_FULL_SCREEN,
+            ));
+        }
         items
     }
 
@@ -2543,6 +2618,8 @@ impl App {
             }
             PANE_RECEIVE => actions.push(Action::ToggleReceive(id)),
             PANE_CLOSE => actions.push(Action::ClosePane(id)),
+            VIEW_MENU_BAR => actions.push(Action::ToggleMenuBar),
+            VIEW_FULL_SCREEN => actions.push(Action::ToggleFullScreen),
             n if n >= PANE_INTO_TAB => {
                 let k = (n - PANE_INTO_TAB) as usize;
                 if let Some((g, _)) = targets.get(k) {
@@ -3574,6 +3651,27 @@ impl App {
                     }
                 }
                 Action::ToggleSidePane => self.side_pane_open = !self.side_pane_open,
+                Action::ToggleFullScreen => {
+                    let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                }
+                Action::ToggleMenuBar => {
+                    let s = &mut self.settings.settings;
+                    s.show_menu_bar = !s.show_menu_bar;
+                    if !s.show_menu_bar {
+                        let k = self
+                            .keymap
+                            .label(Command::ToggleMenuBar)
+                            .map_or_else(String::new, |k| format!("{k} or "));
+                        self.toast(format!(
+                            "Menu bar hidden: {k}the terminal's right-click menu shows it again"
+                        ));
+                    }
+                }
+                Action::TestPattern => {
+                    let rec = crate::testpattern::recording();
+                    self.play_recording(ctx, rec, "Test pattern", None);
+                }
                 Action::ShowFiles => {
                     self.side_pane_open = true;
                     self.side_pane.page = Page::Files;
@@ -3936,7 +4034,10 @@ impl eframe::App for App {
         // the focus to Enter this frame must not pass that Enter on to the
         // shell) and after (a field clicked this frame keeps its focus).
         let field_had_focus = ctx.text_edit_focused();
-        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        self.fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.settings.settings.show_menu_bar {
+            egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        }
         self.drag_and_drop(&ctx);
         // A log that could not be written (disk full, folder gone) stops.
         let failed: Vec<(usize, (LogSlot, String))> = self
