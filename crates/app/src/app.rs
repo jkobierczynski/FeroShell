@@ -33,8 +33,8 @@ use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
 use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview, drop_side};
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
-use crate::view::TermIo;
 use crate::view::TerminalView;
+use crate::view::{MenuItem, TermIo};
 use fero_core::tmux::{PaneId, Split, WindowId};
 
 /// Everything the app needs from `main`.
@@ -123,6 +123,52 @@ const REC: Color32 = Color32::from_rgb(0xe0, 0x50, 0x50);
 /// Points between the panes of a split tab.
 /// The divider is a single line of this width.
 const DIVIDER_GAP: f32 = 1.0;
+/// Margin around each pane of a split, where its outline is drawn.
+const PANE_INSET: f32 = 3.0;
+/// Seconds a dragged pane rests over a tab before that tab is shown.
+const TAB_HOVER_SHOW: f64 = 0.6;
+
+/// Tabs are easy to hit and stand out from each other (as in FeroSSH).
+const TAB_HEIGHT: f32 = 30.0;
+const TAB_MIN_WIDTH: f32 = 110.0;
+/// The widest a tab gets, and the narrowest before the row wraps.
+const TAB_MAX_WIDTH: f32 = 260.0;
+const TAB_FIT_WIDTH: f32 = 90.0;
+
+/// The frame of one tab in the tab row: the active one filled with the
+/// selection colour and joined to the line under the row, the others
+/// darker with an outline.
+fn tab_frame(ui: &egui::Ui, active: bool) -> egui::Frame {
+    let v = ui.visuals();
+    let (fill, stroke) = if active {
+        (
+            v.selection.bg_fill,
+            egui::Stroke::new(1.0, v.selection.bg_fill),
+        )
+    } else {
+        (v.faint_bg_color, v.widgets.noninteractive.bg_stroke)
+    };
+    egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .corner_radius(egui::CornerRadius {
+            nw: 6,
+            ne: 6,
+            sw: 0,
+            se: 0,
+        })
+}
+
+/// Codes of a pane's context menu entries (see `App::pane_menu`).
+const PANE_NEW_TAB: u32 = 1;
+const PANE_LARGER: u32 = 2;
+const PANE_SMALLER: u32 = 3;
+const PANE_DEFAULT_FONT: u32 = 4;
+const PANE_RECEIVE: u32 = 5;
+const PANE_CLOSE: u32 = 6;
+/// "Move to tab" entries: this plus the index in `pane_menu_targets`.
+const PANE_INTO_TAB: u32 = 100;
 
 /// How far a divider's grab zone reaches into the panes on each side.
 const DIVIDER_REACH: f32 = 6.0;
@@ -274,8 +320,16 @@ pub struct App {
     dragging: Option<(u64, Divider)>,
     /// A pane or tab being dragged somewhere else.
     pane_drag: Option<DragSrc>,
+    /// Ctrl+Shift pressed on this pane: a drag of it may start (the
+    /// terminal must not select meanwhile).
+    pane_press: Option<u64>,
+    /// The tab the dragged pane rests over, since when: after a moment
+    /// that tab is shown, to drop the pane onto one of its panes.
+    drag_hover: Option<(u64, f64)>,
     /// Where the panes of the shown tab were drawn (drop targets).
     pane_rects: Vec<(u64, Rect)>,
+    /// The tabs a pane's context menu can move it into, this frame.
+    pane_menu_targets: Vec<(u64, String)>,
     /// Where each tab's entry in the tab bar was drawn, by group.
     tab_rects: Vec<(u64, Rect)>,
     /// The tab bar (dropping a pane there gives it a new tab).
@@ -359,7 +413,10 @@ impl App {
             broadcast: Scope::Off,
             dragging: None,
             pane_drag: None,
+            pane_press: None,
+            drag_hover: None,
             pane_rects: Vec::new(),
+            pane_menu_targets: Vec::new(),
             tab_rects: Vec::new(),
             tab_bar_rect: Rect::NOTHING,
             keymap,
@@ -916,6 +973,48 @@ impl App {
         self.focus(moved.focused);
     }
 
+    /// Ctrl+Shift+drag in a pane picks the pane up (as in FeroSSH); the
+    /// press itself already keeps the terminal from selecting.
+    fn pane_drag_start(&mut self, ctx: &egui::Context) {
+        if self.pane_drag.is_some() {
+            return;
+        }
+        let (mods, down, origin, dragging) = ctx.input(|i| {
+            (
+                i.modifiers,
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.is_decidedly_dragging(),
+            )
+        });
+        if !down {
+            self.pane_press = None;
+            return;
+        }
+        if self.pane_press.is_none() {
+            if !(mods.command && mods.shift && !mods.alt) {
+                return;
+            }
+            self.pane_press = origin.and_then(|o| {
+                self.pane_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(o))
+                    .map(|(id, _)| *id)
+            });
+        }
+        if let Some(id) = self.pane_press
+            && dragging
+        {
+            self.pane_drag = Some(DragSrc::Pane(id));
+            self.drag_hover = None;
+        }
+    }
+
+    /// A pane drag (or the press that may start one) has the pointer.
+    fn pane_drag_busy(&self) -> bool {
+        self.pane_drag.is_some() || self.pane_press.is_some()
+    }
+
     /// What dropping the dragged pane or tab at `pos` would do, and the
     /// area to highlight for it.
     fn drop_target(&self, src: DragSrc, pos: egui::Pos2) -> Option<(Drop, Rect)> {
@@ -961,9 +1060,29 @@ impl App {
         });
         if escape {
             self.pane_drag = None;
+            self.drag_hover = None;
             return;
         }
         let target = pos.and_then(|p| self.drop_target(src, p));
+        // Resting over another tab shows it, so the pane can be dropped
+        // beside one of that tab's panes.
+        let now = ctx.input(|i| i.time);
+        match target {
+            Some((Drop::IntoTab(g), _)) if matches!(src, DragSrc::Pane(_)) => {
+                match self.drag_hover {
+                    Some((h, since)) if h == g => {
+                        if now - since > TAB_HOVER_SHOW {
+                            if let Some(id) = self.layouts.get(&g).map(|l| l.focused) {
+                                self.actions.push(Action::Focus(id));
+                            }
+                            self.drag_hover = Some((g, f64::INFINITY));
+                        }
+                    }
+                    _ => self.drag_hover = Some((g, now)),
+                }
+            }
+            _ => self.drag_hover = None,
+        }
         ctx.set_cursor_icon(if target.is_some() {
             egui::CursorIcon::Grabbing
         } else {
@@ -1005,6 +1124,8 @@ impl App {
         }
         if !down {
             self.pane_drag = None;
+            self.pane_press = None;
+            self.drag_hover = None;
             if let Some((drop, _)) = target {
                 self.actions.push(match src {
                     DragSrc::Pane(id) => Action::MovePane(id, drop),
@@ -1626,8 +1747,22 @@ impl App {
         let all_tabs = self.other_tabs(u64::MAX);
         self.tab_bar_rect = ui.max_rect();
         self.tab_rects.clear();
+        // Tabs share the row: each gets an equal part (at most
+        // TAB_MAX_WIDTH), long titles are cut short. The row only wraps
+        // when even TAB_FIT_WIDTH each does not fit.
+        let groups = self
+            .tabs
+            .iter()
+            .map(|t| t.group)
+            .collect::<HashSet<_>>()
+            .len();
+        let spacing = 4.0;
+        #[allow(clippy::cast_precision_loss)]
+        let share =
+            (ui.available_width() - TAB_HEIGHT - 2.0 * spacing) / groups.max(1) as f32 - spacing;
+        let tab_width = share.clamp(TAB_FIT_WIDTH, TAB_MAX_WIDTH);
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
             for t in &self.tabs {
                 // One entry per tab: its focused pane stands for it.
                 if !shown.insert(t.group) {
@@ -1659,130 +1794,131 @@ impl App {
                 };
                 let selected = active_group == Some(t.group);
                 let main_shown = selected && (!t.tmux.active || t.tmux.window.is_none());
-                let entry = egui::Frame::NONE
-                    .fill(if main_shown {
-                        ui.visuals().selection.bg_fill.gamma_multiply(0.5)
-                    } else {
-                        ui.visuals().faint_bg_color
-                    })
-                    .inner_margin(egui::Margin::symmetric(6, 2))
-                    .corner_radius(4)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("●").color(dot).small());
-                            if logged {
-                                ui.label(RichText::new("LOG").small().color(REC));
-                            }
-                            if recorded {
-                                ui.label(RichText::new("REC").small().color(REC));
-                            }
-                            let mut title = RichText::new(if t.tmux.active {
-                                format!("{} · tmux", t.title())
-                            } else if panes > 1 {
-                                format!("{} +{}", t.title(), panes - 1)
+                let entry = tab_frame(ui, main_shown).show(ui, |ui| {
+                    // The frame's margins and outline are outside this.
+                    let inner = tab_width - 26.0;
+                    ui.set_min_width(inner.min(TAB_MIN_WIDTH));
+                    ui.set_max_width(inner);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(dot));
+                        if logged {
+                            ui.label(RichText::new("LOG").small().color(REC));
+                        }
+                        if recorded {
+                            ui.label(RichText::new("REC").small().color(REC));
+                        }
+                        let mut title = RichText::new(if t.tmux.active {
+                            format!("{} · tmux", t.title())
+                        } else if panes > 1 {
+                            format!("{} +{}", t.title(), panes - 1)
+                        } else {
+                            t.title()
+                        });
+                        if main_shown {
+                            title = title.strong().color(Color32::WHITE);
+                        } else if activity && !selected {
+                            title = title.color(Color32::from_rgb(0xe0, 0xa0, 0x40));
+                        } else {
+                            title = title.color(ui.visuals().weak_text_color());
+                        }
+                        // Leave room for the close button after it.
+                        let room = (ui.available_width() - 26.0).max(20.0);
+                        let r = ui
+                            .scope(|ui| {
+                                ui.set_max_width(room);
+                                ui.add(
+                                    egui::Label::new(title)
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(egui::Sense::click_and_drag()),
+                                )
+                            })
+                            .inner;
+                        if r.clicked() {
+                            self.actions.push(Action::Focus(t.id));
+                        }
+                        if r.middle_clicked() {
+                            self.actions.push(Action::CloseTab(t.id));
+                        }
+                        if r.drag_started() {
+                            // A tab of one pane moves as that pane.
+                            self.pane_drag = Some(if panes == 1 {
+                                DragSrc::Pane(t.id)
                             } else {
-                                t.title()
+                                DragSrc::Tab(t.group)
                             });
-                            if activity && !selected {
-                                title = title.color(Color32::from_rgb(0xe0, 0xa0, 0x40));
-                            }
-                            let r = ui.add(
-                                egui::Label::new(title)
-                                    .selectable(false)
-                                    .sense(egui::Sense::click_and_drag()),
-                            );
-                            if r.clicked() {
-                                self.actions.push(Action::Focus(t.id));
-                            }
-                            if r.middle_clicked() {
-                                self.actions.push(Action::CloseTab(t.id));
-                            }
-                            if r.drag_started() {
-                                // A tab of one pane moves as that pane.
-                                self.pane_drag = Some(if panes == 1 {
-                                    DragSrc::Pane(t.id)
-                                } else {
-                                    DragSrc::Tab(t.group)
-                                });
-                            }
-                            let hover: Vec<String> = members
-                                .iter()
-                                .filter_map(|id| self.tabs.iter().find(|x| x.id == *id))
-                                .map(|x| x.profile.destination())
-                                .collect();
-                            let (id, group) = (t.id, t.group);
-                            r.on_hover_text(format!(
-                                "{}\nDrag onto another tab or pane to move it there",
-                                hover.join("\n")
-                            ))
-                            .context_menu(|ui| {
-                                let others: Vec<_> =
-                                    all_tabs.iter().filter(|(g, _)| *g != group).collect();
-                                ui.add_enabled_ui(!others.is_empty(), |ui| {
-                                    ui.menu_button("Move into tab", |ui| {
-                                        for (g, title) in others {
-                                            if ui.button(title).clicked() {
-                                                let drop = Drop::IntoTab(*g);
-                                                self.actions.push(if panes == 1 {
-                                                    Action::MovePane(id, drop)
-                                                } else {
-                                                    Action::MoveTab(group, drop)
-                                                });
-                                                ui.close();
-                                            }
+                        }
+                        let hover: Vec<String> = members
+                            .iter()
+                            .filter_map(|id| self.tabs.iter().find(|x| x.id == *id))
+                            .map(|x| x.profile.destination())
+                            .collect();
+                        let (id, group) = (t.id, t.group);
+                        r.on_hover_text(format!(
+                            "{}\nDrag onto another tab or pane to move it there",
+                            hover.join("\n")
+                        ))
+                        .context_menu(|ui| {
+                            let others: Vec<_> =
+                                all_tabs.iter().filter(|(g, _)| *g != group).collect();
+                            ui.add_enabled_ui(!others.is_empty(), |ui| {
+                                ui.menu_button("Move into tab", |ui| {
+                                    for (g, title) in others {
+                                        if ui.button(title).clicked() {
+                                            let drop = Drop::IntoTab(*g);
+                                            self.actions.push(if panes == 1 {
+                                                Action::MovePane(id, drop)
+                                            } else {
+                                                Action::MoveTab(group, drop)
+                                            });
+                                            ui.close();
                                         }
-                                    });
+                                    }
                                 });
-                                if panes > 1 && ui.button("Split into separate tabs").clicked() {
-                                    self.actions.push(Action::Unsplit(group));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Close tab").clicked() {
-                                    self.actions.push(Action::CloseTab(id));
-                                    ui.close();
-                                }
                             });
-                            if ui.small_button("×").on_hover_text("Close tab").clicked() {
-                                self.actions.push(Action::CloseTab(t.id));
+                            if panes > 1 && ui.button("Split into separate tabs").clicked() {
+                                self.actions.push(Action::Unsplit(group));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Close tab").clicked() {
+                                self.actions.push(Action::CloseTab(id));
+                                ui.close();
                             }
                         });
+                        if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                            self.actions.push(Action::CloseTab(t.id));
+                        }
                     });
+                });
                 self.tab_rects.push((t.group, entry.response.rect));
                 if let Some(view) = t.session.tmux().filter(|_| panes == 1) {
                     for w in &view.windows {
                         let shown = selected && t.tmux.window == Some(w.id);
-                        egui::Frame::NONE
-                            .fill(if shown {
-                                ui.visuals().selection.bg_fill.gamma_multiply(0.5)
-                            } else {
-                                ui.visuals().faint_bg_color
-                            })
-                            .inner_margin(egui::Margin::symmetric(6, 2))
-                            .corner_radius(4)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let label = RichText::new(format!("{}: {}", w.index, w.name));
-                                    let r = ui
-                                        .add(egui::Label::new(label).sense(egui::Sense::click()))
-                                        .on_hover_text(format!(
-                                            "tmux window in \"{}\"",
-                                            view.session
-                                        ));
-                                    if r.clicked() {
-                                        self.actions.push(Action::TmuxShow(t.id, Some(w.id)));
-                                    }
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Close tmux window")
-                                        .clicked()
-                                    {
-                                        self.actions.push(Action::ShowModal(
-                                            Modal::ConfirmKillWindow(t.id, w.id),
-                                        ));
-                                    }
-                                });
+                        tab_frame(ui, shown).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut label = RichText::new(format!("{}: {}", w.index, w.name));
+                                if shown {
+                                    label = label.strong().color(Color32::WHITE);
+                                }
+                                let r = ui
+                                    .add(egui::Label::new(label).sense(egui::Sense::click()))
+                                    .on_hover_text(format!("tmux window in \"{}\"", view.session));
+                                if r.clicked() {
+                                    self.actions.push(Action::TmuxShow(t.id, Some(w.id)));
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Close tmux window")
+                                    .clicked()
+                                {
+                                    self.actions
+                                        .push(Action::ShowModal(Modal::ConfirmKillWindow(
+                                            t.id, w.id,
+                                        )));
+                                }
                             });
+                        });
                     }
                     if ui
                         .small_button("+")
@@ -1795,13 +1931,24 @@ impl App {
                 }
             }
             if ui
-                .small_button("+")
+                .add(
+                    egui::Button::new(RichText::new("+").size(16.0))
+                        .min_size(Vec2::new(TAB_HEIGHT, TAB_HEIGHT - 4.0))
+                        .frame(false),
+                )
                 .on_hover_text("Quick connect")
                 .clicked()
             {
                 self.actions.push(Action::QuickConnect);
             }
         });
+        // The line the tabs stand on; the active one is open towards it.
+        let r = ui.max_rect();
+        ui.painter().hline(
+            r.x_range(),
+            r.bottom(),
+            egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+        );
     }
 
     fn welcome(&mut self, ui: &mut egui::Ui) {
@@ -1858,16 +2005,19 @@ impl App {
             area.min.y += self.broadcast_banner(ui, area, targets.len());
         }
         let gap = if split { DIVIDER_GAP } else { 0.0 };
-        let header = if split { 20.0 } else { 0.0 };
+        self.pane_drag_start(ui.ctx());
         if split {
             self.drag_dividers(ui, group, area, gap);
         } else {
-            crate::view::set_pointer_claimed(ui.ctx(), self.pane_drag.is_some());
+            crate::view::set_pointer_claimed(ui.ctx(), self.pane_drag_busy());
         }
         // As dragged this frame.
         let layout = self.layouts.get(&group).cloned().unwrap_or(layout);
         let mut clicked = None;
         self.pane_rects = layout.rects(area, gap);
+        // What the panes' context menus offer to move them into.
+        self.pane_menu_targets = self.other_tabs(group);
+        let mut outlines = Vec::new();
         for (id, rect) in layout.rects(area, gap) {
             let Some(i) = self.tab_index(id) else {
                 continue;
@@ -1877,12 +2027,23 @@ impl App {
                 && !self.tabs[i].no_broadcast
                 && self.broadcast != Scope::Off
                 && self.tabs[i].connected();
+            // No title strips (as in FeroSSH): the focused pane of a split
+            // and the broadcast receivers get an outline instead, and the
+            // pane's commands are in its context menu.
             if split {
-                let head = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header));
-                self.pane_header(ui, i, head, focused, receives);
+                self.tabs[i].view.menu = self.pane_menu(i, focused, receives);
+                if focused {
+                    outlines.push((rect, ui.visuals().selection.stroke.color));
+                } else if receives {
+                    outlines.push((rect, BROADCAST));
+                }
+            } else {
+                self.tabs[i].view.menu.clear();
             }
-            let body = Rect::from_min_max(rect.min + Vec2::new(0.0, header), rect.max);
             let fan: &[Box<dyn TermIo>] = if focused { &targets } else { &[] };
+            // In a split every pane keeps a margin for the outline, so the
+            // line never covers text and the panes don't shift on focus.
+            let body = if split { rect.shrink(PANE_INSET) } else { rect };
             if self.pane_view(ui, i, body, keyboard && focused, split, fan) {
                 clicked = Some(id);
             }
@@ -1896,6 +2057,18 @@ impl App {
         }
         if split {
             self.draw_dividers(ui, group, area, gap);
+        }
+        // A thin line around the focused (or receiving) pane: on a shared
+        // edge it is drawn over the divider itself, so there is never a
+        // second line next to it; at the outer edges it is the pane's
+        // first pixel, clear of the text by the pane's margin.
+        for (rect, color) in outlines {
+            ui.painter().rect_stroke(
+                rect.expand(gap).intersect(area),
+                0.0,
+                egui::Stroke::new(1.0, color),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
@@ -1928,154 +2101,68 @@ impl App {
         h
     }
 
-    /// The title strip of a pane in a split tab.
-    fn pane_header(
-        &mut self,
-        ui: &mut egui::Ui,
-        i: usize,
-        rect: Rect,
-        focused: bool,
-        receives: bool,
-    ) {
+    /// The context menu entries of a pane in a split tab (what its title
+    /// strip used to offer). Codes are read back by [`Self::pane_menu_pick`].
+    fn pane_menu(&self, i: usize, focused: bool, receives: bool) -> Vec<MenuItem> {
         let t = &self.tabs[i];
-        let id = t.id;
-        let group = t.group;
-        // The strip shows the focus (and broadcast receivers); the panes
-        // themselves have no frame, so a single line separates them.
-        let bg = if focused {
-            ui.visuals().selection.bg_fill.gamma_multiply(0.5)
-        } else if receives {
-            BROADCAST.gamma_multiply(0.35)
-        } else {
-            ui.visuals().faint_bg_color
-        };
-        ui.painter().rect_filled(rect, 0.0, bg);
-        // The whole strip: click to focus, drag to move the pane, right-
-        // click for the move menu. Registered before the buttons on it,
-        // so those still get their clicks.
-        let strip = ui.interact(
-            rect,
-            egui::Id::unique(("pane-strip", id)),
-            egui::Sense::click_and_drag(),
-        );
-        if strip.clicked() {
-            self.actions.push(Action::Focus(id));
+        let mut items = vec![
+            MenuItem::Button("Move to new tab".into(), PANE_NEW_TAB),
+            MenuItem::Sub(
+                "Move to tab".into(),
+                self.pane_menu_targets
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (_, title))| {
+                        (title.clone(), PANE_INTO_TAB + u32::try_from(n).unwrap_or(0))
+                    })
+                    .collect(),
+            ),
+            MenuItem::Separator,
+            MenuItem::Button("Larger font".into(), PANE_LARGER),
+            MenuItem::Button("Smaller font".into(), PANE_SMALLER),
+        ];
+        if let Some(size) = t.font_size {
+            items.push(MenuItem::Button(
+                format!("Default font size (now {size:.0} pt)"),
+                PANE_DEFAULT_FONT,
+            ));
         }
-        if strip.drag_started() {
-            self.pane_drag = Some(DragSrc::Pane(id));
+        if self.broadcast != Scope::Off && !focused {
+            items.push(MenuItem::Check(
+                "Receive broadcast input".into(),
+                receives || !t.no_broadcast,
+                PANE_RECEIVE,
+            ));
         }
-        if strip.hovered() && self.pane_drag.is_none() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        }
-        let others = self.other_tabs(group);
-        strip
-            .on_hover_text(format!(
-                "{}\nDrag to move this pane",
-                t.profile.destination()
-            ))
-            .context_menu(|ui| {
-                if ui.button("Move to new tab").clicked() {
-                    self.actions.push(Action::MovePane(id, Drop::NewTab));
-                    ui.close();
-                }
-                ui.add_enabled_ui(!others.is_empty(), |ui| {
-                    ui.menu_button("Move to tab", |ui| {
-                        for (g, title) in &others {
-                            if ui.button(title).clicked() {
-                                self.actions.push(Action::MovePane(id, Drop::IntoTab(*g)));
-                                ui.close();
-                            }
-                        }
-                    });
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::Button("Close pane".into(), PANE_CLOSE));
+        items
+    }
+
+    /// Act on an entry of [`Self::pane_menu`]. (Takes the fields, not
+    /// `self`: it runs while a tab is borrowed.)
+    fn pane_menu_pick(actions: &mut Vec<Action>, targets: &[(u64, String)], id: u64, code: u32) {
+        match code {
+            PANE_NEW_TAB => actions.push(Action::MovePane(id, Drop::NewTab)),
+            PANE_LARGER | PANE_SMALLER | PANE_DEFAULT_FONT => {
+                // Zoom acts on the focused pane: this one.
+                actions.push(Action::Focus(id));
+                actions.push(match code {
+                    PANE_LARGER => Action::Zoom(1.0),
+                    PANE_SMALLER => Action::Zoom(-1.0),
+                    _ => Action::ZoomReset,
                 });
-                ui.separator();
-                for (label, a) in [
-                    ("Larger font", Action::Zoom(1.0)),
-                    ("Smaller font", Action::Zoom(-1.0)),
-                    ("Default font size", Action::ZoomReset),
-                ] {
-                    if ui.button(label).clicked() {
-                        // Zoom acts on the focused pane: this one.
-                        self.actions.push(Action::Focus(id));
-                        self.actions.push(a);
-                        ui.close();
-                    }
+            }
+            PANE_RECEIVE => actions.push(Action::ToggleReceive(id)),
+            PANE_CLOSE => actions.push(Action::ClosePane(id)),
+            n if n >= PANE_INTO_TAB => {
+                let k = (n - PANE_INTO_TAB) as usize;
+                if let Some((g, _)) = targets.get(k) {
+                    actions.push(Action::MovePane(id, Drop::IntoTab(*g)));
                 }
-                ui.separator();
-                if ui.button("Close pane").clicked() {
-                    self.actions.push(Action::ClosePane(id));
-                    ui.close();
-                }
-            });
-        let t = &self.tabs[i];
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(rect.shrink2(Vec2::new(6.0, 1.0)))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        let dot = match t.session.status() {
-            Status::Connected(_) => Color32::from_rgb(0x50, 0xc0, 0x70),
-            Status::Connecting | Status::Authenticating => Color32::from_rgb(0xe0, 0xb0, 0x40),
-            Status::Closed(_) => Color32::GRAY,
-            Status::Lost(_) => LOST,
-            Status::Failed(_) if t.retry.is_some() => LOST,
-            Status::Failed(_) => Color32::from_rgb(0xe0, 0x60, 0x50),
-        };
-        child.label(RichText::new("●").color(dot).small());
-        if t.session.log_path().is_some() {
-            child
-                .label(RichText::new("LOG").small().color(REC))
-                .on_hover_text("This terminal is being logged");
+            }
+            _ => {}
         }
-        if t.session.file_path(LogSlot::Recording).is_some() {
-            child
-                .label(RichText::new("REC").small().color(REC))
-                .on_hover_text("This terminal is being recorded");
-        }
-        child.add(
-            egui::Label::new(RichText::new(t.title()).small())
-                .truncate()
-                .selectable(false),
-        );
-        let no_broadcast = t.no_broadcast;
-        let own_size = t.font_size;
-        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("×").on_hover_text("Close pane").clicked() {
-                self.actions.push(Action::ClosePane(id));
-            }
-            if let Some(size) = own_size {
-                // Its own font size: click to go back to the default.
-                if ui
-                    .small_button(RichText::new(format!("{size:.0} pt")).small())
-                    .on_hover_text("This pane's font size; click for the default")
-                    .clicked()
-                {
-                    self.actions.push(Action::Focus(id));
-                    self.actions.push(Action::ZoomReset);
-                }
-            }
-            if self.broadcast != Scope::Off && !focused {
-                let (label, tip) = if no_broadcast {
-                    (
-                        "left out",
-                        "Not receiving broadcast input: click to include",
-                    )
-                } else if receives {
-                    ("receiving", "Receives broadcast input: click to leave out")
-                } else {
-                    ("", "")
-                };
-                if !label.is_empty() {
-                    let mut text = RichText::new(label).small();
-                    if receives {
-                        text = text.color(BROADCAST);
-                    }
-                    if ui.small_button(text).on_hover_text(tip).clicked() {
-                        self.actions.push(Action::ToggleReceive(id));
-                    }
-                }
-            }
-        });
     }
 
     /// Divider dragging, handled from the raw pointer before the panes
@@ -2124,7 +2211,7 @@ impl App {
             });
         }
         // The terminals leave the pointer alone while a divider has it.
-        crate::view::set_pointer_claimed(ui.ctx(), dragging.is_some() || self.pane_drag.is_some());
+        crate::view::set_pointer_claimed(ui.ctx(), dragging.is_some() || self.pane_drag_busy());
     }
 
     /// Draw the dividers of a split tab (highlighted under the pointer
@@ -2245,6 +2332,10 @@ impl App {
             ),
         };
         let clicked = out.clicked;
+        if let Some(code) = out.menu {
+            let id = tab.id;
+            Self::pane_menu_pick(&mut self.actions, &self.pane_menu_targets, id, code);
+        }
         if out.zoom != 0.0 {
             self.actions.push(Action::ZoomTerminal(tab.id, out.zoom));
         }
@@ -3265,13 +3356,6 @@ impl eframe::App for App {
         // shell) and after (a field clicked this frame keeps its focus).
         let field_had_focus = ctx.text_edit_focused();
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
-        let show_tabs = match self.settings.settings.tab_bar {
-            TabBar::Always => true,
-            TabBar::Auto => self.tabs.len() > 1 || self.tabs.iter().any(|t| t.tmux.active),
-        };
-        if show_tabs {
-            egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
-        }
         self.drag_and_drop(&ctx);
         // A log that could not be written (disk full, folder gone) stops.
         let failed: Vec<(usize, (LogSlot, String))> = self
@@ -3425,6 +3509,26 @@ impl eframe::App for App {
         }
         for t in file_toasts {
             self.toast(t);
+        }
+        // The tab row belongs to the terminals: after the rail and the side
+        // pane, so it starts at their right edge, above the terminals only.
+        let show_tabs = match self.settings.settings.tab_bar {
+            TabBar::Always => true,
+            TabBar::Auto => self.tabs.len() > 1 || self.tabs.iter().any(|t| t.tmux.active),
+        };
+        if show_tabs {
+            egui::Panel::top("tabs")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(ui.visuals().extreme_bg_color)
+                        .inner_margin(egui::Margin {
+                            left: 4,
+                            right: 4,
+                            top: 4,
+                            bottom: 0,
+                        }),
+                )
+                .show(ui, |ui| self.tab_bar(ui));
         }
         let keyboard = !modal_open && !field_had_focus && !ctx.text_edit_focused();
         egui::CentralPanel::default()

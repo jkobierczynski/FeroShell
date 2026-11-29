@@ -52,6 +52,21 @@ pub struct ViewOutput {
     /// Ctrl+wheel (Cmd+wheel on macOS) over the view: change this
     /// terminal's font size by this many points.
     pub zoom: f32,
+    /// An entry of [`TerminalView::menu`] chosen in the context menu.
+    pub menu: Option<u32>,
+}
+
+/// An extra entry for a terminal's context menu, set by the window before
+/// drawing (the pane's own commands: move, font size, close).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MenuItem {
+    /// A button; its code comes back in [`ViewOutput::menu`].
+    Button(String, u32),
+    /// A checkbox showing `on`; clicking it returns its code.
+    Check(String, bool, u32),
+    /// A submenu of buttons.
+    Sub(String, Vec<(String, u32)>),
+    Separator,
 }
 
 /// Per-tab view state: selection, scrolling and mouse tracking.
@@ -70,6 +85,8 @@ pub struct TerminalView {
     clicks: Option<(Instant, GridPoint, u8)>,
     /// Find matches on screen, set by the find bar before drawing.
     pub marks: Vec<crate::find::Hit>,
+    /// Extra context menu entries after the standard ones.
+    pub menu: Vec<MenuItem>,
     /// The find bar's current match.
     pub current_mark: Option<crate::find::Hit>,
 }
@@ -526,6 +543,41 @@ impl TerminalView {
             if ui.button("Select all").clicked() {
                 self.select_all(session);
                 ui.close();
+            }
+            if !self.menu.is_empty() {
+                ui.separator();
+            }
+            for item in &self.menu {
+                match item {
+                    MenuItem::Button(label, code) => {
+                        if ui.button(label).clicked() {
+                            out.menu = Some(*code);
+                            ui.close();
+                        }
+                    }
+                    MenuItem::Check(label, on, code) => {
+                        let mut on = *on;
+                        if ui.checkbox(&mut on, label).clicked() {
+                            out.menu = Some(*code);
+                            ui.close();
+                        }
+                    }
+                    MenuItem::Sub(label, entries) => {
+                        ui.add_enabled_ui(!entries.is_empty(), |ui| {
+                            ui.menu_button(label, |ui| {
+                                for (label, code) in entries {
+                                    if ui.button(label).clicked() {
+                                        out.menu = Some(*code);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    MenuItem::Separator => {
+                        ui.separator();
+                    }
+                }
             }
         });
     }
