@@ -1,6 +1,9 @@
 # Installing FeroShell
 
-FeroShell is one program per platform. Nothing else needs to be installed.
+FeroShell is one download per platform. Nothing else needs to be installed.
+It has two programs that must stay together: `feroshell`, the window, and
+`feroshell-worker`, which runs each SSH connection (see
+[One process per connection](#one-process-per-connection)).
 Release builds are attached to each GitHub Actions run of the
 *Release builds* workflow (and to tagged releases).
 
@@ -15,11 +18,11 @@ Release builds are attached to each GitHub Actions run of the
 ```sh
 tar xzf feroshell-*-linux-x86_64.tar.gz
 cd feroshell-*-linux-x86_64
-./install.sh            # ~/.local/bin/feroshell, menu entry, icon; no root
+./install.sh            # ~/.local/bin/feroshell and feroshell-worker, menu entry, icon; no root
 ```
 
 `./install.sh --uninstall` removes it again (settings and saved sessions are
-kept). The binary also runs directly from the extracted folder.
+kept). The program also runs directly from the extracted folder.
 
 ## macOS
 
@@ -30,7 +33,8 @@ kept). The binary also runs directly from the extracted folder.
 
 ## Windows
 
-Unzip and run `feroshell.exe`. Windows SmartScreen may warn because the program
+Unzip and run `feroshell.exe` (keep `feroshell-worker.exe` in the same
+folder). Windows SmartScreen may warn because the program
 is not code-signed yet: choose *More info* → *Run anyway*. You can pin it to
 the Start menu or taskbar.
 
@@ -52,6 +56,33 @@ On the first connection to a server FeroShell shows its host key fingerprint.
 Accepting it adds the key to `~/.ssh/known_hosts`, the same file OpenSSH uses.
 If a server's key later changes, the connection is blocked with a warning;
 there is no way to connect anyway.
+
+## One process per connection
+
+Each SSH connection runs in a separate `feroshell-worker` process, one per
+hop for jump hosts; you can see them in the task manager. The worker does
+the part that reads what the server sends (the SSH protocol, file
+transfers, forwards) and gets nothing it does not need:
+
+- **No keys.** It logs in through the window, which signs only a login
+  request for that connection's user with the chosen key (or passes such a
+  request on to your SSH agent) and refuses anything else.
+- **No network of its own.** The window opens the connection to the
+  server (or the tunnel through the jump host) and hands it over.
+- **No files.** `known_hosts` lines for that server come from the window,
+  and a newly accepted host key is written by the window, only for that
+  server and only with the fingerprint you accepted. Downloads and uploads
+  are read and written by the window.
+
+So a server that found a flaw in the SSH code would get a process that
+holds none of your keys or files. A later version also locks the worker
+into an operating system sandbox (seccomp and Landlock on Linux,
+`sandbox_init` on macOS, AppContainer on Windows).
+
+`feroshell-worker` must be next to `feroshell` (in macOS, inside
+`FeroShell.app/Contents/MacOS`). Packagers can point to it elsewhere with
+the `FEROSHELL_WORKER` environment variable. If it is missing, connecting
+fails with "SSH worker: could not start …".
 
 ## Where things are stored
 
