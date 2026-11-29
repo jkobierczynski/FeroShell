@@ -1,0 +1,798 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! The SSH worker: one SSH connection, run with fero-core, in a process of
+//! its own, driven over its standard input and output by the FeroShell
+//! window (see `feroshell-ipc`).
+//!
+//! The worker holds no keys and needs no files or sockets of its own: the
+//! window gives it the transport as a stream, serves the SSH agent it
+//! signs with (and checks every signature), decides about host keys and
+//! holds the local end of forwards and file transfers. What the worker
+//! does is the part that parses what the server sends: the SSH protocol,
+//! SFTP, forwarded channels.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use fero_core::hostkeys::{HostKeyPolicy, KnownHostsStore, UnknownHostKey};
+use fero_core::sftp::Sftp;
+use fero_core::ssh::{
+    AlgorithmPolicy, ChannelEvent, ChannelWriter, ConnectOptions, KbdInteractivePrompter,
+    KbdRequest, PtyRequest, Session, SessionEnd,
+};
+use fero_core::traits::{AgentConnector, BoxFuture, BoxedStream, Connector, Storage, StorageKey};
+use feroshell_ipc::mux::{Inbound, Mux, MuxStream, StreamEvent};
+use feroshell_ipc::{
+    AuthMethod, AuthResult, Entry, EntryKind, ErrorInfo, IoKind, Message, Negotiated, Pty, Reply,
+    SftpErrorKind, SftpOp, Side,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{RwLock, mpsc, oneshot};
+use zeroize::Zeroizing;
+
+/// Run the worker on standard input and output until the window closes
+/// the pipe. Returns the process exit code.
+pub fn main() -> std::process::ExitCode {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("feroshell-worker: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    rt.block_on(async {
+        let (mux, inbound) = Mux::start(Side::Worker, tokio::io::stdin(), tokio::io::stdout());
+        serve(mux, inbound).await;
+    });
+    std::process::ExitCode::SUCCESS
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Default)]
+struct Worker {
+    /// The connection; written during authentication, read otherwise.
+    session: RwLock<Option<Session>>,
+    /// Shells and commands, for resizing.
+    shells: Mutex<HashMap<u32, Arc<ChannelWriter>>>,
+    sftp: Mutex<HashMap<u32, Arc<Sftp>>>,
+    /// Remote forwards: stopping one cancels it on the server.
+    forwards: Mutex<HashMap<u32, oneshot::Sender<()>>>,
+}
+
+/// Serve the window until it goes. Public for tests that run a worker in
+/// a task over an in-memory pipe.
+pub async fn serve(mux: Mux, mut inbound: mpsc::UnboundedReceiver<Inbound>) {
+    let _ = mux.send(&Message::Ready);
+    let w = Arc::new(Worker::default());
+    while let Some(ib) = inbound.recv().await {
+        let w = w.clone();
+        let mux = mux.clone();
+        // Resizes keep their order; everything else runs on its own.
+        if let Message::Resize { chan, pty } = ib.msg {
+            let writer = lock(&w.shells).get(&chan).cloned();
+            if let Some(writer) = writer {
+                let _ = writer
+                    .resize(pty.cols, pty.rows, pty.pixel_width, pty.pixel_height)
+                    .await;
+            }
+            continue;
+        }
+        tokio::spawn(async move { handle(&w, &mux, ib).await });
+    }
+    // The window has gone: end the connection politely.
+    if let Some(s) = w.session.read().await.as_ref() {
+        let _ = s.disconnect().await;
+    }
+}
+
+async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
+    let Inbound { msg, stream } = ib;
+    match msg {
+        Message::Connect { req, connect } => {
+            let r = connect_session(w, mux, connect).await;
+            let _ = mux.reply(req, r);
+        }
+        Message::AuthNone { req } => {
+            let mut g = w.session.write().await;
+            let r = match g.as_mut() {
+                None => Err(not_connected()),
+                Some(s) => s.auth_methods().await.wire(),
+            };
+            let _ = mux.reply(req, auth_reply(r));
+        }
+        Message::AuthPassword { req, password } => {
+            let pw = Zeroizing::new(password.as_str().to_owned());
+            let mut g = w.session.write().await;
+            let r = match g.as_mut() {
+                None => Err(not_connected()),
+                Some(s) => s.authenticate_password(&pw).await.wire(),
+            };
+            let _ = mux.reply(req, auth_reply(r));
+        }
+        Message::AuthKbd { req } => {
+            let prompter = IpcKbd(mux.clone());
+            let mut g = w.session.write().await;
+            let r = match g.as_mut() {
+                None => Err(not_connected()),
+                Some(s) => s.authenticate_keyboard_interactive(&prompter).await.wire(),
+            };
+            let _ = mux.reply(req, auth_reply(r));
+        }
+        Message::AuthAgent { req } => {
+            let agent = IpcAgent(mux.clone());
+            let mut g = w.session.write().await;
+            let r = match g.as_mut() {
+                None => Err(not_connected()),
+                Some(s) => s.authenticate_agent(&agent).await.wire(),
+            };
+            let _ = mux.reply(req, auth_reply(r));
+        }
+        Message::OpenShell {
+            req,
+            chan,
+            command,
+            pty,
+        } => {
+            if let Some(stream) = stream {
+                open_shell(w, mux, req, chan, command, pty, stream).await;
+            }
+        }
+        Message::OpenTunnel {
+            req,
+            host,
+            port,
+            originator,
+            originator_port,
+            ..
+        } => {
+            let Some(stream) = stream else { return };
+            let g = w.session.read().await;
+            let r = match g.as_ref() {
+                None => Err(not_connected()),
+                Some(s) => s
+                    .open_tunnel_from(&host, port, &originator, originator_port)
+                    .await
+                    .wire(),
+            };
+            drop(g);
+            match r {
+                Ok(mut tunnel) => {
+                    let _ = mux.reply(req, Reply::Done);
+                    let mut io = stream.into_io();
+                    let _ = fero_core::forward::pump(&mut io, &mut tunnel).await;
+                }
+                Err(e) => {
+                    let _ = mux.reply(req, Reply::Error(e));
+                }
+            }
+        }
+        Message::RemoteForward {
+            req,
+            fwd,
+            address,
+            port,
+        } => remote_forward(w, mux, req, fwd, &address, port).await,
+        Message::CancelRemoteForward { req, fwd } => {
+            if let Some(stop) = lock(&w.forwards).remove(&fwd) {
+                let _ = stop.send(());
+            }
+            let _ = mux.reply(req, Reply::Done);
+        }
+        Message::OpenSftp { req, sftp } => {
+            let g = w.session.read().await;
+            let r = match g.as_ref() {
+                None => Err(not_connected()),
+                Some(s) => s.open_sftp().await.wire(),
+            };
+            drop(g);
+            let reply = match r {
+                Ok(s) => {
+                    lock(&w.sftp).insert(sftp, Arc::new(s));
+                    Reply::Done
+                }
+                Err(e) => Reply::Error(e),
+            };
+            let _ = mux.reply(req, reply);
+        }
+        Message::Sftp { req, sftp, op } => {
+            let s = lock(&w.sftp).get(&sftp).cloned();
+            let reply = match s {
+                Some(s) => sftp_op(w, mux, req, sftp, &s, op, stream).await,
+                None => Reply::Error(ErrorInfo::Other("no such file transfer session".into())),
+            };
+            let _ = mux.reply(req, reply);
+        }
+        Message::Disconnect { req } => {
+            if let Some(s) = w.session.read().await.as_ref() {
+                let _ = s.disconnect().await;
+            }
+            let _ = mux.reply(req, Reply::Done);
+        }
+        // Not for the worker (the mux refuses them) or handled in `serve`.
+        _ => {}
+    }
+}
+
+fn not_connected() -> ErrorInfo {
+    ErrorInfo::Other("not connected".into())
+}
+
+/// fero-core results in wire form.
+trait Wire<T> {
+    fn wire(self) -> Result<T, ErrorInfo>;
+}
+
+impl<T> Wire<T> for fero_core::Result<T> {
+    fn wire(self) -> Result<T, ErrorInfo> {
+        self.map_err(|e| error_info(&e))
+    }
+}
+
+fn auth_reply(r: Result<fero_core::ssh::AuthResult, ErrorInfo>) -> Reply {
+    match r {
+        Ok(fero_core::ssh::AuthResult::Success) => Reply::Auth(AuthResult::Success),
+        Ok(fero_core::ssh::AuthResult::Failure {
+            remaining_methods,
+            partial_success,
+        }) => Reply::Auth(AuthResult::Failure {
+            remaining: remaining_methods.iter().filter_map(method).collect(),
+            partial_success,
+        }),
+        Err(e) => Reply::Error(e),
+    }
+}
+
+fn method(m: &fero_core::ssh::AuthMethod) -> Option<AuthMethod> {
+    use fero_core::ssh::AuthMethod as A;
+    Some(match m {
+        A::None => AuthMethod::None,
+        A::Password => AuthMethod::Password,
+        A::PublicKey => AuthMethod::PublicKey,
+        A::HostBased => AuthMethod::HostBased,
+        A::KeyboardInteractive => AuthMethod::KeyboardInteractive,
+        A::GssapiWithMic => AuthMethod::GssapiWithMic,
+        _ => return None,
+    })
+}
+
+/// fero-core's error in wire form.
+#[must_use]
+pub fn error_info(e: &fero_core::Error) -> ErrorInfo {
+    use fero_core::Error as E;
+    match e {
+        E::Timeout { host, seconds } => ErrorInfo::Timeout {
+            host: host.clone(),
+            seconds: *seconds,
+        },
+        E::TunnelRefused {
+            server,
+            destination,
+            reason,
+        } => ErrorInfo::TunnelRefused {
+            server: server.clone(),
+            destination: destination.clone(),
+            reason: reason.clone(),
+        },
+        E::ForwardRefused { server, listen } => ErrorInfo::ForwardRefused {
+            server: server.clone(),
+            listen: listen.clone(),
+        },
+        E::HostKeyChanged {
+            host,
+            presented,
+            expected,
+        } => ErrorInfo::HostKeyChanged {
+            host: host.clone(),
+            presented: presented.clone(),
+            expected: expected.clone(),
+        },
+        E::HostKeyRevoked { host, fingerprint } => ErrorInfo::HostKeyRevoked {
+            host: host.clone(),
+            fingerprint: fingerprint.clone(),
+        },
+        E::HostKeyNotAccepted { host, fingerprint } => ErrorInfo::HostKeyNotAccepted {
+            host: host.clone(),
+            fingerprint: fingerprint.clone(),
+        },
+        E::AuthCancelled => ErrorInfo::AuthCancelled,
+        E::Cancelled => ErrorInfo::Cancelled,
+        E::Sftp { kind, message } => ErrorInfo::Sftp {
+            kind: match kind {
+                fero_core::SftpErrorKind::NotFound => SftpErrorKind::NotFound,
+                fero_core::SftpErrorKind::PermissionDenied => SftpErrorKind::PermissionDenied,
+                fero_core::SftpErrorKind::Unsupported => SftpErrorKind::Unsupported,
+                fero_core::SftpErrorKind::ConnectionLost => SftpErrorKind::ConnectionLost,
+                _ => SftpErrorKind::Failure,
+            },
+            message: message.clone(),
+        },
+        e if e.is_transient() => ErrorInfo::Transient {
+            io_kind: io_kind(e.io_kind()),
+            message: e.to_string(),
+        },
+        e => ErrorInfo::Other(e.to_string()),
+    }
+}
+
+fn io_kind(k: Option<io::ErrorKind>) -> IoKind {
+    use io::ErrorKind as K;
+    match k {
+        Some(K::ConnectionRefused) => IoKind::ConnectionRefused,
+        Some(K::TimedOut) => IoKind::TimedOut,
+        Some(K::HostUnreachable) => IoKind::HostUnreachable,
+        Some(K::NetworkUnreachable | K::NetworkDown) => IoKind::NetworkUnreachable,
+        Some(K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe) => IoKind::ConnectionReset,
+        Some(K::UnexpectedEof) => IoKind::UnexpectedEof,
+        _ => IoKind::Other,
+    }
+}
+
+/// The window's answer to "open the transport", as fero-core expects it
+/// from a connector.
+fn io_error(e: &ErrorInfo) -> io::Error {
+    use io::ErrorKind as K;
+    match e {
+        ErrorInfo::Transient { io_kind, message } => io::Error::new(
+            match io_kind {
+                IoKind::ConnectionRefused => K::ConnectionRefused,
+                IoKind::TimedOut => K::TimedOut,
+                IoKind::HostUnreachable => K::HostUnreachable,
+                IoKind::NetworkUnreachable => K::NetworkUnreachable,
+                IoKind::ConnectionReset => K::ConnectionReset,
+                IoKind::UnexpectedEof => K::UnexpectedEof,
+                IoKind::Other => K::Other,
+            },
+            message.clone(),
+        ),
+        ErrorInfo::Other(m) => io::Error::other(m.clone()),
+        other => io::Error::other(format!("{other:?}")),
+    }
+}
+
+// ------------------------------------------------------------- connecting
+
+/// The transport, from the window.
+struct IpcConnector(Mux);
+
+impl Connector for IpcConnector {
+    fn connect<'a>(&'a self, host: &'a str, port: u16) -> BoxFuture<'a, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let stream = self.0.open_stream();
+            let chan = stream.id();
+            let reply = self
+                .0
+                .request(|req| Message::OpenTransport {
+                    req,
+                    chan,
+                    host: host.to_owned(),
+                    port,
+                })
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+            match reply {
+                Reply::Done => Ok(Box::new(stream.into_io()) as BoxedStream),
+                Reply::Error(e) => Err(io_error(&e)),
+                _ => Err(io::Error::other("unexpected answer")),
+            }
+        })
+    }
+}
+
+/// The agent the window serves.
+struct IpcAgent(Mux);
+
+impl AgentConnector for IpcAgent {
+    fn connect(&self) -> BoxFuture<'_, io::Result<BoxedStream>> {
+        Box::pin(async move {
+            let stream = self.0.open_stream();
+            self.0
+                .send(&Message::OpenAgent { chan: stream.id() })
+                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+            Ok(Box::new(stream.into_io()) as BoxedStream)
+        })
+    }
+}
+
+/// `known_hosts` as the window sent it; additions go back to the window.
+struct IpcKnownHosts {
+    data: Mutex<Vec<u8>>,
+    mux: Mux,
+}
+
+impl Storage for IpcKnownHosts {
+    fn read(&self, key: &StorageKey) -> io::Result<Option<Vec<u8>>> {
+        match key {
+            StorageKey::KnownHosts => Ok(Some(lock(&self.data).clone())),
+            _ => Ok(None),
+        }
+    }
+
+    fn write(&self, key: &StorageKey, data: &[u8]) -> io::Result<()> {
+        if *key != StorageKey::KnownHosts {
+            return Err(io::Error::other("the worker stores nothing else"));
+        }
+        *lock(&self.data) = data.to_vec();
+        self.mux
+            .send(&Message::KnownHostsWrite {
+                data: data.to_vec(),
+            })
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
+/// Unknown host keys go to the window, which asks the user.
+struct IpcHostKeys(Mux);
+
+impl HostKeyPolicy for IpcHostKeys {
+    fn confirm_unknown<'a>(&'a self, key: &'a UnknownHostKey) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let r = self
+                .0
+                .request(|req| Message::HostKeyUnknown {
+                    req,
+                    host: key.host.clone(),
+                    port: key.port,
+                    algorithm: key.algorithm.clone(),
+                    fingerprint: key.fingerprint.clone(),
+                })
+                .await;
+            matches!(r, Ok(Reply::Accept(true)))
+        })
+    }
+}
+
+/// Keyboard-interactive questions go to the window.
+struct IpcKbd(Mux);
+
+impl KbdInteractivePrompter for IpcKbd {
+    fn respond<'a>(
+        &'a self,
+        request: &'a KbdRequest,
+    ) -> BoxFuture<'a, Option<Vec<Zeroizing<String>>>> {
+        Box::pin(async move {
+            let r = self
+                .0
+                .request(|req| Message::KbdPrompt {
+                    req,
+                    name: request.name.clone(),
+                    instructions: request.instructions.clone(),
+                    prompts: request
+                        .prompts
+                        .iter()
+                        .map(|p| feroshell_ipc::KbdPrompt {
+                            prompt: p.prompt.clone(),
+                            echo: p.echo,
+                        })
+                        .collect(),
+                })
+                .await;
+            match r {
+                Ok(Reply::Answers(Some(a))) => Some(
+                    a.into_iter()
+                        .map(|s| Zeroizing::new(s.as_str().to_owned()))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        })
+    }
+}
+
+fn secs(n: u32) -> Option<Duration> {
+    (n > 0).then(|| Duration::from_secs(u64::from(n)))
+}
+
+async fn connect_session(w: &Arc<Worker>, mux: &Mux, c: feroshell_ipc::Connect) -> Reply {
+    if w.session.read().await.is_some() {
+        return Reply::Error(ErrorInfo::Other("already connected".into()));
+    }
+    let mut options = ConnectOptions::new(c.host, c.port, c.user)
+        .with_algorithms(AlgorithmPolicy::default().with_rsa_sha2(c.allow_rsa_sha2));
+    options.keepalive_interval = secs(c.keepalive_secs);
+    options.keepalive_max = usize::try_from(c.keepalive_max).unwrap_or(3);
+    options.connect_timeout = secs(c.timeout_secs);
+    let known = KnownHostsStore::new(Arc::new(IpcKnownHosts {
+        data: Mutex::new(c.known_hosts),
+        mux: mux.clone(),
+    }));
+    let policy = Arc::new(IpcHostKeys(mux.clone()));
+    match Session::connect(&options, &IpcConnector(mux.clone()), known, policy).await {
+        Ok(s) => {
+            let n = s
+                .negotiated()
+                .map_or_else(Negotiated::default, |n| Negotiated {
+                    kex: n.kex,
+                    host_key: n.host_key,
+                    cipher: n.cipher,
+                });
+            *w.session.write().await = Some(s);
+            tokio::spawn(watch_end(w.clone(), mux.clone()));
+            Reply::Connected(n)
+        }
+        Err(e) => Reply::Error(error_info(&e)),
+    }
+}
+
+/// Tell the window once the connection has ended.
+async fn watch_end(w: Arc<Worker>, mux: Mux) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if mux.is_gone() {
+            return;
+        }
+        let end = match w.session.try_read() {
+            Ok(g) => g.as_ref().and_then(Session::end_reason),
+            // Authenticating: look again later.
+            Err(_) => None,
+        };
+        if let Some(end) = end {
+            let end = match end {
+                SessionEnd::ServerDisconnected { reason, message } => {
+                    feroshell_ipc::SessionEnd::ServerDisconnected { reason, message }
+                }
+                SessionEnd::Lost(m) => feroshell_ipc::SessionEnd::Lost(m),
+                _ => feroshell_ipc::SessionEnd::Lost("the connection ended".into()),
+            };
+            let _ = mux.send(&Message::Ended { end });
+            return;
+        }
+    }
+}
+
+// ------------------------------------------------------------ channels
+
+async fn open_shell(
+    w: &Arc<Worker>,
+    mux: &Mux,
+    req: u32,
+    chan: u32,
+    command: Option<String>,
+    pty: Option<Pty>,
+    mut stream: MuxStream,
+) {
+    let pty = pty.map(|p| {
+        let mut r = PtyRequest::new(p.cols, p.rows);
+        r.pixel_width = p.pixel_width;
+        r.pixel_height = p.pixel_height;
+        r
+    });
+    let g = w.session.read().await;
+    let r = match g.as_ref() {
+        None => Err(not_connected()),
+        Some(s) => match (&command, &pty) {
+            (Some(cmd), pty) => s.open_exec(cmd, pty.as_ref()).await.wire(),
+            (None, Some(pty)) => s.open_shell(pty).await.wire(),
+            (None, None) => s.open_shell(&PtyRequest::new(80, 24)).await.wire(),
+        },
+    };
+    drop(g);
+    let channel = match r {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = mux.reply(req, Reply::Error(e));
+            return;
+        }
+    };
+    let (mut reader, writer) = channel.split();
+    let writer = Arc::new(writer);
+    lock(&w.shells).insert(chan, writer.clone());
+    let _ = mux.reply(req, Reply::Done);
+    let tx = stream.sender();
+    let from_server = async {
+        while let Some(ev) = reader.next_event().await {
+            let ok = match ev {
+                ChannelEvent::Data(d) => tx.data(&d).await.is_ok(),
+                ChannelEvent::ExtendedData { data, ext } => tx.ext(ext, &data).await.is_ok(),
+                ChannelEvent::Eof => {
+                    tx.eof();
+                    true
+                }
+                ChannelEvent::ExitStatus(s) => {
+                    tx.exit(s);
+                    true
+                }
+                _ => true,
+            };
+            if !ok {
+                break;
+            }
+        }
+    };
+    let to_server = async {
+        while let Some(ev) = stream.next().await {
+            match ev {
+                StreamEvent::Data(d) => {
+                    if writer.write(&d).await.is_err() {
+                        break;
+                    }
+                }
+                StreamEvent::Eof => {
+                    let _ = writer.eof().await;
+                }
+                _ => {}
+            }
+        }
+        // The window closed the stream (or went away).
+        let _ = writer.close().await;
+    };
+    tokio::select! {
+        () = from_server => {}
+        () = to_server => {}
+    }
+    lock(&w.shells).remove(&chan);
+    // Dropping the stream sends Close.
+}
+
+async fn remote_forward(w: &Arc<Worker>, mux: &Mux, req: u32, fwd: u32, address: &str, port: u16) {
+    let g = w.session.read().await;
+    let r = match g.as_ref() {
+        None => Err(not_connected()),
+        Some(s) => s.request_remote_forward(address, port).await.wire(),
+    };
+    drop(g);
+    let mut remote = match r {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = mux.reply(req, Reply::Error(e));
+            return;
+        }
+    };
+    let (stop_tx, mut stop) = oneshot::channel();
+    lock(&w.forwards).insert(fwd, stop_tx);
+    let _ = mux.reply(req, Reply::Port(remote.port()));
+    loop {
+        tokio::select! {
+            _ = &mut stop => {
+                if let Some(s) = w.session.read().await.as_ref() {
+                    let _ = s.cancel_remote_forward(remote).await;
+                }
+                return;
+            }
+            conn = remote.accept() => {
+                let Some(mut conn) = conn else { break };
+                let stream = mux.open_stream();
+                let msg = Message::Incoming {
+                    chan: stream.id(),
+                    fwd,
+                    originator: conn.originator_address.clone(),
+                    originator_port: conn.originator_port,
+                };
+                if mux.send(&msg).is_err() {
+                    break;
+                }
+                tokio::spawn(async move {
+                    let mut io = stream.into_io();
+                    let _ = fero_core::forward::pump(&mut io, &mut conn.stream).await;
+                });
+            }
+        }
+    }
+    lock(&w.forwards).remove(&fwd);
+}
+
+// ----------------------------------------------------------------- SFTP
+
+fn entry(e: &fero_core::sftp::DirEntry) -> Entry {
+    use fero_core::sftp::EntryKind as K;
+    Entry {
+        name: e.name.clone(),
+        kind: match e.kind {
+            K::File => EntryKind::File,
+            K::Dir => EntryKind::Dir,
+            K::Symlink => EntryKind::Symlink,
+            _ => EntryKind::Other,
+        },
+        size: e.size,
+        modified: e.modified,
+        permissions: e.permissions,
+    }
+}
+
+/// Bytes of names in one listing reply (well under a frame).
+const LIST_PART: usize = 256 * 1024;
+
+async fn sftp_op(
+    w: &Arc<Worker>,
+    mux: &Mux,
+    req: u32,
+    id: u32,
+    s: &Sftp,
+    op: SftpOp,
+    stream: Option<MuxStream>,
+) -> Reply {
+    let r = match op {
+        SftpOp::Canonicalize(p) => s.canonicalize(&p).await.wire().map(Reply::Path),
+        SftpOp::Stat(p) => s.stat(&p).await.wire().map(|e| Reply::Entry(entry(&e))),
+        SftpOp::Mkdir(p) => s.mkdir(&p).await.wire().map(|()| Reply::Done),
+        SftpOp::RemoveFile(p) => s.remove_file(&p).await.wire().map(|()| Reply::Done),
+        SftpOp::RemoveDir(p) => s.remove_dir(&p).await.wire().map(|()| Reply::Done),
+        SftpOp::Rename { from, to } => s.rename(&from, &to).await.wire().map(|()| Reply::Done),
+        SftpOp::Close => {
+            lock(&w.sftp).remove(&id);
+            s.close().await.wire().map(|()| Reply::Done)
+        }
+        SftpOp::List(p) => s.list(&p).await.wire().map(|all| {
+            let mut part = Vec::new();
+            let mut size = 0;
+            for e in &all {
+                if size > LIST_PART || part.len() == feroshell_ipc::MAX_LIST {
+                    let entries = std::mem::take(&mut part);
+                    let _ = mux.reply(
+                        req,
+                        Reply::Entries {
+                            entries,
+                            more: true,
+                        },
+                    );
+                    size = 0;
+                }
+                size += e.name.len() + 64;
+                part.push(entry(e));
+            }
+            Reply::Entries {
+                entries: part,
+                more: false,
+            }
+        }),
+        SftpOp::Download { path, offset, .. } => match stream {
+            None => Err(ErrorInfo::Other("no stream".into())),
+            Some(stream) => {
+                let mut io = stream.into_io();
+                let r = s
+                    .download(&path, offset, &mut io, &mut |_| true)
+                    .await
+                    .wire();
+                let _ = io.shutdown().await;
+                r.map(Reply::Count)
+            }
+        },
+        SftpOp::Upload { path, offset, .. } => match stream {
+            None => Err(ErrorInfo::Other("no stream".into())),
+            Some(stream) => {
+                let mut io = stream.into_io();
+                s.upload(&mut io, &path, offset, &mut |_| true)
+                    .await
+                    .wire()
+                    .map(Reply::Count)
+            }
+        },
+    };
+    r.unwrap_or_else(Reply::Error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_keep_their_kind() {
+        let e = fero_core::Error::Io(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert!(matches!(
+            error_info(&e),
+            ErrorInfo::Transient {
+                io_kind: IoKind::ConnectionRefused,
+                ..
+            }
+        ));
+        assert_eq!(
+            error_info(&fero_core::Error::AuthCancelled),
+            ErrorInfo::AuthCancelled
+        );
+        let back = io_error(&ErrorInfo::Transient {
+            io_kind: IoKind::TimedOut,
+            message: "x".into(),
+        });
+        assert_eq!(back.kind(), io::ErrorKind::TimedOut);
+    }
+}

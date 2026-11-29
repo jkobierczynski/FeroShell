@@ -43,6 +43,7 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 pub mod mux;
+pub mod userauth;
 
 /// Protocol version, in every frame. Bump on any change on the wire.
 pub const PROTOCOL_VERSION: u8 = 1;

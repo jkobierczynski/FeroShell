@@ -248,6 +248,13 @@ impl Mux {
         )
     }
 
+    /// Close the pipe: the other side sees it end. Pending requests fail.
+    pub fn close(&self) {
+        self.shut("closed".into());
+        // An empty frame tells the writer to finish.
+        let _ = self.0.out.send(Vec::new());
+    }
+
     /// `true` once the pipe has gone.
     #[must_use]
     pub fn is_gone(&self) -> bool {
@@ -391,12 +398,18 @@ fn opened_stream(msg: &Message) -> Option<u32> {
 }
 
 async fn writer<Wr: AsyncWrite + Unpin>(mut write: Wr, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
-    while let Some(frame) = rx.recv().await {
+    'frames: while let Some(frame) = rx.recv().await {
+        if frame.is_empty() {
+            break;
+        }
         if write.write_all(&frame).await.is_err() {
             return;
         }
         // Batch what is already queued, then flush.
         while let Ok(more) = rx.try_recv() {
+            if more.is_empty() {
+                break 'frames;
+            }
             if write.write_all(&more).await.is_err() {
                 return;
             }
@@ -604,6 +617,15 @@ impl StreamSender {
         if first {
             let _ = self.mux.send(&Message::Eof { chan: self.chan });
         }
+    }
+
+    /// Close the stream (both directions).
+    pub fn close(&self) {
+        let removed = lock(&self.mux.0.state).streams.remove(&self.chan).is_some();
+        if removed {
+            let _ = self.mux.send(&Message::Close { chan: self.chan });
+        }
+        self.mux.0.credit.notify_waiters();
     }
 
     /// A command's exit status.
