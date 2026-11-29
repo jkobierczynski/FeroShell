@@ -744,6 +744,16 @@ impl SessionHandle {
         lock(&self.shared.clipboard).take()
     }
 
+    /// The notifications programs asked for (OSC 9, OSC 777) since the
+    /// last call, from the shell and every tmux pane.
+    #[must_use]
+    pub fn take_notes(&self) -> Vec<crate::shell::Note> {
+        lock(&self.shared.scanners)
+            .values_mut()
+            .flat_map(crate::shell::Scanner::take_notes)
+            .collect()
+    }
+
     /// `true` once after the terminal rang the bell.
     #[must_use]
     pub fn take_bell(&self) -> bool {

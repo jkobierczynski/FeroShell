@@ -139,6 +139,8 @@ pub struct Scanner {
     prompt: Option<Cwd>,
     /// The host in the first such prompt (as `host` for OSC 7).
     prompt_host: Option<String>,
+    /// Notifications (OSC 9, OSC 777) not yet taken.
+    notes: Vec<Note>,
 }
 
 /// The folder in a `user@host:dir$ ` prompt (bash's default on Debian and
@@ -192,6 +194,42 @@ pub fn prompt_cwd(line: &str) -> Option<Cwd> {
     Some(Cwd {
         host: host.to_owned(),
         path,
+    })
+}
+
+/// A notification a program asked for (OSC 9 or OSC 777).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// Its title (OSC 777 only).
+    pub title: Option<String>,
+    pub body: String,
+}
+
+/// Notifications kept until taken; more are dropped.
+const MAX_NOTES: usize = 8;
+
+/// A notification in an OSC body: `9;text` (iTerm2, not ConEmu's
+/// `9;<n>;…` commands) or `777;notify;title;body` (urxvt).
+#[must_use]
+pub fn parse_note(body: &str) -> Option<Note> {
+    let clean = |t: &str| feroshell_platform::notification_text(t, 300);
+    if let Some(text) = body.strip_prefix("9;") {
+        let first = text.split(';').next().unwrap_or_default();
+        if !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let body = clean(text);
+        return (!body.is_empty()).then_some(Note { title: None, body });
+    }
+    let rest = body.strip_prefix("777;notify;")?;
+    let (title, text) = rest.split_once(';').unwrap_or((rest, ""));
+    let (title, body) = (clean(title), clean(text));
+    if title.is_empty() && body.is_empty() {
+        return None;
+    }
+    Some(Note {
+        title: (!title.is_empty()).then_some(title),
+        body,
     })
 }
 
@@ -253,6 +291,11 @@ pub fn start_in(dir: &str) -> Option<String> {
 }
 
 impl Scanner {
+    /// The notifications asked for since the last call.
+    pub fn take_notes(&mut self) -> Vec<Note> {
+        std::mem::take(&mut self.notes)
+    }
+
     /// The shell's working directory: as it reported it (OSC 7), or else
     /// as last read from its prompt ([`Scanner::see_line`]).
     #[must_use]
@@ -351,6 +394,14 @@ impl Scanner {
     /// Act on the OSC just ended; what to put in after it.
     fn mark(&mut self) -> Option<Vec<u8>> {
         if self.overflow {
+            return None;
+        }
+        if self.body.starts_with(b"9;") || self.body.starts_with(b"777;") {
+            if let Some(n) = std::str::from_utf8(&self.body).ok().and_then(parse_note)
+                && self.notes.len() < MAX_NOTES
+            {
+                self.notes.push(n);
+            }
             return None;
         }
         if let Some(url) = self.body.strip_prefix(b"7;") {
@@ -641,6 +692,36 @@ mod tests {
         s.scan(b"\x1b]7;file://web1/srv\x07");
         s.see_line("me@web1:/etc$ ");
         assert_eq!(s.cwd().map(|c| c.path.as_str()), Some("/srv"));
+    }
+
+    #[test]
+    fn reads_notifications() {
+        let mut s = Scanner::default();
+        s.scan(b"\x1b]9;Build done\x07\x1b]777;notify;make;all ");
+        s.scan(b"targets built\x1b\\\x1b]9;4;1;50\x07\x1b]9;\x07");
+        assert_eq!(
+            s.take_notes(),
+            [
+                Note {
+                    title: None,
+                    body: "Build done".into()
+                },
+                Note {
+                    title: Some("make".into()),
+                    body: "all targets built".into()
+                }
+            ]
+        );
+        assert!(s.take_notes().is_empty());
+        // A flood is cut off.
+        for _ in 0..20 {
+            s.scan(b"\x1b]9;x\x07");
+        }
+        assert_eq!(s.take_notes().len(), MAX_NOTES);
+        assert_eq!(
+            parse_note("777;notify;t\u{1b}x;b").map(|n| n.title),
+            Some(Some("t x".into()))
+        );
     }
 
     #[test]

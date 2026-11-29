@@ -36,6 +36,11 @@ pub struct Settings {
     pub copy_on_select: bool,
     /// Let servers set the tab and window title (sanitised).
     pub allow_title_change: bool,
+    /// A desktop notification when a program asks for one (OSC 9, OSC 777)
+    /// and its tab is not in view.
+    pub desktop_notifications: bool,
+    /// The bell raises a desktop notification too.
+    pub bell_notifies: bool,
     /// Let servers write to the clipboard (OSC 52). Off by default: a server
     /// could plant a command for you to paste.
     pub allow_clipboard_write: bool,
@@ -89,6 +94,8 @@ impl Default for Settings {
             scrollback_lines: 10_000,
             copy_on_select: false,
             allow_title_change: true,
+            desktop_notifications: true,
+            bell_notifies: false,
             allow_clipboard_write: false,
             confirm_close: true,
             offer_keychain: true,

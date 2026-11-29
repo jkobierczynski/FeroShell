@@ -362,6 +362,32 @@ them under a key the server never sees. Without the marks these commands
 say so and do nothing else. In tmux (control mode) they work when tmux
 passes the marks on.
 
+## Notifications
+
+A program can ask for attention: the bell, or a notification with
+OSC 9 (`printf '\e]9;Backup finished\a'`) or OSC 777
+(`printf '\e]777;notify;make;all targets built\a'`), as many build tools
+and shell plugins send.
+
+- A notification is shown as a message in the window. If its tab is not
+  in view, the tab gets a flag (the text on hover) and its title turns
+  amber until you look at it.
+- If the tab is not in view or the window is in the background, a
+  **desktop notification** goes out too (Settings › *Desktop
+  notifications from programs*, on by default), at most one per tab every
+  3 seconds. The bell can do the same (*The bell raises a desktop
+  notification too*, off by default). *Test notification* sends one.
+- With the window in the background, its taskbar entry also asks for
+  attention.
+
+The desktop notification uses the system's own tool, so nothing extra is
+built in: `notify-send` on Linux (package `libnotify-bin` or `libnotify`;
+without it only the in-app marks appear), `osascript` on macOS (the
+notification shows as from Script Editor) and Windows PowerShell on
+Windows (a toast shown as from PowerShell). The texts are passed as
+arguments or environment variables, never through a shell, with control
+characters removed and cut to 80/300 characters.
+
 ## Logs and recordings
 
 **Logging.** Session › Start logging (Ctrl+Shift+L) writes what the
