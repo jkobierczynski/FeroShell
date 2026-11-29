@@ -231,8 +231,7 @@ the page row at the top of the side pane, as before.
 **Logging.** Session › Start logging (Ctrl+Shift+L) writes what the
 terminal shows to a file in the log folder, one new file each time,
 named after the session and the time (`web-01_2026-11-29_101500.log`).
-A red **LOG** mark in the status line, the tab and the pane's title strip
-shows it is on; click the mark in the status line to stop. A saved
+A red **LOG** mark in the status line and the tab shows it is on; click the mark in the status line to stop. A saved
 session can log itself from the moment it connects (session editor ›
 Advanced › Log this session), and Settings › Logging › Log every session
 does it for all of them. One log goes on through automatic reconnects,
@@ -297,32 +296,30 @@ in a grid. Click a pane or use Ctrl+Shift+arrows to move between panes,
 drag the single-line dividers to resize (the grab area reaches a few
 points into the panes on both sides; the pointer turns into a resize
 arrow and the line lights up), and close a
-pane with its × or Ctrl+Shift+W.
+pane with Ctrl+Shift+W or *Close pane* in its right-click menu. Panes have
+no title strips: the focused pane of a split has a thin outline.
 
-To move a pane, drag its title strip: onto the edge of another pane to
-put it on that side, onto the middle of one to swap the two, onto another
-tab in the tab bar to move it into that tab, or onto an empty part of the
-tab bar to give it a tab of its own; Escape cancels. A tab's entry in the
-tab bar can be dragged the same way, to bring all its panes into another
-tab. The same moves are in the right-click menus: a pane's title strip has
-*Move to new tab* and *Move to tab*, a tab has *Move into tab* and *Split
-into separate tabs*. A moved pane keeps its connection.
+To move a pane, right-click it: *Move to new tab* gives it a tab of its
+own, *Move to tab* puts it into another tab. A tab in the tab bar can be
+dragged onto another tab to bring all its panes there (Escape cancels),
+and its right-click menu has *Move into tab* and *Split into separate
+tabs*. A moved pane keeps its connection.
 Each pane reconnects, transfers files and forwards ports on its own; the
 side pane's Files and Forwards pages follow the focused pane.
 
 Each terminal has its own font size: Ctrl+mouse wheel (Cmd+wheel on
 macOS) over a pane changes that pane, Ctrl+Shift+Plus / Minus change the
 pane (or single-pane tab) you are typing in, Ctrl+Shift+0 puts it back to
-the default from the settings. A pane with its own size shows it in its
-title strip (click it to reset); a split starts at the size of the pane
+the default from the settings. In a split, a pane's right-click menu
+also has *Larger font*, *Smaller font* and *Default font size*; a split starts at the size of the pane
 it came from. **View › Use this font size everywhere** makes the current
 size the default for all terminals.
 
 **Broadcast input** (Ctrl+Shift+I, or **Session › Broadcast input**) types
 what you type into every pane of the tab, or with *All terminals in all
 tabs* into every open terminal. A red banner says how many terminals
-receive it, and receiving panes have a red title strip. Click *receiving* in a
-pane's title strip to leave that pane out. Keys such as the arrows are sent
+receive it, and receiving panes have a red outline. Untick *Receive
+broadcast input* in a pane's right-click menu to leave that pane out. Keys such as the arrows are sent
 the way each terminal expects (a shell and `vim` next to each other both
 work); mouse clicks and scrolling stay in the pane you are in. Passwords
 typed while broadcasting go to every receiving terminal, too.
