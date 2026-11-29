@@ -310,7 +310,13 @@ bindings already in the tree) will be listed in the PR for approval.
 - Agent forwarding with a confirmation per signature. M (fero-core)
 - X11 forwarding (off by default). M
 - Host certificates (`@cert-authority`), `UpdateHostKeys`, SSHFP checks. M (fero-core)
-- FIDO2 security keys (`sk-` keys) from files and through the agent. L (brief §5 asks for it; needs a cross-platform FIDO path, see open questions)
+- FIDO2 security keys (`sk-ecdsa` and `sk-ed25519` key files, and through the agent). L. Decided 2026-11-29: a pure-Rust path, no libfido2 (C):
+  - A small CTAP2 client of our own: CTAPHID framing, the few CBOR messages SSH needs (getAssertion with the `ssh:` relying party and the challenge hash OpenSSH uses), and PIN protocol 2 for keys with a PIN, built on crates already in the tree (`p256`, `aes`, `cbc`, `hmac`, `sha2`). Fuzz-tested parsers for what the key sends.
+  - Device access: Linux `/dev/hidraw*` (std file I/O; the user needs the usual udev rule, which the docs give), macOS IOKit HID (small FFI, `unsafe` justified in code and PR), Windows through `webauthn.dll` (Windows only lets administrators talk HID to security keys, so the Windows path uses the system API, which also gives Windows Hello).
+  - Why not an existing crate: `ctap-hid-fido2` needs hidapi (C), Mozilla's `authenticator` needs NSS or OpenSSL for PINs.
+  - Lives in the UI process (never the sandboxed worker): the worker asks to sign, the UI touches the key.
+  - fero-core: a signer for `sk-` keys through the existing secrets/signer traits (additive).
+  - Making new `sk-` keys (like `ssh-keygen -t ed25519-sk`) comes with it.
 - Per-session older algorithms ("legacy" switch with no SHA-1, CBC or DSA). S
 
 **Phase 17: files**
@@ -352,8 +358,8 @@ bindings already in the tree) will be listed in the PR for approval.
 
 ### 11.5 Open questions for Jurgen
 1. Order of phases 14 to 21: is this the right priority?
-2. FIDO2 keys: acceptable to use a crate such as `ctap-hid-fido2` (pure Rust, HID) plus the platform APIs where they exist, or wait?
 
 ### 11.6 Decisions
 - 2026-11-29: the network side goes into a sandboxed worker process on all three platforms (phase 13, right after phase 12).
 - 2026-11-29: themes port FeroSSH's palette values (phase 14).
+- 2026-11-29: FIDO2 keys through a pure-Rust CTAP2 client of our own (phase 16), `webauthn.dll` on Windows.
