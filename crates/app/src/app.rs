@@ -312,6 +312,9 @@ enum ShellCmd {
 
 enum Action {
     Shell(ShellCmd),
+    /// The active terminal's session again in a new tab, in the folder its
+    /// shell is in.
+    DuplicateTab,
     /// Open a link from a terminal (checked again here).
     OpenLink(crate::render::Link),
     /// Open it without asking (after the confirmation).
@@ -844,6 +847,7 @@ impl App {
             reattach_tmux: None,
             extra_forwards: Vec::new(),
             mark_reconnect: false,
+            start_dir: None,
             log: SessionLog::default(),
         }
     }
@@ -853,10 +857,13 @@ impl App {
         ctx: &egui::Context,
         profile: Profile,
         reuse: Option<&SessionHandle>,
+        start_dir: Option<String>,
     ) -> SessionHandle {
         let wake_ctx = ctx.clone();
         let (cols, rows) = reuse.map_or((80, 24), SessionHandle::size);
         let mut config = self.session_config(profile);
+        // A reconnect starts in the folder the shell was in.
+        config.start_dir = start_dir.or_else(|| reuse.and_then(|r| r.cwd(None)).map(|c| c.path));
         // A tmux session attached by hand is reattached the same way; one
         // from the profile is reattached by the profile's own command.
         if config.profile.tmux_session.trim().is_empty() {
@@ -913,6 +920,11 @@ impl App {
                 }
                 self.open_tab(ctx, profile);
                 if files {
+                    if let (Some(path), Some(t)) =
+                        (crate::links::sftp_path(url), self.tabs.get(self.active))
+                    {
+                        self.files.open_at(t.id, path);
+                    }
                     self.actions.push(Action::ShowFiles);
                 }
             }
@@ -973,8 +985,14 @@ impl App {
         }
     }
 
-    fn new_terminal(&mut self, ctx: &egui::Context, profile: Profile, group: Option<u64>) -> Tab {
-        let session = self.start_session(ctx, profile.clone(), None);
+    fn new_terminal(
+        &mut self,
+        ctx: &egui::Context,
+        profile: Profile,
+        group: Option<u64>,
+        start_dir: Option<String>,
+    ) -> Tab {
+        let session = self.start_session(ctx, profile.clone(), None, start_dir);
         if profile.log_session || self.settings.settings.log_all_sessions {
             self.start_log(&session, &profile.name);
         }
@@ -1000,7 +1018,12 @@ impl App {
     }
 
     fn open_tab(&mut self, ctx: &egui::Context, profile: Profile) {
-        let tab = self.new_terminal(ctx, profile, None);
+        self.open_tab_in(ctx, profile, None);
+    }
+
+    /// Open `profile` in a new tab, its shell in `start_dir` if given.
+    fn open_tab_in(&mut self, ctx: &egui::Context, profile: Profile, start_dir: Option<String>) {
+        let tab = self.new_terminal(ctx, profile, None, start_dir);
         self.layouts.insert(tab.group, Layout::single(tab.id));
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -1008,9 +1031,15 @@ impl App {
 
     /// Open `profile` next to the focused terminal of the active tab (a
     /// new tab if there is none).
-    fn split(&mut self, ctx: &egui::Context, profile: Profile, dir: Dir) {
+    fn split(
+        &mut self,
+        ctx: &egui::Context,
+        profile: Profile,
+        dir: Dir,
+        start_dir: Option<String>,
+    ) {
         let Some(cur) = self.tabs.get(self.active) else {
-            self.open_tab(ctx, profile);
+            self.open_tab_in(ctx, profile, start_dir);
             return;
         };
         let (target, group) = (cur.id, cur.group);
@@ -1023,7 +1052,7 @@ impl App {
             return;
         }
         let (size, theme) = (cur.font_size, cur.theme.clone());
-        let mut tab = self.new_terminal(ctx, profile, Some(group));
+        let mut tab = self.new_terminal(ctx, profile, Some(group), start_dir);
         // A split starts at the size and theme of the pane it was split from.
         tab.font_size = size;
         tab.theme = theme;
@@ -1459,6 +1488,10 @@ impl App {
             }
             Command::ShowLogs => Action::ShowLogs,
             Command::OpenLogFolder => Action::OpenLogFolder,
+            Command::DuplicateTab => {
+                tab?;
+                Action::DuplicateTab
+            }
             Command::SplitRight => {
                 tab?;
                 Action::Split(Split::Right)
@@ -1691,8 +1724,15 @@ impl App {
                         Action::OpenLogFolder,
                     );
                 });
+                ui.separator();
+                act(
+                    ui,
+                    "Duplicate tab",
+                    k(Command::DuplicateTab),
+                    has_tab,
+                    Action::DuplicateTab,
+                );
                 if !in_tmux {
-                    ui.separator();
                     act(
                         ui,
                         "Split right",
@@ -3252,13 +3292,13 @@ impl App {
                     }
                 }
                 Action::ConnectSplit(p) => {
-                    self.split(ctx, p, Dir::Right);
+                    self.split(ctx, p, Dir::Right, None);
                 }
                 Action::ConnectGroup(list) => {
                     let mut group = None;
                     let mut ids = Vec::new();
                     for p in list.into_iter().take(MAX_PANES) {
-                        let t = self.new_terminal(ctx, p, group);
+                        let t = self.new_terminal(ctx, p, group, None);
                         group = Some(t.group);
                         ids.push(t.id);
                         self.tabs.push(t);
@@ -3321,7 +3361,8 @@ impl App {
                             profile = h.profile;
                             self.tabs[i].profile = profile.clone();
                         }
-                        let session = self.start_session(ctx, profile, Some(&self.tabs[i].session));
+                        let session =
+                            self.start_session(ctx, profile, Some(&self.tabs[i].session), None);
                         let tab = &mut self.tabs[i];
                         tab.session = session;
                         tab.generation += 1;
@@ -3361,6 +3402,18 @@ impl App {
                         match t.tmux_focus() {
                             Some((_, p)) => t.tmux.view_mut(p).request_paste(ctx),
                             None => t.view.request_paste(ctx),
+                        }
+                    }
+                }
+                Action::DuplicateTab => {
+                    if let Some(t) = self.tabs.get(self.active) {
+                        if t.playback.is_some() {
+                            self.toast("A recording being played cannot be duplicated");
+                        } else {
+                            let profile = t.profile.clone();
+                            let pane = t.tmux_focus().map(|(_, p)| p);
+                            let cwd = t.session.cwd(pane).map(|c| c.path);
+                            self.open_tab_in(ctx, profile, cwd);
                         }
                     }
                 }
@@ -3432,13 +3485,15 @@ impl App {
                         } else if let Some((_, p)) = t.tmux_focus() {
                             t.session.tmux_command(TmuxCmd::Split(p, dir));
                         } else {
-                            // The same session again, beside or below.
+                            // The same session again, beside or below, in
+                            // the folder the shell is in.
                             let profile = t.profile.clone();
+                            let cwd = t.session.cwd(None).map(|c| c.path);
                             let d = match dir {
                                 Split::Right => Dir::Right,
                                 Split::Down => Dir::Down,
                             };
-                            self.split(ctx, profile, d);
+                            self.split(ctx, profile, d, cwd);
                         }
                     }
                 }
@@ -3869,6 +3924,10 @@ impl eframe::App for App {
                             id: t.id,
                             session: &t.session,
                             name: &t.profile.name,
+                            cwd: t
+                                .session
+                                .cwd(t.tmux_focus().map(|(_, p)| p))
+                                .map(|c| c.path),
                         });
                         let dir = self.settings.settings.download_dir();
                         file_toasts = self.files.show(ui, self.runtime.handle(), tab, &dir).toasts;

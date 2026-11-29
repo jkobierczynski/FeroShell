@@ -85,6 +85,26 @@ pub fn classify(url: &str) -> Result<Target, String> {
     }
 }
 
+/// The folder in an `sftp://host/path` link, for the file browser: an
+/// absolute path, or one relative to the home folder for `/~/path`
+/// (`.` for the home folder itself). `None` without a path.
+#[must_use]
+pub fn sftp_path(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let path = &rest[rest.find('/')?..];
+    let path = percent_decode(path)?;
+    if path.chars().any(char::is_control) {
+        return None;
+    }
+    Some(match path.strip_prefix("/~") {
+        Some("" | "/") => ".".to_owned(),
+        Some(home) if home.starts_with('/') => home[1..].to_owned(),
+        _ if path == "/" => return None,
+        _ => path,
+    })
+}
+
 /// `[user[;params]@]host[:port]` of an ssh/sftp URL (RFC draft
 /// `draft-ietf-secsh-scp-sftp-ssh-uri`), percent-decoding the user.
 fn destination(authority: &str) -> Result<Destination, String> {
@@ -148,7 +168,7 @@ fn destination(authority: &str) -> Result<Destination, String> {
     })
 }
 
-fn percent_decode(s: &str) -> Option<String> {
+pub fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -315,5 +335,19 @@ mod tests {
             assert!(classify(bad).is_err(), "{bad}");
         }
         assert!(classify(&format!("https://a.b/{}", "x".repeat(MAX_LEN))).is_err());
+    }
+
+    #[test]
+    fn sftp_link_folder() {
+        assert_eq!(sftp_path("sftp://h/var/log").as_deref(), Some("/var/log"));
+        assert_eq!(
+            sftp_path("sftp://u@h:22/my%20dir?x").as_deref(),
+            Some("/my dir")
+        );
+        assert_eq!(sftp_path("sftp://h/~/src").as_deref(), Some("src"));
+        assert_eq!(sftp_path("sftp://h/~").as_deref(), Some("."));
+        assert_eq!(sftp_path("sftp://h/"), None);
+        assert_eq!(sftp_path("sftp://h"), None);
+        assert_eq!(sftp_path("sftp://h/a%0ab"), None);
     }
 }

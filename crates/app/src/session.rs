@@ -79,6 +79,9 @@ pub struct SessionConfig {
     pub extra_forwards: Vec<Forward>,
     /// Write "--- reconnecting ---" into a reused terminal.
     pub mark_reconnect: bool,
+    /// Start the shell in this folder (the one another terminal on the
+    /// host reported with OSC 7), instead of the home folder.
+    pub start_dir: Option<String>,
     /// The terminal's log (shared with the sessions before and after a
     /// reconnect, so one log covers them all).
     pub log: SessionLog,
@@ -760,6 +763,35 @@ impl SessionHandle {
         lock(&self.shared.tmux_session).clone()
     }
 
+    /// The shell's working directory, as it last reported it (OSC 7); for
+    /// a tmux pane when `pane` is given.
+    #[must_use]
+    pub fn cwd(&self, pane: Option<PaneId>) -> Option<crate::shell::Cwd> {
+        // A shell that does not report it: its prompt on the cursor's line.
+        let terminal = match pane {
+            Some(p) => lock(&self.shared.panes).get(&p).cloned(),
+            None => Some(self.terminal.clone()),
+        };
+        let line = terminal.map(|t| {
+            let t = lock(&t);
+            let row = i32::try_from(t.cursor().0).unwrap_or(0);
+            crate::selection::Selection {
+                anchor: crate::selection::GridPoint { line: row, col: 0 },
+                head: crate::selection::GridPoint {
+                    line: row,
+                    col: t.cols().saturating_sub(1),
+                },
+            }
+            .text(&t)
+        });
+        let mut scanners = lock(&self.shared.scanners);
+        let s = scanners.entry(pane).or_default();
+        if let Some(line) = line {
+            s.see_line(&line);
+        }
+        s.cwd().cloned()
+    }
+
     /// A tmux pane, for drawing and typing.
     #[must_use]
     pub fn tmux_pane(&self, pane: PaneId) -> Option<PaneIo> {
@@ -1068,9 +1100,15 @@ async fn run(
     };
     let pty = PtyRequest::new(u32::from(cols), u32::from(rows));
     let tmux_profile = cfg.profile.tmux_command();
-    let channel = match &tmux_profile {
-        Some(command) => session.open_exec(command, Some(&pty)).await,
-        None => session.open_shell(&pty).await,
+    // A new terminal on a host already open starts where that one is.
+    let start = cfg
+        .start_dir
+        .as_deref()
+        .filter(|_| cfg.reattach_tmux.is_none())
+        .and_then(crate::shell::start_in);
+    let channel = match (&tmux_profile, &start) {
+        (Some(command), _) | (None, Some(command)) => session.open_exec(command, Some(&pty)).await,
+        (None, None) => session.open_shell(&pty).await,
     }
     .map_err(other)?;
     let summary = {
