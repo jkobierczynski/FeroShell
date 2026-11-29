@@ -313,6 +313,16 @@ async fn diagnose_windows_sandbox() {
         ),
         ("all", all),
     ];
+    let mut sets: Vec<(String, Diag)> = sets.iter().map(|(n, d)| ((*n).to_owned(), *d)).collect();
+    for b in [12u32, 16, 20, 24, 28, 32, 36, 44, 48, 52, 56, 60] {
+        sets.push((
+            format!("all, mitigation bit {b} only"),
+            Diag {
+                mitigations: 1u64 << b,
+                ..all
+            },
+        ));
+    }
     let mut report = String::new();
     for (name, d) in sets {
         match feroshell_appcontainer::spawn_with(exe, &["--check-sandbox"], d).await {
