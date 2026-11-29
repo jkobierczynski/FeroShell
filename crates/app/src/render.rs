@@ -143,6 +143,8 @@ pub struct Frame {
     pub cursor_text: Rgb,
     /// The links on screen.
     pub links: Vec<Link>,
+    /// Prompts on screen (shell integration): row and prompt number.
+    pub prompts: Vec<(usize, u64)>,
 }
 
 /// A link on screen: an OSC 8 hyperlink or a URL in the text.
@@ -201,6 +203,8 @@ pub fn snapshot(
     // the cells with an OSC 8 hyperlink.
     let mut chars: Vec<Vec<(usize, char)>> = vec![Vec::new(); rows];
     let mut hyper: Vec<Vec<(usize, Hyperlink)>> = vec![Vec::new(); rows];
+    // Shell integration: the first row of each prompt on screen.
+    let mut prompts: Vec<(usize, u64)> = Vec::new();
 
     for indexed in content.display_iter {
         let cell = indexed.cell;
@@ -220,7 +224,15 @@ pub fn snapshot(
         let col = point.column.0;
         chars[row].push((col, if cell.c == '\0' { ' ' } else { cell.c }));
         if let Some(h) = cell.hyperlink() {
-            hyper[row].push((col, h));
+            if crate::shell::is_mark(h.uri()) {
+                if let Some(id) = crate::shell::mark_id(h.uri())
+                    && prompts.last().is_none_or(|(_, last)| *last != id)
+                {
+                    prompts.push((row, id));
+                }
+            } else {
+                hyper[row].push((col, h));
+            }
         }
         let flags = cell.flags;
         let mut fg_color = cell.fg;
@@ -324,6 +336,7 @@ pub fn snapshot(
         rows,
         lines,
         links,
+        prompts,
         cursor,
         display_offset: offset,
         history: terminal.history_size(),

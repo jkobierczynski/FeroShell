@@ -426,6 +426,8 @@ struct Shared {
     log: SessionLog,
     /// This session's number, for [`Logs::owner`].
     serial: u64,
+    /// Shell integration marks of the shell (`None`) and each tmux pane.
+    scanners: Mutex<HashMap<Option<PaneId>, crate::shell::Scanner>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -459,6 +461,7 @@ impl Shared {
             extra_forwards,
             log,
             serial: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            scanners: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1116,7 +1119,7 @@ async fn run(
                     for seg in demux.feed(&d) {
                         match seg {
                             Segment::Terminal(bytes) => {
-                                let responses = feed_terminal(terminal, shared, &bytes, false);
+                                let responses = feed_terminal(terminal, shared, &bytes, None);
                                 if !responses.is_empty() && ctl.is_none() {
                                     writer.write(&responses).await.map_err(|e| broken(&session, e))?;
                                 }
@@ -1367,10 +1370,18 @@ async fn player(
     }
 }
 
-fn feed_terminal(terminal: &Mutex<Terminal>, shared: &Shared, bytes: &[u8], pane: bool) -> Vec<u8> {
+fn feed_terminal(
+    terminal: &Mutex<Terminal>,
+    shared: &Shared,
+    bytes: &[u8],
+    pane_id: Option<PaneId>,
+) -> Vec<u8> {
+    let pane = pane_id.is_some();
     let (responses, events) = {
         let mut t = lock(terminal);
-        t.advance(bytes);
+        let mut scanners = lock(&shared.scanners);
+        crate::shell::feed(&mut t, scanners.entry(pane_id).or_default(), bytes);
+        drop(scanners);
         (t.take_responses(), t.take_events())
     };
     // The shell's output; tmux windows (panes) are not logged.
@@ -1556,14 +1567,15 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
                 })
                 .unwrap_or((80, 24));
             let t = new_term(size.0, size.1);
-            let responses = feed_terminal(&t, shared, &data, true);
+            lock(&shared.scanners).remove(&Some(pane));
+            let responses = feed_terminal(&t, shared, &data, Some(pane));
             drop(responses); // answers to old queries are stale
             lock(&shared.panes).insert(pane, t);
         }
         E::PaneOutput { pane, data } => {
             let t = lock(&shared.panes).get(&pane).cloned();
             if let Some(t) = t {
-                let responses = feed_terminal(&t, shared, &data, true);
+                let responses = feed_terminal(&t, shared, &data, Some(pane));
                 if !responses.is_empty() {
                     c.send_keys(pane, &responses);
                 }

@@ -301,6 +301,45 @@ right-click menu has *Open link* and *Copy link*.
 A URL is found within one screen line: one that wraps onto the next line
 is cut at the line's end.
 
+## Shell integration
+
+A shell that marks its prompts and commands (OSC 133) lets FeroShell
+find each command in the scrollback:
+
+- **View › Previous command / Next command** (Ctrl+Shift+PageUp /
+  PageDown, Cmd+PageUp / PageDown on macOS) scroll to the prompt before or
+  after the top of the view, and outline it for a moment. Past the last
+  one, the view goes back to the live screen.
+- **Edit › Select command output** selects the output of the command you
+  last jumped to (or else the last one that finished), ready to copy.
+- **Edit › Copy last command's output** copies the output of the last
+  finished command straight to the clipboard.
+- A command that **failed** gets a red bar beside its prompt; the pointer
+  on the bar shows its exit code.
+
+fish 4 marks its prompts by itself. For bash (4.4 or later), add to
+`~/.bashrc` on the server:
+
+```bash
+PS0=$'\e]133;C\a'
+PROMPT_COMMAND='printf "\e]133;D;%s\a\e]133;A\a" "$?"'"${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+PS1="$PS1"'\[\e]133;B\a\]'
+```
+
+and for zsh, to `~/.zshrc`:
+
+```zsh
+precmd() { local ret=$?; printf '\e]133;D;%s\a\e]133;A\a' $ret }
+preexec() { printf '\e]133;C\a' }
+PS1="$PS1"$'%{\e]133;B\a%}'
+```
+
+The marks are kept with the lines they belong to, so they scroll and are
+dropped with the scrollback. A program cannot fake one: FeroShell stores
+them under a key the server never sees. Without the marks these commands
+say so and do nothing else. In tmux (control mode) they work when tmux
+passes the marks on.
+
 ## Logs and recordings
 
 **Logging.** Session › Start logging (Ctrl+Shift+L) writes what the

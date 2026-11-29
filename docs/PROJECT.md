@@ -382,6 +382,7 @@ none for macOS; cargo-fuzz (libFuzzer, needs C++) only in its CI job.
 - Colour themes (decided 2026-11-29: port FeroSSH's palette values): its 42 built-in themes (dark, light, classics), each a few dozen bytes of published palette colours (MIT, Tokyo Night Apache-2.0, credited in NOTICE), 4.5:1 contrast checked by a test; Production and Staging warning themes; custom theme files; theme per saved session and rules by host pattern or tag, with an optional tint. M
 - **14b done (branch `hermes/phase14b-links`):** OSC 8 and plain URLs, tooltip with the real target, Ctrl+click and context menu, confirmation when an OSC 8 link's text differs from its target, ssh:// and sftp:// open a tab, other schemes refused. Not yet: the sftp:// path, URLs wrapped across lines.
 - Clickable links: OSC 8 and plain URLs, Ctrl+click after showing the real target; `ssh://` and `sftp://` open a tab. S
+- **14c done (CI run 46298775678 green; branch `hermes/phase14c-shell-integration`):** OSC 133 marks kept in the grid (private OSC 8 addresses with a per-process key), previous/next command (Ctrl+Shift+PageUp/PageDown), select command output, copy last command's output, red bar with exit code for failed commands; bash/zsh snippets in install.md.
 - Shell integration (OSC 133): jump between commands, select or copy a command's output, mark failed commands. M
 - OSC 7 working directory: new tabs, splits and the SFTP browser follow `cd`. S
 - Notifications: bell and OSC 9/777 mark the tab and optionally raise a desktop notification. S
