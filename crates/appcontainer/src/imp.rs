@@ -443,13 +443,6 @@ pub async fn spawn(exe: &Path, args: &[&str]) -> io::Result<Contained> {
 /// [`spawn`] with other mitigation flags (diagnosis only).
 #[doc(hidden)]
 pub async fn spawn_with(exe: &Path, args: &[&str], mitigations: u64) -> io::Result<Contained> {
-    let sid = container_sid()?;
-    static GRANTED: OnceLock<()> = OnceLock::new();
-    if GRANTED.get().is_none() {
-        // Not fatal: the program may already be open to app packages.
-        let _ = grant_exe(exe, &sid);
-        let _ = GRANTED.set(());
-    }
     // One worker start at a time: its pipe ends are inheritable until it
     // has them, and must not end up in another worker.
     static SPAWNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -460,6 +453,30 @@ pub async fn spawn_with(exe: &Path, args: &[&str], mitigations: u64) -> io::Resu
     // connected before it can be used.
     stdin.connect().await?;
     stdout.connect().await?;
+    // No raw pointers may live across an await (the future must be Send),
+    // so the rest happens in one synchronous step.
+    let process = create(exe, args, mitigations, child_in, child_out)?;
+    Ok(Contained {
+        stdin,
+        stdout,
+        process,
+    })
+}
+
+fn create(
+    exe: &Path,
+    args: &[&str],
+    mitigations: u64,
+    child_in: OwnedHandle,
+    child_out: OwnedHandle,
+) -> io::Result<Process> {
+    let sid = container_sid()?;
+    static GRANTED: OnceLock<()> = OnceLock::new();
+    if GRANTED.get().is_none() {
+        // Not fatal: the program may already be open to app packages.
+        let _ = grant_exe(exe, &sid);
+        let _ = GRANTED.set(());
+    }
     let child_err = inheritable_stderr();
 
     let caps = SECURITY_CAPABILITIES {
@@ -561,14 +578,10 @@ pub async fn spawn_with(exe: &Path, args: &[&str], mitigations: u64) -> io::Resu
         unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
         return Err(e);
     }
-    Ok(Contained {
-        stdin,
-        stdout,
-        process: Process {
-            process,
-            job,
-            id: pi.dwProcessId,
-        },
+    Ok(Process {
+        process,
+        job,
+        id: pi.dwProcessId,
     })
 }
 
@@ -674,4 +687,13 @@ pub fn in_app_container() -> io::Result<(bool, Option<u32>)> {
 pub fn attach_parent_console() -> bool {
     // SAFETY: no pointers; fails harmlessly without a parent console.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) != 0 }
+}
+
+/// The window awaits these on a multi-threaded runtime, so they must be
+/// `Send` (checked when this crate is built, not first in the window).
+#[allow(dead_code)]
+fn _futures_are_send(exe: &'static Path, p: &'static Process) {
+    fn send<T: Send>(_: T) {}
+    send(spawn(exe, &[]));
+    send(p.wait());
 }
