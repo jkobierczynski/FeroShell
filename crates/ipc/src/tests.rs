@@ -76,7 +76,22 @@ pub(crate) fn samples() -> Vec<Message> {
                 pixel_height: 600,
             },
         },
-        Message::Ready,
+        Message::Ready {
+            sandbox: Sandbox::On {
+                detail: "seccomp, Landlock ABI 6".into(),
+            },
+        },
+        Message::Ready {
+            sandbox: Sandbox::Failed {
+                reason: "no seccomp".into(),
+            },
+        },
+        Message::Ready {
+            sandbox: Sandbox::Off,
+        },
+        Message::Ready {
+            sandbox: Sandbox::Unsupported,
+        },
         Message::OpenTransport {
             req: 1,
             chan: WORKER_IDS,
@@ -261,7 +276,7 @@ fn every_message_has_one_sender() {
         let worker = m.sent_by(Side::Worker);
         assert!(window || worker, "{m:?}");
     }
-    assert!(!Message::Ready.sent_by(Side::Window));
+    assert!(!READY.sent_by(Side::Window));
     assert!(!Message::Disconnect { req: 1 }.sent_by(Side::Worker));
 }
 
@@ -282,7 +297,7 @@ fn truncated_and_padded_frames_are_refused() {
 #[test]
 fn bad_fields_are_refused() {
     // Wrong version.
-    let mut f = Message::Ready.encode().unwrap();
+    let mut f = READY.encode().unwrap();
     f[4] = PROTOCOL_VERSION + 1;
     assert!(Message::decode(&f[4..]).is_err());
     // Unknown tag.
@@ -353,4 +368,16 @@ fn secrets_do_not_print() {
         password: Secret::new("hunter2"),
     };
     assert!(!format!("{m:?}").contains("hunter2"));
+}
+
+const READY: Message = Message::Ready {
+    sandbox: Sandbox::Off,
+};
+
+#[test]
+fn unknown_sandbox_states_are_refused() {
+    let f = READY.encode().unwrap();
+    let mut body = f[4..].to_vec();
+    *body.last_mut().unwrap() = 4;
+    assert!(Message::decode(&body).is_err());
 }

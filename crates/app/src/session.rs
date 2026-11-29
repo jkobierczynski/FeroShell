@@ -1072,7 +1072,12 @@ async fn run(
     .map_err(other)?;
     let summary = {
         let n = session.negotiated();
-        format!("{} · {} · {}", n.kex, n.host_key, n.cipher)
+        let sandbox = match session.sandbox() {
+            feroshell_ipc::Sandbox::On { .. } => " · sandboxed",
+            feroshell_ipc::Sandbox::Off => " · no sandbox",
+            feroshell_ipc::Sandbox::Failed { .. } | feroshell_ipc::Sandbox::Unsupported => "",
+        };
+        format!("{} · {} · {}{sandbox}", n.kex, n.host_key, n.cipher)
     };
     shared.set_status(Status::Connected(summary));
     let mut forwarder = Forwarder::new(

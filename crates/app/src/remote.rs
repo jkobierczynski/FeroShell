@@ -33,7 +33,7 @@ use fero_core::ssh::{
 };
 use fero_core::traits::{AgentConnector, Connector, Storage, StorageKey};
 use feroshell_ipc::mux::{Inbound, Mux, MuxStream, StreamEvent, StreamSender};
-use feroshell_ipc::{ErrorInfo, IoKind, Message, Pty, Reply, Secret, SftpOp, Side};
+use feroshell_ipc::{ErrorInfo, IoKind, Message, Pty, Reply, Sandbox, Secret, SftpOp, Side};
 use feroshell_platform::{FileStorage, TcpConnector};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
@@ -43,6 +43,34 @@ use crate::agent::{self, KeySource};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Set by `--no-sandbox`: workers run unconfined.
+static NO_SANDBOX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--no-sandbox`: start workers without their sandbox from now on.
+pub fn disable_sandbox() {
+    NO_SANDBOX.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long a worker may take to start and confine itself.
+const WORKER_START: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `--check-sandbox`: run the worker's own check, its report going to our
+/// standard output. The exit code is the worker's.
+pub fn check_sandbox() -> std::process::ExitCode {
+    let path = worker_path();
+    match std::process::Command::new(&path)
+        .arg("--check-sandbox")
+        .status()
+    {
+        Ok(s) if s.success() => std::process::ExitCode::SUCCESS,
+        Ok(_) => std::process::ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("FeroShell: could not start {}: {e}", path.display());
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 /// Where the worker binary is: next to this program, or
@@ -227,6 +255,8 @@ pub struct Remote {
     user: String,
     allow_rsa_sha2: bool,
     negotiated: feroshell_ipc::Negotiated,
+    /// How the worker is confined.
+    sandbox: Sandbox,
     /// Killed when this is dropped.
     _child: tokio::process::Child,
     /// The previous hop, kept open while this connection runs through it.
@@ -541,6 +571,9 @@ impl Remote {
         host_keys: Arc<dyn HostKeyPolicy>,
     ) -> Result<Remote> {
         let mut cmd = tokio::process::Command::new(worker_path());
+        if NO_SANDBOX.load(std::sync::atomic::Ordering::Relaxed) {
+            cmd.arg("--no-sandbox");
+        }
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
@@ -557,7 +590,28 @@ impl Remote {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(Error::Worker("no pipe to the worker".into()));
         };
-        let (mux, inbound) = Mux::start(Side::Window, stdout, stdin);
+        let (mux, mut inbound) = Mux::start(Side::Window, stdout, stdin);
+        // Until the connection is made, any way out closes the pipe, so the
+        // worker ends even if it outlives `child` (started through a
+        // wrapper, say).
+        let mut pipe = ClosePipe(Some(mux.clone()));
+        // First the worker says it runs and how it is confined.
+        let sandbox = match tokio::time::timeout(WORKER_START, inbound.recv()).await {
+            Ok(Some(Inbound {
+                msg: Message::Ready { sandbox },
+                ..
+            })) => sandbox,
+            Ok(Some(_)) => return Err(Error::Worker("it did not start properly".into())),
+            Ok(None) => return Err(Error::Worker("it stopped while starting".into())),
+            Err(_) => return Err(Error::Worker("it did not start in time".into())),
+        };
+        if let Sandbox::Failed { reason } = &sandbox {
+            return Err(Error::Worker(format!(
+                "its sandbox could not be set up ({}). Start FeroShell with \
+                 --no-sandbox to connect without it.",
+                single_line(reason)
+            )));
+        }
         let via = match &transport {
             Transport::Via(v) => Some(v.clone()),
             Transport::Tcp => None,
@@ -604,12 +658,14 @@ impl Remote {
             },
             other => return Err(remote_err(other)),
         };
+        pipe.0 = None;
         Ok(Remote {
             mux,
             state,
             user: options.user.clone(),
             allow_rsa_sha2: options.algorithms.allow_rsa_sha2,
             negotiated,
+            sandbox,
             _child: child,
             via,
             next_id: std::sync::atomic::AtomicU32::new(1),
@@ -619,6 +675,12 @@ impl Remote {
     fn id(&self) -> u32 {
         self.next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How this connection's worker is confined.
+    #[must_use]
+    pub fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
     }
 
     /// The algorithms the key exchange picked.
@@ -847,6 +909,17 @@ impl Remote {
     /// The worker failed.
     pub async fn disconnect(&self) -> Result<()> {
         done(self.mux.request(|req| Message::Disconnect { req }).await)
+    }
+}
+
+/// Closes the pipe to a worker when dropped, unless disarmed.
+struct ClosePipe(Option<Mux>);
+
+impl Drop for ClosePipe {
+    fn drop(&mut self) {
+        if let Some(mux) = &self.0 {
+            mux.close();
+        }
     }
 }
 

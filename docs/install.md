@@ -75,9 +75,37 @@ transfers, forwards) and gets nothing it does not need:
   are read and written by the window.
 
 So a server that found a flaw in the SSH code would get a process that
-holds none of your keys or files. A later version also locks the worker
-into an operating system sandbox (seccomp and Landlock on Linux,
-`sandbox_init` on macOS, AppContainer on Windows).
+holds none of your keys or files.
+
+### Sandbox
+
+On Linux the worker also locks itself in as soon as it starts, so the
+operating system refuses anything beyond reading and writing its pipes to
+the window:
+
+- **seccomp:** a short list of allowed system calls. Opening files,
+  creating sockets, starting programs and creating new processes are all
+  refused.
+- **Landlock** (Linux 5.13 and later, if enabled): no access to any file,
+  no TCP, and from Linux 6.12 no signals to other processes. On older
+  kernels seccomp alone still blocks all of this.
+
+The status line of a connected tab ends in "sandboxed". To see what your
+system allows, run:
+
+```sh
+feroshell --check-sandbox
+```
+
+It tries to read a file, open sockets and start a program from inside the
+sandbox (all must be blocked) and checks that threads, timers and random
+numbers still work.
+
+If the sandbox cannot be set up (an unusual kernel, or a container that
+forbids seccomp), FeroShell refuses to connect and says why. Start it as
+`feroshell --no-sandbox` to connect anyway; the status line then says
+"no sandbox". macOS (`sandbox_init`) and Windows (AppContainer) get their
+sandbox in a later version.
 
 `feroshell-worker` must be next to `feroshell` (in macOS, inside
 `FeroShell.app/Contents/MacOS`). Packagers can point to it elsewhere with
