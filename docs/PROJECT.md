@@ -243,23 +243,24 @@ clients) are listed under *Not planned* with the reason.
 **Project**
 - CI on Linux, macOS and Windows (fmt, clippy, tests, audit, deny), release artifacts, Apache-2.0 with SPDX headers.
 
-### 11.2 In progress: phase 11, session logging
-Built on `hermes/session-log` (both repos), not yet merged:
+### 11.2 Phases 11 and 12
+
+**Phase 11, session logging (merged)**
 - Start/stop per terminal (Session menu, Ctrl+Shift+L, REC mark), "Log this session" per saved session, "Log every session".
 - Text logs (escape sequences removed, line edits applied, full-screen programs left out) or raw logs; optional timestamps; one log across reconnects; files 0600 in a 0700 folder.
+- Saving a terminal's scrollback after the fact; a SHA-256 hash chain next to each log and a chained index, with "Check a log"; asciicast v2 recordings and a player tab.
 
-Still to do for phase 11:
-- Save the scrollback of a terminal to a log after the fact ("turned on late").
-- Tamper evidence: a SHA-256 hash chain next to each log and a chained index, with a "Check a log" command.
-- Session recordings in asciicast v2 (`.cast`) and a player tab.
-- Docs and PR texts.
+**Phase 12, find and act (on `hermes/phase12-find-act`)**
+- Find in scrollback: Ctrl+Shift+F, a bar per terminal, older/newer (Enter, Shift+Enter, buttons), all matches highlighted and the current one marked, a count, smart case, a regex option with readable errors; it follows new output.
+- Command palette (Ctrl+Shift+K): every command that applies, saved sessions and `~/.ssh/config` hosts, fuzzy matching (letters in order, word starts and runs weigh more), the last 20 picks first, kept in the settings.
+- One key table (`keys.rs`) for every command: the menus, the palette, the shortcut help and the key bindings editor all read it, and key handling goes through it. The editor (Ctrl+Shift+J) adds, removes and resets keys, refuses keys that would stop typing and asks before taking keys terminal programs use; only changes are saved. Files (SFTP) moved from Ctrl+Shift+F to Ctrl+Shift+U.
 
 ### 11.3 Plan for what is missing
 
 Each phase ends with tests, docs and a PR, as before. Sizes are rough:
 S about a day, M a few days, L a week or more.
 
-**Phase 12: find and act (agreed)**
+**Phase 12: find and act (built, see 11.2)**
 - Find in scrollback (Ctrl+Shift+F), next/previous, highlight, regex option. M
 - Command palette: every menu action, saved session and ssh_config host, fuzzy matching, recent picks first. M
 - Key bindings editor (shortcuts shown everywhere from one table). M

@@ -68,6 +68,10 @@ pub struct TerminalView {
     /// Ctrl+Shift+V was pressed; the next `Event::Paste` is a real paste.
     paste_requested: bool,
     clicks: Option<(Instant, GridPoint, u8)>,
+    /// Find matches on screen, set by the find bar before drawing.
+    pub marks: Vec<crate::find::Hit>,
+    /// The find bar's current match.
+    pub current_mark: Option<crate::find::Hit>,
 }
 
 /// Cell size in points. The width is the font's exact advance (runs are laid
@@ -102,17 +106,6 @@ pub fn set_pointer_claimed(ctx: &egui::Context, claimed: bool) {
 
 fn pointer_claimed(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(claim_id()).unwrap_or(false))
-}
-
-/// The shortcut modifiers for app commands: Cmd on macOS, Ctrl+Shift
-/// elsewhere (plain Ctrl combinations belong to the shell).
-#[must_use]
-pub fn app_mods() -> Modifiers {
-    if cfg!(target_os = "macos") {
-        Modifiers::MAC_CMD
-    } else {
-        Modifiers::CTRL | Modifiers::SHIFT
-    }
 }
 
 impl TerminalView {
@@ -190,7 +183,11 @@ impl TerminalView {
             (f32::from(rows) * cell.y * ppp) as u32,
         );
         let focused = keyboard && ctx.input(|i| i.viewport().focused.unwrap_or(true));
-        let frame = snapshot(&session.terminal(), self.selection.as_ref(), focused);
+        let marks = crate::render::Marks {
+            hits: &self.marks,
+            current: self.current_mark,
+        };
+        let frame = snapshot(&session.terminal(), self.selection.as_ref(), focused, marks);
         paint(ui.painter(), &frame, area, cell, font);
 
         if keyboard {

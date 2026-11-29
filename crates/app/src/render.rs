@@ -13,6 +13,7 @@ use fero_core::term::alacritty_terminal::term::cell::Flags;
 use fero_core::term::alacritty_terminal::term::color::Colors;
 use fero_core::term::alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
+use crate::find::Hit;
 use crate::selection::{GridPoint, Selection};
 
 /// A colour.
@@ -175,9 +176,27 @@ pub struct Frame {
     pub background: Rgb,
 }
 
+/// Find matches to highlight: all of them, and the current one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Marks<'a> {
+    pub hits: &'a [Hit],
+    pub current: Option<Hit>,
+}
+
+/// The highlight of a find match (black on amber), and of the current
+/// one (black on orange).
+const MATCH_BG: Rgb = Rgb(0xd8, 0xb4, 0x4a);
+const CURRENT_BG: Rgb = Rgb(0xff, 0x7a, 0x1a);
+const MATCH_FG: Rgb = Rgb(0, 0, 0);
+
 /// Take a snapshot. `focused` selects a filled or hollow block cursor.
 #[must_use]
-pub fn snapshot(terminal: &Terminal, selection: Option<&Selection>, focused: bool) -> Frame {
+pub fn snapshot(
+    terminal: &Terminal,
+    selection: Option<&Selection>,
+    focused: bool,
+    marks: Marks<'_>,
+) -> Frame {
     let term = terminal.term();
     let content = term.renderable_content();
     let colors = content.colors;
@@ -229,6 +248,10 @@ pub fn snapshot(terminal: &Terminal, selection: Option<&Selection>, focused: boo
         });
         if selected {
             std::mem::swap(&mut fg, &mut bg);
+        } else if marks.current.is_some_and(|h| h.contains(point.line.0, col)) {
+            (fg, bg) = (MATCH_FG, CURRENT_BG);
+        } else if marks.hits.iter().any(|h| h.contains(point.line.0, col)) {
+            (fg, bg) = (MATCH_FG, MATCH_BG);
         }
         let style = Style {
             fg,
@@ -308,7 +331,7 @@ mod tests {
     fn groups_runs_and_resolves_colours() {
         let mut t = Terminal::new(20, 2, TerminalSettings::default());
         t.advance(b"ab\x1b[31mcd\x1b[38;2;1;2;3me\x1b[0m");
-        let f = snapshot(&t, None, true);
+        let f = snapshot(&t, None, true, Marks::default());
         let runs = &f.lines[0];
         assert_eq!(runs[0].text, "ab");
         assert_eq!(runs[0].style.fg, FOREGROUND);
@@ -323,7 +346,7 @@ mod tests {
     fn wide_chars_get_own_run() {
         let mut t = Terminal::new(10, 1, TerminalSettings::default());
         t.advance("a界b".as_bytes());
-        let runs = &snapshot(&t, None, true).lines[0];
+        let runs = &snapshot(&t, None, true, Marks::default()).lines[0];
         assert_eq!(runs[0].text, "a");
         assert_eq!(
             (runs[1].col, runs[1].cols, runs[1].text.as_str()),
