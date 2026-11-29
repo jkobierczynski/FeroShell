@@ -125,6 +125,8 @@ const REC: Color32 = Color32::from_rgb(0xe0, 0x50, 0x50);
 const DIVIDER_GAP: f32 = 1.0;
 /// Margin around each pane of a split, where its outline is drawn.
 const PANE_INSET: f32 = 3.0;
+/// Seconds a dragged pane rests over a tab before that tab is shown.
+const TAB_HOVER_SHOW: f64 = 0.6;
 
 /// Tabs are easy to hit and stand out from each other (as in FeroSSH).
 const TAB_HEIGHT: f32 = 30.0;
@@ -318,6 +320,12 @@ pub struct App {
     dragging: Option<(u64, Divider)>,
     /// A pane or tab being dragged somewhere else.
     pane_drag: Option<DragSrc>,
+    /// Ctrl+Shift pressed on this pane: a drag of it may start (the
+    /// terminal must not select meanwhile).
+    pane_press: Option<u64>,
+    /// The tab the dragged pane rests over, since when: after a moment
+    /// that tab is shown, to drop the pane onto one of its panes.
+    drag_hover: Option<(u64, f64)>,
     /// Where the panes of the shown tab were drawn (drop targets).
     pane_rects: Vec<(u64, Rect)>,
     /// The tabs a pane's context menu can move it into, this frame.
@@ -405,6 +413,8 @@ impl App {
             broadcast: Scope::Off,
             dragging: None,
             pane_drag: None,
+            pane_press: None,
+            drag_hover: None,
             pane_rects: Vec::new(),
             pane_menu_targets: Vec::new(),
             tab_rects: Vec::new(),
@@ -963,6 +973,48 @@ impl App {
         self.focus(moved.focused);
     }
 
+    /// Ctrl+Shift+drag in a pane picks the pane up (as in FeroSSH); the
+    /// press itself already keeps the terminal from selecting.
+    fn pane_drag_start(&mut self, ctx: &egui::Context) {
+        if self.pane_drag.is_some() {
+            return;
+        }
+        let (mods, down, origin, dragging) = ctx.input(|i| {
+            (
+                i.modifiers,
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.is_decidedly_dragging(),
+            )
+        });
+        if !down {
+            self.pane_press = None;
+            return;
+        }
+        if self.pane_press.is_none() {
+            if !(mods.command && mods.shift && !mods.alt) {
+                return;
+            }
+            self.pane_press = origin.and_then(|o| {
+                self.pane_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(o))
+                    .map(|(id, _)| *id)
+            });
+        }
+        if let Some(id) = self.pane_press
+            && dragging
+        {
+            self.pane_drag = Some(DragSrc::Pane(id));
+            self.drag_hover = None;
+        }
+    }
+
+    /// A pane drag (or the press that may start one) has the pointer.
+    fn pane_drag_busy(&self) -> bool {
+        self.pane_drag.is_some() || self.pane_press.is_some()
+    }
+
     /// What dropping the dragged pane or tab at `pos` would do, and the
     /// area to highlight for it.
     fn drop_target(&self, src: DragSrc, pos: egui::Pos2) -> Option<(Drop, Rect)> {
@@ -1008,9 +1060,29 @@ impl App {
         });
         if escape {
             self.pane_drag = None;
+            self.drag_hover = None;
             return;
         }
         let target = pos.and_then(|p| self.drop_target(src, p));
+        // Resting over another tab shows it, so the pane can be dropped
+        // beside one of that tab's panes.
+        let now = ctx.input(|i| i.time);
+        match target {
+            Some((Drop::IntoTab(g), _)) if matches!(src, DragSrc::Pane(_)) => {
+                match self.drag_hover {
+                    Some((h, since)) if h == g => {
+                        if now - since > TAB_HOVER_SHOW {
+                            if let Some(id) = self.layouts.get(&g).map(|l| l.focused) {
+                                self.actions.push(Action::Focus(id));
+                            }
+                            self.drag_hover = Some((g, f64::INFINITY));
+                        }
+                    }
+                    _ => self.drag_hover = Some((g, now)),
+                }
+            }
+            _ => self.drag_hover = None,
+        }
         ctx.set_cursor_icon(if target.is_some() {
             egui::CursorIcon::Grabbing
         } else {
@@ -1052,6 +1124,8 @@ impl App {
         }
         if !down {
             self.pane_drag = None;
+            self.pane_press = None;
+            self.drag_hover = None;
             if let Some((drop, _)) = target {
                 self.actions.push(match src {
                     DragSrc::Pane(id) => Action::MovePane(id, drop),
@@ -1931,10 +2005,11 @@ impl App {
             area.min.y += self.broadcast_banner(ui, area, targets.len());
         }
         let gap = if split { DIVIDER_GAP } else { 0.0 };
+        self.pane_drag_start(ui.ctx());
         if split {
             self.drag_dividers(ui, group, area, gap);
         } else {
-            crate::view::set_pointer_claimed(ui.ctx(), self.pane_drag.is_some());
+            crate::view::set_pointer_claimed(ui.ctx(), self.pane_drag_busy());
         }
         // As dragged this frame.
         let layout = self.layouts.get(&group).cloned().unwrap_or(layout);
@@ -2136,7 +2211,7 @@ impl App {
             });
         }
         // The terminals leave the pointer alone while a divider has it.
-        crate::view::set_pointer_claimed(ui.ctx(), dragging.is_some() || self.pane_drag.is_some());
+        crate::view::set_pointer_claimed(ui.ctx(), dragging.is_some() || self.pane_drag_busy());
     }
 
     /// Draw the dividers of a split tab (highlighted under the pointer

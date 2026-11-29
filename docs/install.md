@@ -299,11 +299,15 @@ arrow and the line lights up), and close a
 pane with Ctrl+Shift+W or *Close pane* in its right-click menu. Panes have
 no title strips: the focused pane of a split has a thin outline.
 
-To move a pane, right-click it: *Move to new tab* gives it a tab of its
-own, *Move to tab* puts it into another tab. A tab in the tab bar can be
-dragged onto another tab to bring all its panes there (Escape cancels),
-and its right-click menu has *Move into tab* and *Split into separate
-tabs*. A moved pane keeps its connection.
+To move a pane, Ctrl+Shift+drag it (Cmd+Shift on macOS): onto the edge of
+another pane to put it on that side, onto the middle of one to swap the
+two, onto another tab to move it into that tab, or onto an empty part of
+the tab bar to give it a tab of its own. Holding it over a tab for a
+moment shows that tab, so you can drop it beside one of its panes.
+Escape cancels. The pane's right-click menu has the same moves (*Move to
+new tab*, *Move to tab*). A tab in the tab bar can be dragged onto another
+tab to bring all its panes there, and its right-click menu has *Move into
+tab* and *Split into separate tabs*. A moved pane keeps its connection.
 Each pane reconnects, transfers files and forwards ports on its own; the
 side pane's Files and Forwards pages follow the focused pane.
 
