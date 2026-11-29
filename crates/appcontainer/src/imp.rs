@@ -27,7 +27,7 @@ use windows_sys::Win32::Security::Authorization::{
     SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation, NO_INHERITANCE,
@@ -676,6 +676,25 @@ pub fn in_app_container() -> io::Result<(bool, Option<u32>)> {
         && limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0)
         .then_some(limits.BasicLimitInformation.ActiveProcessLimit);
     Ok((is != 0, processes))
+}
+
+/// `--remove-sandbox-profile`: unregister the AppContainer, removing its
+/// folder under `%LOCALAPPDATA%\Packages` and its registry entry.
+///
+/// # Errors
+/// Windows refused (for example while a worker still runs).
+pub fn remove_profile() -> io::Result<()> {
+    let name = wide(OsStr::new(CONTAINER));
+    // SAFETY: `name` is NUL-terminated.
+    let hr = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
+    if hr < 0 {
+        #[allow(clippy::cast_sign_loss)]
+        return Err(io::Error::other(format!(
+            "could not remove the AppContainer (HRESULT 0x{:08x})",
+            hr as u32
+        )));
+    }
+    Ok(())
 }
 
 /// For `--check-sandbox` from the (windowless) release build: write to the

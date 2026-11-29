@@ -155,6 +155,29 @@ fn run_check(path: &Path, args: &[&str]) -> std::io::Result<(i32, String)> {
     ))
 }
 
+/// `--remove-sandbox-profile`: on Windows, unregister the AppContainer.
+#[cfg(windows)]
+pub fn remove_sandbox_profile() -> std::process::ExitCode {
+    let _ = feroshell_appcontainer::attach_parent_console();
+    match feroshell_appcontainer::remove_profile() {
+        Ok(()) => {
+            println!("Removed the FeroShell SSH worker AppContainer.");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("FeroShell: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--remove-sandbox-profile`: only Windows registers anything.
+#[cfg(not(windows))]
+pub fn remove_sandbox_profile() -> std::process::ExitCode {
+    println!("Nothing to remove: only Windows registers a sandbox profile.");
+    std::process::ExitCode::SUCCESS
+}
+
 /// On Windows the worker must be started in its AppContainer, its report
 /// read from its pipe.
 #[cfg(windows)]
