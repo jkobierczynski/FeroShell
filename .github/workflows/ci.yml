@@ -102,16 +102,19 @@ jobs:
         run: |
           # cargo fuzz has no --locked; fail here if Cargo.lock is stale.
           # Errors also go to an annotation (readable without a login).
-          if ! out=$(cargo metadata --locked --format-version 1 2>&1 >/dev/null); then
+          if ! out=$(cargo +nightly metadata --locked --format-version 1 2>&1 >/dev/null); then
             echo "::error title=cargo metadata::$(echo "$out" | tr '\n' ' ')"
             exit 1
           fi
-          if ! targets=$(cargo fuzz list 2>&1); then
+          if ! targets=$(cargo +nightly fuzz list 2>&1); then
             echo "::error title=cargo fuzz list::$(echo "$targets" | tr '\n' ' ')"
             exit 1
           fi
           for t in $targets; do
             echo "::group::$t"
-            cargo fuzz run "$t" -- -max_total_time=120
+            if ! cargo +nightly fuzz run "$t" -- -max_total_time=120 2> >(tee fuzz.err >&2); then
+              echo "::error title=fuzz $t::$(tail -c 1500 fuzz.err | tr '\n' ' ')"
+              exit 1
+            fi
             echo "::endgroup::"
           done
