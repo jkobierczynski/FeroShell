@@ -1508,6 +1508,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "fero-core",
+ "feroshell-appcontainer",
  "feroshell-ipc",
  "feroshell-platform",
  "feroshell-worker",
@@ -1520,6 +1521,14 @@ dependencies = [
  "tokio",
  "toml",
  "zeroize",
+]
+
+[[package]]
+name = "feroshell-appcontainer"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1552,6 +1561,7 @@ name = "feroshell-worker"
 version = "0.1.0"
 dependencies = [
  "fero-core",
+ "feroshell-appcontainer",
  "feroshell-ipc",
  "feroshell-seatbelt",
  "landlock",

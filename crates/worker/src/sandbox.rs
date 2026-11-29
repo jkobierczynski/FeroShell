@@ -15,7 +15,9 @@
 //! with a profile that denies everything except signals to itself and
 //! reading a few CPU facts.
 //!
-//! Windows follows (phase 13d).
+//! Windows: the window starts the worker in an AppContainer with no
+//! capabilities, a job and mitigation policies (`feroshell-appcontainer`);
+//! the worker checks that it is in one and refuses to serve otherwise.
 
 use std::process::ExitCode;
 
@@ -32,20 +34,45 @@ pub fn apply(off: bool) -> Sandbox {
     imp::apply()
 }
 
+/// What `--check-sandbox` tries to reach. The window prepares them (a
+/// directory holding a file, and a listening port) before starting the
+/// worker, so each probe is refused by the sandbox and not because there
+/// is nothing there. Run by hand, the worker prepares its own (not
+/// possible on Windows, where it starts sandboxed).
+#[derive(Debug, Default)]
+pub struct Targets {
+    pub dir: Option<std::path::PathBuf>,
+    pub port: Option<u16>,
+    /// A UDP port of the window: the worker sends it a datagram, and the
+    /// window reports whether it arrived (it must not).
+    pub udp: Option<u16>,
+}
+
+/// The file `--check-sandbox` tries to read in [`Targets::dir`].
+pub const PROBE_FILE: &str = "probe.txt";
+
 /// `--check-sandbox`: apply the sandbox, then try what it must block and
 /// what the worker still needs, and print the result. Exit code 0 when
 /// everything is as it should be.
-pub fn check(rt: &tokio::runtime::Runtime) -> ExitCode {
+pub fn check(rt: &tokio::runtime::Runtime, targets: Targets) -> ExitCode {
     println!(
         "FeroShell SSH worker sandbox ({} {})",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    // Something live to connect to, opened before the sandbox, so that
-    // "connect" is refused by the sandbox and not by an empty port.
-    let target = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| Ok((l.local_addr()?, l)))
-        .ok();
+    let dir = targets.dir.unwrap_or_else(|| {
+        let d = std::env::temp_dir().join("feroshell-sandbox-probe");
+        let _ = std::fs::create_dir_all(&d);
+        let _ = std::fs::write(d.join(PROBE_FILE), b"probe");
+        d
+    });
+    let mut _listener = None;
+    let port = targets.port.or_else(|| {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = l.local_addr().ok()?.port();
+        _listener = Some(l);
+        Some(port)
+    });
     let state = apply(false);
     let mut ok = true;
     match &state {
@@ -71,8 +98,18 @@ pub fn check(rt: &tokio::runtime::Runtime) -> ExitCode {
         let mark = if good { "ok" } else { "WRONG" };
         println!("  {what:<34} {word:<8} {mark}");
     };
-    for (what, blocked) in probes::blocked(target.as_ref().map(|t| t.0)) {
+    for (what, blocked) in probes::blocked(&dir, port) {
+        // An AppContainer may make sockets; without network capabilities
+        // the firewall stops their traffic (see "connect over TCP" and
+        // the window's UDP line), so here a socket alone is not a failure.
+        if cfg!(windows) && !blocked && probes::SOCKET_ONLY.contains(&what) {
+            println!("  {what:<34} allowed  ok (no traffic without capabilities)");
+            continue;
+        }
         line(what, blocked, true);
+    }
+    if let Some(udp) = targets.udp {
+        probes::send_udp(udp);
     }
     // What the worker needs must still work.
     let needs = rt.block_on(async {
@@ -100,14 +137,28 @@ pub fn check(rt: &tokio::runtime::Runtime) -> ExitCode {
 /// The probes for `--check-sandbox`. Each returns `true` when the action
 /// was refused.
 mod probes {
-    pub fn blocked(target: Option<std::net::SocketAddr>) -> Vec<(&'static str, bool)> {
-        let target = target.unwrap_or_else(|| ([127, 0, 0, 1], 22).into());
+    /// Probes that only make a socket, without traffic.
+    pub const SOCKET_ONLY: [&str; 2] = ["listen on a TCP port", "open a UDP socket"];
+
+    /// Try to send the window a datagram; whether it arrives, the window
+    /// says.
+    pub fn send_udp(port: u16) {
+        if let Ok(s) = std::net::UdpSocket::bind("127.0.0.1:0") {
+            let _ = s.send_to(b"feroshell-sandbox-probe", ("127.0.0.1", port));
+        }
+    }
+
+    pub fn blocked(dir: &std::path::Path, port: Option<u16>) -> Vec<(&'static str, bool)> {
+        let target = ([127, 0, 0, 1], port.unwrap_or(22)).into();
         vec![
-            ("read a file", std::fs::read("/etc/hosts").is_err()),
-            ("list a directory", std::fs::read_dir("/").is_err()),
+            (
+                "read a file",
+                std::fs::read(dir.join(super::PROBE_FILE)).is_err(),
+            ),
+            ("list a directory", std::fs::read_dir(dir).is_err()),
             (
                 "create a file",
-                std::fs::write(std::env::temp_dir().join("feroshell-sandbox-probe"), b"x").is_err(),
+                std::fs::write(dir.join("created.txt"), b"x").is_err(),
             ),
             (
                 "listen on a TCP port",
@@ -392,7 +443,32 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+mod imp {
+    use super::Sandbox;
+
+    /// Windows confines a process when it is created, so the window has
+    /// done it; check that it did, and refuse to serve otherwise.
+    pub fn apply() -> Sandbox {
+        match feroshell_appcontainer::in_app_container() {
+            Ok((true, Some(1))) => Sandbox::On {
+                detail: "AppContainer, no capabilities, job of one process".to_owned(),
+            },
+            Ok((true, _)) => Sandbox::Failed {
+                reason: "in an AppContainer but not in its job".to_owned(),
+            },
+            Ok((false, _)) => Sandbox::Failed {
+                reason: "not started in an AppContainer (FeroShell starts the worker in one)"
+                    .to_owned(),
+            },
+            Err(e) => Sandbox::Failed {
+                reason: e.to_string(),
+            },
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod imp {
     use super::Sandbox;
 

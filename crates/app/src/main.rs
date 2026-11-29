@@ -50,7 +50,9 @@ const USAGE: &str = "usage: feroshell [--no-sandbox] [SESSION-NAME | [user@]host
 A host is looked up in ~/.ssh/config, as ssh does.
 
   --check-sandbox  show how SSH connections are confined on this system
-  --no-sandbox     run SSH connections without their sandbox";
+  --no-sandbox     run SSH connections without their sandbox
+  --remove-sandbox-profile
+                   Windows: unregister the workers' AppContainer (before uninstalling)";
 
 /// The window icon (256×256 RGBA, generated from `assets/icon.svg`).
 const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-256.rgba");
@@ -72,6 +74,10 @@ fn main() -> eframe::Result {
                 std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
             }
             "--no-sandbox" => remote::disable_sandbox(),
+            "--remove-sandbox-profile" => {
+                let code = remote::remove_sandbox_profile();
+                std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
+            }
             a if a.starts_with('-') => {
                 eprintln!("unknown option {a}\n{USAGE}");
                 std::process::exit(2);

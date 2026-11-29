@@ -79,9 +79,10 @@ holds none of your keys or files.
 
 ### Sandbox
 
-On Linux and macOS the worker also locks itself in as soon as it starts,
-so the operating system refuses anything beyond reading and writing its
-pipes to the window.
+The worker is also locked into an operating system sandbox, so the system
+refuses almost everything beyond reading and writing its pipes to the
+window. On Linux and macOS it locks itself in as soon as it starts; on
+Windows FeroShell starts it inside its sandbox.
 
 On Linux:
 
@@ -97,6 +98,23 @@ apps use) with a profile that denies everything: no files, no network, no
 other programs, no system services. It may only signal itself and read
 the number of CPUs.
 
+On Windows the worker runs in an **AppContainer** of its own
+(`FeroShell.SSHWorker`) with no capabilities, the way Store apps run:
+- **Files and network:** no access to your files, the registry or the
+  network. Windows does let it create sockets, but its firewall rules
+  block all traffic in and out.
+- **Processes and hardening:** it may not start programs and runs with
+  Windows' process hardening options (no dynamic code, only
+  Microsoft-signed DLLs, no win32k).
+- **Job object:** it runs in a job: one process, at most 1 GiB of memory,
+  no clipboard or desktop, and ended when FeroShell ends.
+
+The first connection registers the AppContainer. Windows then creates
+`%LOCALAPPDATA%\Packages\feroshell.sshworker`, a private folder it gives
+every AppContainer and the only place the worker can write, plus a
+registry entry. Before uninstalling, `feroshell --remove-sandbox-profile`
+removes both (the next connection would register them again).
+
 The status line of a connected tab ends in "sandboxed". To see what your
 system allows, run:
 
@@ -104,14 +122,18 @@ system allows, run:
 feroshell --check-sandbox
 ```
 
-It tries to read a file, open sockets and start a program from inside the
-sandbox (all must be blocked) and checks that threads, timers and random
-numbers still work.
+It prepares a file and a port, then tries to read, list and create files,
+open sockets, connect, send a datagram and start a program from inside the
+sandbox. All of these must be blocked. It also checks that threads, timers
+and random numbers still work. On Windows, creating a socket shows as
+"allowed … no traffic without capabilities", because sending through it
+is what is blocked. (Run it from a terminal; on Windows the release build
+then writes to that terminal.)
 
 If the sandbox cannot be set up (an unusual kernel, or a container that
 forbids seccomp), FeroShell refuses to connect and says why. Start it as
 `feroshell --no-sandbox` to connect anyway; the status line then says
-"no sandbox". Windows (AppContainer) gets its sandbox in a later version.
+"no sandbox".
 
 `feroshell-worker` must be next to `feroshell` (in macOS, inside
 `FeroShell.app/Contents/MacOS`). Packagers can point to it elsewhere with

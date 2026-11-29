@@ -56,21 +56,193 @@ pub fn disable_sandbox() {
 /// How long a worker may take to start and confine itself.
 const WORKER_START: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `--check-sandbox`: run the worker's own check, its report going to our
-/// standard output. The exit code is the worker's.
+/// `--check-sandbox`: start a worker as for a connection and run its own
+/// check, its report going to our standard output. We prepare what it
+/// tries to reach (a directory with a file, a listening port), so each
+/// probe is refused by the sandbox and not because nothing is there. The
+/// exit code is the worker's.
 pub fn check_sandbox() -> std::process::ExitCode {
-    let path = worker_path();
-    match std::process::Command::new(&path)
-        .arg("--check-sandbox")
-        .status()
+    #[cfg(windows)]
     {
-        Ok(s) if s.success() => std::process::ExitCode::SUCCESS,
-        Ok(_) => std::process::ExitCode::FAILURE,
+        // The release build has no console of its own.
+        let _ = feroshell_appcontainer::attach_parent_console();
+    }
+    let path = worker_path();
+    let dir = std::env::temp_dir().join(format!("feroshell-sandbox-check-{}", std::process::id()));
+    let prepared = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join("probe.txt"), b"probe"))
+        .and_then(|()| std::net::TcpListener::bind("127.0.0.1:0"))
+        .and_then(|l| Ok((l, std::net::UdpSocket::bind("127.0.0.1:0")?)));
+    let (listener, udp) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("FeroShell: could not prepare the check: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let port = listener
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(0)
+        .to_string();
+    let udp_port = udp.local_addr().map(|a| a.port()).unwrap_or(0).to_string();
+    let dir_arg = dir.to_string_lossy().into_owned();
+    let args = [
+        "--check-sandbox",
+        "--probe-dir",
+        &dir_arg,
+        "--probe-port",
+        &port,
+        "--probe-udp",
+        &udp_port,
+    ];
+    let result = run_check(&path, &args);
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(listener);
+    let (code, text) = match result {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("FeroShell: could not start {}: {e}", path.display());
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    // Did the worker's datagram reach us? It must not have.
+    let _ = udp.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+    let mut buf = [0u8; 64];
+    let arrived = udp.recv(&mut buf).is_ok();
+    let (text, code) = with_udp_line(&text, code, arrived);
+    print!("{text}");
+    if code == 0 {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
+
+/// The worker's report with the window's own line about the UDP probe,
+/// before the verdict (which a delivered datagram turns into a failure).
+fn with_udp_line(text: &str, code: i32, arrived: bool) -> (String, i32) {
+    const PASSED: &str = "All checks passed.";
+    const FAILED: &str = "Some checks FAILED.";
+    let Some(at) = text.rfind(PASSED).or_else(|| text.rfind(FAILED)) else {
+        // No verdict: the sandbox was not on; nothing to add.
+        return (text.to_owned(), code);
+    };
+    let (word, mark) = if arrived {
+        ("allowed", "WRONG")
+    } else {
+        ("blocked", "ok")
+    };
+    let line = format!("  {:<34} {word:<8} {mark}\n", "send UDP to another process");
+    let mut verdict = text[at..].to_owned();
+    let mut code = code;
+    if arrived {
+        verdict = verdict.replacen(PASSED, FAILED, 1);
+        code = 1;
+    }
+    (format!("{}{line}{verdict}", &text[..at]), code)
+}
+
+#[cfg(not(windows))]
+fn run_check(path: &Path, args: &[&str]) -> std::io::Result<(i32, String)> {
+    let out = std::process::Command::new(path)
+        .args(args)
+        .stderr(std::process::Stdio::inherit())
+        .output()?;
+    Ok((
+        out.status.code().unwrap_or(1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    ))
+}
+
+/// `--remove-sandbox-profile`: on Windows, unregister the AppContainer.
+#[cfg(windows)]
+pub fn remove_sandbox_profile() -> std::process::ExitCode {
+    let _ = feroshell_appcontainer::attach_parent_console();
+    match feroshell_appcontainer::remove_profile() {
+        Ok(()) => {
+            println!("Removed the FeroShell SSH worker AppContainer.");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("FeroShell: {e}");
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// `--remove-sandbox-profile`: only Windows registers anything.
+#[cfg(not(windows))]
+pub fn remove_sandbox_profile() -> std::process::ExitCode {
+    println!("Nothing to remove: only Windows registers a sandbox profile.");
+    std::process::ExitCode::SUCCESS
+}
+
+/// On Windows the worker must be started in its AppContainer, its report
+/// read from its pipe.
+#[cfg(windows)]
+fn run_check(path: &Path, args: &[&str]) -> std::io::Result<(i32, String)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let mut c = feroshell_appcontainer::spawn(path, args).await?;
+        drop(c.stdin);
+        let mut text = Vec::new();
+        tokio::time::timeout(WORKER_START, c.stdout.read_to_end(&mut text))
+            .await
+            .map_err(|_| std::io::Error::other("the check did not finish"))??;
+        let code = tokio::time::timeout(WORKER_START, c.process.wait())
+            .await
+            .map_err(|_| std::io::Error::other("the check did not finish"))??;
+        Ok((
+            i32::try_from(code).unwrap_or(1),
+            String::from_utf8_lossy(&text).into_owned(),
+        ))
+    })
+}
+
+/// A running worker process: plain, or (Windows) in its AppContainer and
+/// job. Either way it is killed when this is dropped.
+enum WorkerProcess {
+    Plain(#[allow(dead_code)] Box<tokio::process::Child>),
+    #[cfg(windows)]
+    Contained(#[allow(dead_code)] feroshell_appcontainer::Process),
+}
+
+/// Start a worker, sandboxed unless `--no-sandbox`; its pipe.
+async fn start_worker() -> Result<(Mux, mpsc::UnboundedReceiver<Inbound>, WorkerProcess)> {
+    let no_sandbox = NO_SANDBOX.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    if !no_sandbox {
+        let c = feroshell_appcontainer::spawn(&worker_path(), &[])
+            .await
+            .map_err(|e| Error::Worker(format!("could not start it: {e}")))?;
+        let (mux, inbound) = Mux::start(Side::Window, c.stdout, c.stdin);
+        return Ok((mux, inbound, WorkerProcess::Contained(c.process)));
+    }
+    let mut cmd = tokio::process::Command::new(worker_path());
+    if no_sandbox {
+        cmd.arg("--no-sandbox");
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        // No console window for the worker.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Worker(format!("could not start {}: {e}", worker_path().display())))?;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(Error::Worker("no pipe to the worker".into()));
+    };
+    let (mux, inbound) = Mux::start(Side::Window, stdout, stdin);
+    Ok((mux, inbound, WorkerProcess::Plain(Box::new(child))))
 }
 
 /// Where the worker binary is: next to this program, or
@@ -258,7 +430,7 @@ pub struct Remote {
     /// How the worker is confined.
     sandbox: Sandbox,
     /// Killed when this is dropped.
-    _child: tokio::process::Child,
+    _child: WorkerProcess,
     /// The previous hop, kept open while this connection runs through it.
     via: Option<Arc<Remote>>,
     next_id: std::sync::atomic::AtomicU32,
@@ -570,27 +742,7 @@ impl Remote {
         known_hosts: &Path,
         host_keys: Arc<dyn HostKeyPolicy>,
     ) -> Result<Remote> {
-        let mut cmd = tokio::process::Command::new(worker_path());
-        if NO_SANDBOX.load(std::sync::atomic::Ordering::Relaxed) {
-            cmd.arg("--no-sandbox");
-        }
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            // No console window for the worker.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| {
-            Error::Worker(format!("could not start {}: {e}", worker_path().display()))
-        })?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(Error::Worker("no pipe to the worker".into()));
-        };
-        let (mux, mut inbound) = Mux::start(Side::Window, stdout, stdin);
+        let (mux, mut inbound, child) = start_worker().await?;
         // Until the connection is made, any way out closes the pipe, so the
         // worker ends even if it outlives `child` (started through a
         // wrapper, say).
@@ -1369,6 +1521,27 @@ impl RemoteSftp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delivered_datagram_fails_the_check() {
+        let report = "  start a program  blocked  ok\nAll checks passed.\n";
+        let (text, code) = with_udp_line(report, 0, false);
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("send UDP to another process        blocked  ok\nAll checks passed.")
+        );
+        let (text, code) = with_udp_line(report, 0, true);
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("allowed  WRONG\nSome checks FAILED."),
+            "{text}"
+        );
+        // No verdict (sandbox off or failed): left alone.
+        assert_eq!(
+            with_udp_line("  sandbox: FAILED: x\n", 1, true),
+            ("  sandbox: FAILED: x\n".to_owned(), 1)
+        );
+    }
 
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIY7X8pBajSYlWnKp+YLHfZYUiROD3G8/34+3CMq0HC8";

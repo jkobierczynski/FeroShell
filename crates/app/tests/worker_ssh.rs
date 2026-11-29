@@ -9,18 +9,20 @@
 //! threads, timers, the pipe) are exercised on every CI system that has a
 //! sandbox, including macOS where nobody can click through the GUI.
 //!
-//! Unix only (it needs `ssh-agent` on a Unix socket). Skipped when no
-//! `sshd` is found, unless `FEROSHELL_REQUIRE_SSHD=1` (as in CI).
-
-#![cfg(unix)]
+//! On Windows the worker runs in its AppContainer, started as FeroShell
+//! starts it, and the test stops after asking which logins the server
+//! takes (the agent part needs `ssh-agent` on a Unix socket). Skipped when
+//! no `sshd` is found, unless `FEROSHELL_REQUIRE_SSHD=1` (as in CI).
 
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use feroshell_ipc::mux::{Inbound, Mux, StreamEvent};
-use feroshell_ipc::{AuthResult, Connect, Message, Reply, Sandbox, Side};
+#[cfg(unix)]
+use feroshell_ipc::mux::StreamEvent;
+use feroshell_ipc::mux::{Inbound, Mux};
+use feroshell_ipc::{AuthMethod, AuthResult, Connect, Message, Reply, Sandbox, Side};
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -42,15 +44,28 @@ impl Drop for Dir {
     }
 }
 
+fn exe(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// A path as sshd_config wants it.
+fn cfg_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
 fn sshd() -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\System32\OpenSSH\sshd.exe"]
+    } else {
+        &["/usr/sbin/sshd", "/usr/bin/sshd", "/usr/local/sbin/sshd"]
+    };
     let found = std::env::var_os("FEROSHELL_TEST_SSHD")
         .map(PathBuf::from)
-        .or_else(|| {
-            ["/usr/sbin/sshd", "/usr/bin/sshd", "/usr/local/sbin/sshd"]
-                .iter()
-                .map(PathBuf::from)
-                .find(|p| p.exists())
-        });
+        .or_else(|| candidates.iter().map(PathBuf::from).find(|p| p.exists()));
     if found.is_none() {
         assert!(
             std::env::var("FEROSHELL_REQUIRE_SSHD").as_deref() != Ok("1"),
@@ -69,9 +84,9 @@ fn tool(sshd: &Path, name: &str) -> PathBuf {
         PathBuf::from("/usr/bin"),
     ]
     .into_iter()
-    .map(|d| d.join(name))
+    .map(|d| d.join(exe(name)))
     .find(|p| p.exists())
-    .unwrap_or_else(|| PathBuf::from(name))
+    .unwrap_or_else(|| PathBuf::from(exe(name)))
 }
 
 fn run(cmd: &mut Command) {
@@ -97,9 +112,10 @@ fn start_sshd(sshd: &Path, d: &Path) -> (Kill, u16, PathBuf) {
             format!(
                 "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\n\
                  AuthorizedKeysFile {d}/user.pub\nPidFile {d}/sshd.pid\nStrictModes no\n\
-                 UsePAM no\nPubkeyAuthentication yes\nPasswordAuthentication no\n\
+                 {pam}PubkeyAuthentication yes\nPasswordAuthentication no\n\
                  KbdInteractiveAuthentication no\nAllowTcpForwarding yes\nLogLevel VERBOSE\n",
-                d = d.display()
+                d = cfg_path(d),
+                pam = if cfg!(windows) { "" } else { "UsePAM no\n" },
             ),
         )
         .unwrap();
@@ -107,7 +123,7 @@ fn start_sshd(sshd: &Path, d: &Path) -> (Kill, u16, PathBuf) {
         let mut child = Kill(
             Command::new(sshd)
                 .args(["-D", "-e", "-f"])
-                .arg(&config)
+                .arg(cfg_path(&config))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(std::fs::File::create(&log).unwrap())
@@ -152,49 +168,44 @@ async fn a_whole_connection_through_the_sandboxed_worker() {
     let (_sshd, port, log) = start_sshd(&sshd, &d.0);
     let log = || std::fs::read_to_string(&log).unwrap_or_default();
 
-    // A real agent holding the user key, which the "window" serves.
-    let sock = d.0.join("agent.sock");
-    let _agent = Kill(
-        Command::new(tool(&sshd, "ssh-agent"))
-            .arg("-D")
-            .arg("-a")
-            .arg(&sock)
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !sock.exists() {
-        assert!(Instant::now() < deadline, "ssh-agent did not start");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    run(Command::new(tool(&sshd, "ssh-add"))
-        .env("SSH_AUTH_SOCK", &sock)
-        .arg(d.0.join("user")));
+    #[cfg(unix)]
+    let (sock, _agent) = agent(&sshd, &d.0);
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    #[cfg(unix)]
+    let (mut child, stdout, stdin) = {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        (child, stdout, stdin)
+    };
+    #[cfg(windows)]
+    let (child, stdout, stdin) = {
+        let c =
+            feroshell_appcontainer::spawn(Path::new(env!("CARGO_BIN_EXE_feroshell-worker")), &[])
+                .await
+                .unwrap();
+        (c.process, c.stdout, c.stdin)
+    };
     let (mux, mut inbound) = Mux::start(Side::Window, stdout, stdin);
     let ready = next(&mut inbound).await.msg;
-    let expected = if cfg!(any(target_os = "linux", target_os = "macos")) {
+    assert!(
         matches!(
             ready,
             Message::Ready {
                 sandbox: Sandbox::On { .. }
             }
-        )
-    } else {
-        matches!(ready, Message::Ready { .. })
-    };
-    assert!(expected, "{ready:?}");
+        ),
+        "{ready:?}"
+    );
 
     // Connect: the worker asks for the transport, then about the host key.
-    let user = std::env::var("USER").expect("USER");
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .expect("USER or USERNAME");
     let connect = Connect {
         host: "127.0.0.1".into(),
         port,
@@ -238,15 +249,75 @@ async fn a_whole_connection_through_the_sandboxed_worker() {
     };
     assert!(!n.kex.is_empty() && !n.cipher.is_empty(), "{n:?}");
 
+    // Which logins the server takes: public key only.
+    let r = mux.request(|req| Message::AuthNone { req }).await.unwrap();
+    let Reply::Auth(AuthResult::Failure { remaining, .. }) = &r else {
+        panic!("auth none: {r:?}\n{}", log())
+    };
+    assert!(remaining.contains(&AuthMethod::PublicKey), "{remaining:?}");
+
+    #[cfg(unix)]
+    agent_shell_tunnel(&mux, &mut inbound, &sock, port, &log).await;
+
+    mux.close();
+    drop((mux, inbound));
+    #[cfg(unix)]
+    let status = tokio::time::timeout(WAIT, child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .code();
+    #[cfg(windows)]
+    let status = tokio::time::timeout(WAIT, child.wait())
+        .await
+        .unwrap()
+        .ok()
+        .and_then(|c| i32::try_from(c).ok());
+    assert_eq!(status, Some(0));
+}
+
+/// A real agent holding the user key, which the "window" serves.
+#[cfg(unix)]
+fn agent(sshd: &Path, d: &Path) -> (PathBuf, Kill) {
+    let sock = d.join("agent.sock");
+    let agent = Kill(
+        Command::new(tool(sshd, "ssh-agent"))
+            .arg("-D")
+            .arg("-a")
+            .arg(&sock)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(Instant::now() < deadline, "ssh-agent did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    run(Command::new(tool(sshd, "ssh-add"))
+        .env("SSH_AUTH_SOCK", &sock)
+        .arg(d.join("user")));
+    (sock, agent)
+}
+
+/// The rest, on Unix: agent login, a command, a tunnel.
+#[cfg(unix)]
+async fn agent_shell_tunnel(
+    mux: &Mux,
+    inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+    sock: &Path,
+    port: u16,
+    log: &dyn Fn() -> String,
+) {
     // Log in with the agent; the worker reaches it through the window.
     let m = mux.clone();
     let mut auth = tokio::spawn(async move { m.request(|req| Message::AuthAgent { req }).await });
     let auth = loop {
         tokio::select! {
             r = &mut auth => break r.unwrap().unwrap(),
-            Inbound { msg, stream } = next(&mut inbound) => match msg {
+            Inbound { msg, stream } = next(inbound) => match msg {
                 Message::OpenAgent { .. } => {
-                    let mut agent = tokio::net::UnixStream::connect(&sock).await.unwrap();
+                    let mut agent = tokio::net::UnixStream::connect(sock).await.unwrap();
                     let mut io = stream.unwrap().into_io();
                     tokio::spawn(async move {
                         let _ = tokio::io::copy_bidirectional(&mut io, &mut agent).await;
@@ -306,13 +377,4 @@ async fn a_whole_connection_through_the_sandboxed_worker() {
         panic!("no data through the tunnel")
     };
     assert!(banner.starts_with(b"SSH-2.0-"), "{banner:?}");
-
-    drop((shell, tunnel));
-    mux.close();
-    drop((mux, inbound));
-    let status = tokio::time::timeout(WAIT, child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success(), "{status:?}");
 }

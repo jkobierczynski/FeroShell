@@ -65,13 +65,38 @@ jobs:
         run: cargo fmt --all --check
 
       - name: build
-        run: cargo build --workspace --all-targets --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee build.log; then
+            msg=$(grep -E '(error|warning)' build.log | head -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=build failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo clippy --workspace --all-targets --locked --message-format=short -- -D warnings 2>&1 | tee clippy.log; then
+            msg=$(grep -E '(error|warning)' clippy.log | head -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=clippy failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
 
       - name: test
-        run: cargo test --workspace --locked
+        shell: bash
+        # A hung test must not hold the job for its full hour.
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          if ! cargo test --workspace --locked 2>&1 | tee test.log; then
+            # Logs need a token to read; surface the failure as an annotation.
+            msg=$(sed -n '/^failures:/,$p' test.log | grep -vE '^\s*$' | head -n 300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            [ -n "$msg" ] || msg=$(tail -n 100 test.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=cargo test failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
 
       - name: audit
         run: cargo audit --deny warnings

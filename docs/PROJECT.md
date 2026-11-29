@@ -332,9 +332,41 @@ Split into four PRs (Jurgen, 2026-11-29):
   - `--check-sandbox` now connects to a listener it opened before the
     sandbox, so "connect over TCP" is refused by the sandbox and not by an
     empty port.
-- **13d, Windows sandbox:** AppContainer with no capabilities, a job
-  object (killed with the window, no child processes, memory cap) and
-  process mitigation policies.
+- **13d, Windows sandbox (built, `hermes/phase13d-windows-sandbox`):**
+  - Applied by the window when it creates the worker (Windows cannot
+    confine a running process), in `crates/appcontainer`
+    (`feroshell-appcontainer`, windows-sys only, every `unsafe` block
+    documented). The worker checks from inside that it is in an
+    AppContainer and in a job of one process; otherwise it reports
+    `Sandbox::Failed` and serves nothing.
+  - AppContainer `FeroShell.SSHWorker`, registered on first use
+    (`CreateAppContainerProfile`; Windows will not start a process in an
+    unregistered one), with no capabilities. The worker program is
+    granted read and execute for the container's SID when its ACL allows
+    that (a program in Program Files is open to all app packages anyway).
+  - Child process policy `RESTRICTED`. The worker is started
+    `DETACHED_PROCESS`: with a console Windows would start a console
+    host for it, which that policy refuses, so the worker would die in
+    DLL initialisation (0xC0000142).
+  - Mitigations: heap terminate, bottom-up and high-entropy ASLR, strict
+    handle checks, no win32k system calls, no extension points, no
+    dynamic code, Microsoft-signed DLLs only, system fonts only, no
+    remote or low-label DLLs, System32 first.
+  - Job: kill on close, one active process, 1 GiB memory,
+    die on unhandled exception, and every UI restriction (desktop,
+    clipboard, global atoms, handles, display and system settings,
+    exit Windows).
+  - Pipes: named pipes made by the window, one instance each, remote
+    clients refused. The worker gets the client ends open on its
+    standard input and output, and only those are inherited
+    (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`). Worker starts are
+    serialised.
+  - Known limit: an AppContainer may create (and bind) sockets. Without
+    network capabilities the firewall blocks their traffic: outbound TCP
+    is checked by `--check-sandbox`, and outbound UDP by a datagram the
+    window waits for. Inbound loopback to an AppContainer is blocked by
+    Windows' loopback isolation; that one is documented by Microsoft,
+    not measured here.
 - In 13b to 13d: `--check-sandbox` reports what the system allows;
   `--no-sandbox` turns it off.
 - fero-core is unchanged (no process spawning): the worker is in the

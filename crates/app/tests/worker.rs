@@ -11,21 +11,61 @@ use std::time::Duration;
 use feroshell_ipc::mux::Mux;
 use feroshell_ipc::{Connect, ErrorInfo, IoKind, Message, Reply, Sandbox, Side};
 
-fn worker() -> tokio::process::Child {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start the worker")
+/// A worker started as FeroShell starts it: on Windows in its
+/// AppContainer (it confines itself elsewhere).
+enum Worker {
+    #[cfg(not(windows))]
+    Plain(tokio::process::Child),
+    #[cfg(windows)]
+    Contained(feroshell_appcontainer::Process),
+}
+
+impl Worker {
+    async fn wait(&mut self) -> i64 {
+        match self {
+            #[cfg(not(windows))]
+            Worker::Plain(c) => i64::from(c.wait().await.unwrap().code().unwrap_or(-1)),
+            #[cfg(windows)]
+            Worker::Contained(p) => i64::from(p.wait().await.unwrap()),
+        }
+    }
+}
+
+type Reader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+type Writer = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+
+async fn worker() -> (Worker, Reader, Writer) {
+    #[cfg(windows)]
+    {
+        let c = feroshell_appcontainer::spawn(
+            std::path::Path::new(env!("CARGO_BIN_EXE_feroshell-worker")),
+            &[],
+        )
+        .await
+        .expect("start the worker in its AppContainer");
+        (
+            Worker::Contained(c.process),
+            Box::new(c.stdout),
+            Box::new(c.stdin),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start the worker");
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        (Worker::Plain(child), Box::new(stdout), Box::new(stdin))
+    }
 }
 
 #[tokio::test]
 async fn the_worker_asks_for_its_transport_and_reports_failure() {
-    let mut child = worker();
-    let stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
+    let (mut child, stdout, stdin) = worker().await;
     let (mux, mut inbound) = Mux::start(Side::Window, stdout, stdin);
     let first = tokio::time::timeout(Duration::from_secs(20), inbound.recv())
         .await
@@ -35,7 +75,7 @@ async fn the_worker_asks_for_its_transport_and_reports_failure() {
         matches!(
             first.msg,
             Message::Ready {
-                sandbox: Sandbox::On { .. } | Sandbox::Unsupported
+                sandbox: Sandbox::On { .. }
             }
         ),
         "{:?}",
@@ -100,16 +140,14 @@ async fn the_worker_asks_for_its_transport_and_reports_failure() {
     drop(inbound);
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
         .await
-        .expect("the worker exits when the window goes")
-        .unwrap();
-    assert!(status.success(), "{status:?}");
+        .expect("the worker exits when the window goes");
+    assert_eq!(status, 0);
 }
 
 #[tokio::test]
 async fn the_worker_refuses_messages_it_may_not_get() {
     use tokio::io::AsyncWriteExt;
-    let mut child = worker();
-    let mut stdin = child.stdin.take().unwrap();
+    let (mut child, _stdout, mut stdin) = worker().await;
     // `Ready` is the worker's own message: the window may not send it.
     let frame = Message::Ready {
         sandbox: Sandbox::Off,
@@ -120,31 +158,64 @@ async fn the_worker_refuses_messages_it_may_not_get() {
     stdin.flush().await.unwrap();
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
         .await
-        .expect("the worker stops on a protocol error")
-        .unwrap();
-    assert!(status.success(), "{status:?}");
+        .expect("the worker stops on a protocol error");
+    assert_eq!(status, 0);
 }
 
-/// `--check-sandbox` passes here (Linux CI runs it with and without
-/// Landlock, macOS with its sandbox; Windows says there is none yet).
+/// `feroshell --check-sandbox` passes: it starts a worker as for a
+/// connection (on Windows in its AppContainer) with something real to
+/// reach, and every probe must be refused and every need met.
 #[test]
 fn the_sandbox_check_passes() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_feroshell"))
         .arg("--check-sandbox")
+        .env("FEROSHELL_WORKER", env!("CARGO_BIN_EXE_feroshell-worker"))
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     println!("{text}");
+    let expected = if cfg!(target_os = "linux") {
+        "sandbox: on (seccomp"
+    } else if cfg!(target_os = "macos") {
+        "sandbox: on (macOS sandbox"
+    } else {
+        "sandbox: on (AppContainer"
+    };
+    assert!(text.contains(expected), "{text}");
+    assert!(text.contains("All checks passed."), "{text}");
+    assert!(!text.contains("WRONG"), "{text}");
+    assert!(text.contains("send UDP to another process"), "{text}");
     assert!(out.status.success(), "{text}");
-    if cfg!(target_os = "linux") {
-        assert!(text.contains("sandbox: on (seccomp"), "{text}");
-    }
-    if cfg!(target_os = "macos") {
-        assert!(text.contains("sandbox: on (macOS sandbox"), "{text}");
-    }
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
-        assert!(text.contains("All checks passed."), "{text}");
-    }
+}
+
+/// On Windows the worker cannot confine itself: started any other way
+/// than in its AppContainer, it says so and serves nothing (and the window
+/// would refuse it).
+#[cfg(windows)]
+#[tokio::test]
+async fn an_unconfined_windows_worker_refuses() {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let (_mux, mut inbound) = Mux::start(Side::Window, stdout, stdin);
+    let first = tokio::time::timeout(Duration::from_secs(20), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            first.msg,
+            Message::Ready {
+                sandbox: Sandbox::Failed { .. }
+            }
+        ),
+        "{:?}",
+        first.msg
+    );
 }
 
 /// With `--no-sandbox` the worker says so (and still works).
