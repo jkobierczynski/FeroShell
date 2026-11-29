@@ -28,9 +28,12 @@ eframe = { version = "0.37", default-features = false, features = [
 # Already in the tree through eframe's `system_fonts`; finds the terminal
 # font by family name.
 fontique = "0.11"
-# Already in the tree (with `clock`) through russh; local time for log
-# file names and timestamps.
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Already in the tree through russh-sftp; local time for log file names
+# and timestamps (chrono is unmaintained, RUSTSEC-2026-0543). The system
+# time zone database, bundled only on Windows, which has none.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+# Already in the tree through russh; seals logs (hash chains).
+sha2 = { version = "0.11", default-features = false }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "time", "fs", "io-util", "net"] }
 # Settings and saved sessions are TOML, so they can be edited by hand.

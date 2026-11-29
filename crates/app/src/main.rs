@@ -14,6 +14,7 @@
 
 mod app;
 mod broadcast;
+mod cast;
 mod dialogs;
 mod files;
 mod fonts;
@@ -24,6 +25,7 @@ mod profiles;
 mod rail;
 mod reconnect;
 mod render;
+mod seal;
 mod selection;
 mod session;
 mod settings;

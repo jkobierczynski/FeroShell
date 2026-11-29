@@ -774,6 +774,7 @@ pub fn shortcut_list() -> Vec<(String, &'static str)> {
             format!("{m}I"),
             "Broadcast input to all panes of the tab, or stop",
         ),
+        (format!("{m}L"), "Start or stop logging this terminal"),
         (format!("{m}R"), "Reconnect"),
         (
             format!("{m}+ / {m}- / {m}0"),

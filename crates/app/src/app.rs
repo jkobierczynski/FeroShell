@@ -21,10 +21,10 @@ use crate::dialogs::{
 use crate::files::{ActiveTab, Files};
 use crate::fonts;
 use crate::forwards::{ForwardsPage, ForwardsTab};
-use crate::logging::LogSink;
+use crate::logging::{LogSink, SinkKind};
 use crate::profiles::ProfileStore;
 use crate::reconnect::{Retry, Seen, Step};
-use crate::session::{Failure, SessionConfig, SessionHandle, SessionLog, Status, TmuxCmd};
+use crate::session::{Failure, LogSlot, SessionConfig, SessionHandle, SessionLog, Status, TmuxCmd};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
 use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
 use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview, drop_side};
@@ -68,6 +68,8 @@ struct Tab {
     /// This terminal's own font size (`None`: the default from the
     /// settings). Changed with the zoom keys while it has the keyboard.
     font_size: Option<f32>,
+    /// A recording played back (no connection) from this file.
+    playback: Option<std::path::PathBuf>,
 }
 
 impl Tab {
@@ -205,6 +207,16 @@ enum Action {
     ShowForwards,
     /// Start or stop logging a terminal.
     ToggleLog(u64),
+    /// Start or stop recording a terminal (asciicast).
+    ToggleRecording(u64),
+    /// Write a terminal's scrollback and screen to a log.
+    SaveOutput(u64),
+    /// The same for every terminal.
+    SaveAllOutput,
+    /// Play a recording in a new tab.
+    Play(std::path::PathBuf),
+    /// The Logs page of the side pane.
+    ShowLogs,
     /// Show the log folder in the file manager.
     OpenLogFolder,
 }
@@ -338,24 +350,40 @@ impl App {
         app
     }
 
-    /// A new log for session `name`, in the folder from the settings.
-    /// Ok: the log and a message saying where it goes.
-    fn open_log(&self, name: &str) -> Result<(LogSink, String), String> {
-        let s = &self.settings.settings;
-        let dir = s.log_dir().unwrap_or_else(|| self.paths.log_dir.clone());
-        match LogSink::open(&dir, name, s.log_format, s.log_timestamps) {
+    /// The log folder in use.
+    fn log_dir(&self) -> std::path::PathBuf {
+        self.settings
+            .settings
+            .log_dir()
+            .unwrap_or_else(|| self.paths.log_dir.clone())
+    }
+
+    /// A new log or recording for session `name` in the log folder.
+    /// Ok: the sink and a message saying where it goes.
+    fn open_sink(&self, name: &str, kind: SinkKind) -> Result<(LogSink, String), String> {
+        let dir = self.log_dir();
+        match LogSink::open(&dir, name, kind, self.settings.settings.log_timestamps) {
             Ok(mut sink) => {
                 sink.note(&format!("log of {name} started"));
-                let msg = format!("Logging to {}", sink.path().display());
+                let what = if matches!(kind, SinkKind::Cast { .. }) {
+                    "Recording to"
+                } else {
+                    "Logging to"
+                };
+                let msg = format!("{what} {}", sink.path().display());
                 Ok((sink, msg))
             }
-            Err(e) => Err(format!("Cannot log to {}: {e}", dir.display())),
+            Err(e) => Err(format!("Cannot write to {}: {e}", dir.display())),
         }
+    }
+
+    fn log_kind(&self) -> SinkKind {
+        SinkKind::Log(self.settings.settings.log_format)
     }
 
     /// Start logging `session` (a terminal of session `name`).
     fn start_log(&mut self, session: &SessionHandle, name: &str) {
-        let msg = match self.open_log(name) {
+        let msg = match self.open_sink(name, self.log_kind()) {
             Ok((sink, msg)) => {
                 session.set_log(Some(sink));
                 msg
@@ -365,23 +393,101 @@ impl App {
         self.toast(msg);
     }
 
-    /// Start or stop logging terminal `id`.
-    fn toggle_log(&mut self, id: u64) {
+    /// Start or stop the log or the recording of terminal `id`.
+    fn toggle_file(&mut self, id: u64, which: LogSlot) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        if let Some(path) = self.tabs[i].session.set_log(None) {
-            self.toast(format!("Log saved: {}", path.display()));
+        if self.tabs[i].playback.is_some() {
+            self.toast("A recording being played is not logged");
             return;
         }
-        let msg = match self.open_log(&self.tabs[i].profile.name) {
+        if let Some(path) = self.tabs[i].session.set_file(which, None) {
+            let what = match which {
+                LogSlot::Log => "Log",
+                LogSlot::Recording => "Recording",
+            };
+            self.toast(format!("{what} saved: {}", path.display()));
+            return;
+        }
+        let kind = match which {
+            LogSlot::Log => self.log_kind(),
+            LogSlot::Recording => {
+                let (cols, rows) = self.tabs[i].session.size();
+                SinkKind::Cast { cols, rows }
+            }
+        };
+        let msg = match self.open_sink(&self.tabs[i].profile.name, kind) {
             Ok((sink, msg)) => {
-                self.tabs[i].session.set_log(Some(sink));
+                self.tabs[i].session.set_file(which, Some(sink));
                 msg
             }
             Err(msg) => msg,
         };
         self.toast(msg);
+    }
+
+    /// Write what terminal `i` holds (scrollback and screen) to a log.
+    fn save_output(&self, i: usize) -> Result<std::path::PathBuf, String> {
+        let t = &self.tabs[i];
+        let lines = t.session.all_text_lines();
+        crate::logging::save_lines(&self.log_dir(), &t.profile.name, &lines)
+            .map_err(|e| format!("Cannot save the output of {}: {e}", t.profile.name))
+    }
+
+    /// Open recording `path` in a new tab, playing.
+    fn play(&mut self, ctx: &egui::Context, path: &std::path::Path) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                self.toast(format!("Cannot read {}: {e}", path.display()));
+                return;
+            }
+        };
+        let mut rec = match crate::cast::parse(&text) {
+            Ok(r) => r,
+            Err(e) => {
+                self.toast(format!("Cannot play {}: {e}", path.display()));
+                return;
+            }
+        };
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if rec.title.trim().is_empty() {
+            rec.title.clone_from(&file);
+        }
+        let s = &self.settings.settings;
+        // No clipboard writes or title changes from a recording.
+        let settings = TerminalSettings::default().with_scrollback_lines(s.scrollback_lines);
+        let wake_ctx = ctx.clone();
+        let session =
+            SessionHandle::play(self.runtime.handle(), rec, settings, 80, 24, move || {
+                wake_ctx.request_repaint()
+            });
+        let mut profile = Profile::new(format!("▶ {file}"), "", "");
+        profile.auto_reconnect = false;
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = Tab {
+            id,
+            profile,
+            session,
+            view: TerminalView::default(),
+            prompt: PromptState::default(),
+            activity: false,
+            tmux: TmuxTab::default(),
+            generation: 0,
+            retry: None,
+            group: id,
+            no_broadcast: true,
+            font_size: None,
+            playback: Some(path.to_owned()),
+        };
+        self.layouts.insert(tab.group, Layout::single(tab.id));
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -484,6 +590,7 @@ impl App {
             group: group.unwrap_or(id),
             no_broadcast: false,
             font_size: None,
+            playback: None,
         }
     }
 
@@ -946,6 +1053,7 @@ impl App {
         let has_tab = !self.tabs.is_empty();
         let mut chosen_scope = None;
         let mut log_click = false;
+        let mut rec_click = false;
         let split = self.active_is_split();
         let own_size = self
             .tabs
@@ -955,6 +1063,9 @@ impl App {
         let logging = self
             .active_tab()
             .is_some_and(|t| t.session.log_path().is_some());
+        let recording = self
+            .active_tab()
+            .is_some_and(|t| t.session.file_path(LogSlot::Recording).is_some());
         let mut act =
             |ui: &mut egui::Ui, label: &str, shortcut: Option<String>, enabled: bool, a: Action| {
                 let mut b = egui::Button::new(label);
@@ -1010,7 +1121,36 @@ impl App {
                     has_tab,
                     Action::ToggleLog(active.unwrap_or(0)),
                 );
-                act(ui, "Open log folder", None, true, Action::OpenLogFolder);
+                ui.menu_button("Logs and recordings", |ui| {
+                    act(
+                        ui,
+                        if recording {
+                            "Stop recording"
+                        } else {
+                            "Record this terminal"
+                        },
+                        None,
+                        has_tab,
+                        Action::ToggleRecording(active.unwrap_or(0)),
+                    );
+                    act(
+                        ui,
+                        "Save this terminal's output to a log",
+                        None,
+                        has_tab,
+                        Action::SaveOutput(active.unwrap_or(0)),
+                    );
+                    act(
+                        ui,
+                        "Save output of all terminals to logs",
+                        None,
+                        has_tab,
+                        Action::SaveAllOutput,
+                    );
+                    ui.separator();
+                    act(ui, "Logs… (check, play)", None, true, Action::ShowLogs);
+                    act(ui, "Open log folder", None, true, Action::OpenLogFolder);
+                });
                 if !in_tmux {
                     ui.separator();
                     act(
@@ -1201,7 +1341,11 @@ impl App {
             if let Some(t) = self.tabs.get(self.active) {
                 let (text, color) = match t.session.status() {
                     Status::Connected(algs) => {
-                        (format!("{} · {algs}", t.profile.destination()), None)
+                        if t.playback.is_some() {
+                            (algs, None)
+                        } else {
+                            (format!("{} · {algs}", t.profile.destination()), None)
+                        }
                     }
                     Status::Connecting | Status::Authenticating => {
                         let doing = if matches!(t.session.status(), Status::Connecting) {
@@ -1228,6 +1372,7 @@ impl App {
                     None => text,
                 };
                 let log = t.session.log_path();
+                let rec = t.session.file_path(LogSlot::Recording);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut rt = RichText::new(text).small();
                     rt = match color {
@@ -1235,10 +1380,24 @@ impl App {
                         None => rt.weak(),
                     };
                     ui.label(rt);
-                    if let Some(path) = log {
+                    if let Some(path) = rec {
                         let r = ui
                             .add(
                                 egui::Label::new(RichText::new("● REC").small().color(REC))
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text(format!(
+                                "Recording to {}\nClick to stop",
+                                path.display()
+                            ));
+                        if r.clicked() {
+                            rec_click = true;
+                        }
+                    }
+                    if let Some(path) = log {
+                        let r = ui
+                            .add(
+                                egui::Label::new(RichText::new("● LOG").small().color(REC))
                                     .sense(egui::Sense::click()),
                             )
                             .on_hover_text(format!("Logging to {}\nClick to stop", path.display()));
@@ -1254,6 +1413,9 @@ impl App {
         }
         if log_click && let Some(t) = self.active_tab() {
             self.actions.push(Action::ToggleLog(t.id));
+        }
+        if rec_click && let Some(t) = self.active_tab() {
+            self.actions.push(Action::ToggleRecording(t.id));
         }
     }
 
@@ -1281,6 +1443,9 @@ impl App {
                     .tabs
                     .iter()
                     .any(|x| x.group == t.group && x.session.log_path().is_some());
+                let recorded = self.tabs.iter().any(|x| {
+                    x.group == t.group && x.session.file_path(LogSlot::Recording).is_some()
+                });
                 let dot = match t.session.status() {
                     Status::Connected(_) => Color32::from_rgb(0x50, 0xc0, 0x70),
                     Status::Connecting | Status::Authenticating => {
@@ -1305,6 +1470,9 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("●").color(dot).small());
                             if logged {
+                                ui.label(RichText::new("LOG").small().color(REC));
+                            }
+                            if recorded {
                                 ui.label(RichText::new("REC").small().color(REC));
                             }
                             let mut title = RichText::new(if t.tmux.active {
@@ -1655,8 +1823,13 @@ impl App {
         child.label(RichText::new("●").color(dot).small());
         if t.session.log_path().is_some() {
             child
-                .label(RichText::new("REC").small().color(REC))
+                .label(RichText::new("LOG").small().color(REC))
                 .on_hover_text("This terminal is being logged");
+        }
+        if t.session.file_path(LogSlot::Recording).is_some() {
+            child
+                .label(RichText::new("REC").small().color(REC))
+                .on_hover_text("This terminal is being recorded");
         }
         child.add(
             egui::Label::new(RichText::new(t.title()).small())
@@ -2435,6 +2608,13 @@ impl App {
                         self.tabs[i].no_broadcast = !self.tabs[i].no_broadcast;
                     }
                 }
+                Action::Reconnect(id)
+                    if self
+                        .tab_index(id)
+                        .is_some_and(|i| self.tabs[i].playback.is_some()) =>
+                {
+                    self.toast("Home starts a recording over");
+                }
                 Action::Reconnect(id) => {
                     self.files.forget_tab(id);
                     if let Some(i) = self.tab_index(id) {
@@ -2518,7 +2698,9 @@ impl App {
                 }
                 Action::Split(dir) => {
                     if let Some(t) = self.tabs.get(self.active) {
-                        if let Some((_, p)) = t.tmux_focus() {
+                        if t.playback.is_some() {
+                            self.toast("A recording being played cannot be split");
+                        } else if let Some((_, p)) = t.tmux_focus() {
                             t.session.tmux_command(TmuxCmd::Split(p, dir));
                         } else {
                             // The same session again, beside or below.
@@ -2536,7 +2718,43 @@ impl App {
                     self.side_pane_open = true;
                     self.side_pane.page = Page::Files;
                 }
-                Action::ToggleLog(id) => self.toggle_log(id),
+                Action::ToggleLog(id) => self.toggle_file(id, LogSlot::Log),
+                Action::ToggleRecording(id) => self.toggle_file(id, LogSlot::Recording),
+                Action::SaveOutput(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        let msg = match self.save_output(i) {
+                            Ok(p) => format!("Output saved: {}", p.display()),
+                            Err(e) => e,
+                        };
+                        self.toast(msg);
+                    }
+                }
+                Action::SaveAllOutput => {
+                    let (mut saved, mut failed) = (0, Vec::new());
+                    for i in 0..self.tabs.len() {
+                        if self.tabs[i].playback.is_some() {
+                            continue;
+                        }
+                        match self.save_output(i) {
+                            Ok(_) => saved += 1,
+                            Err(e) => failed.push(e),
+                        }
+                    }
+                    let mut msg = format!(
+                        "Output of {saved} terminal{} saved in {}",
+                        if saved == 1 { "" } else { "s" },
+                        self.log_dir().display()
+                    );
+                    if let Some(e) = failed.first() {
+                        msg.push_str(&format!("; {e}"));
+                    }
+                    self.toast(msg);
+                }
+                Action::Play(path) => self.play(ctx, &path),
+                Action::ShowLogs => {
+                    self.side_pane_open = true;
+                    self.side_pane.page = Page::Logs;
+                }
                 Action::OpenLogFolder => {
                     let s = &self.settings.settings;
                     let dir = s.log_dir().unwrap_or_else(|| self.paths.log_dir.clone());
@@ -2787,14 +3005,14 @@ impl eframe::App for App {
         }
         self.drag_and_drop(&ctx);
         // A log that could not be written (disk full, folder gone) stops.
-        let failed: Vec<(usize, String)> = self
+        let failed: Vec<(usize, (LogSlot, String))> = self
             .tabs
             .iter()
             .enumerate()
             .filter_map(|(i, t)| t.session.log_error().map(|e| (i, e)))
             .collect();
-        for (i, e) in failed {
-            let path = self.tabs[i].session.set_log(None);
+        for (i, (which, e)) in failed {
+            let path = self.tabs[i].session.set_file(which, None);
             let path = path.map(|p| p.display().to_string()).unwrap_or_default();
             self.toast(format!("Logging stopped, cannot write {path}: {e}"));
         }
@@ -2828,12 +3046,14 @@ impl eframe::App for App {
         let mut file_toasts = Vec::new();
         if self.side_pane_open {
             let paths = self.paths.clone();
+            let log_folder = self.log_dir();
             let files = FileInfo {
                 config_dir: &paths.config_dir,
                 known_hosts: &paths.known_hosts,
                 ssh_config: &paths.ssh_config,
                 keychain: Keychain::backend_name(),
                 log_dir: &paths.log_dir,
+                log_folder: &log_folder,
             };
             let r = egui::Panel::left("side")
                 .resizable(true)
@@ -2884,6 +3104,7 @@ impl eframe::App for App {
                 Some(PaneAction::New) => self.actions.push(Action::NewProfile),
                 Some(PaneAction::QuickConnect) => self.actions.push(Action::QuickConnect),
                 Some(PaneAction::OpenLogFolder) => self.actions.push(Action::OpenLogFolder),
+                Some(PaneAction::Play(p)) => self.actions.push(Action::Play(p)),
                 Some(PaneAction::ConnectConfig(id)) => {
                     if let Some(h) = self.ssh_config.get(&id) {
                         self.actions.push(Action::Connect(h.profile.clone()));
@@ -2950,6 +3171,13 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if let Err(e) = self.settings.save_if_changed() {
             eprintln!("{e}");
+        }
+        // Logs and recordings end with their last seal and index entry
+        // before the process does.
+        for t in &self.tabs {
+            for which in [LogSlot::Log, LogSlot::Recording] {
+                t.session.set_file(which, None);
+            }
         }
     }
 }

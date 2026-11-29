@@ -20,6 +20,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cast::CastEncoder;
+use crate::seal::{self, Sealer};
+
 /// How a log is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -192,8 +195,8 @@ impl TextLog {
         if !self.alt {
             if self.timestamps {
                 out.push_str(
-                    &chrono::Local::now()
-                        .format("[%Y-%m-%d %H:%M:%S] ")
+                    &jiff::ZonedDateTime::now()
+                        .strftime("[%Y-%m-%d %H:%M:%S] ")
                         .to_string(),
                 );
             }
@@ -283,11 +286,26 @@ enum Msg {
     Close,
 }
 
-/// An open session log.
+/// What a sink writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SinkKind {
+    /// A log in this format.
+    Log(LogFormat),
+    /// An asciicast recording of a terminal this size.
+    Cast { cols: u16, rows: u16 },
+}
+
+enum Encoder {
+    Text(TextLog),
+    Raw,
+    Cast(CastEncoder),
+}
+
+/// An open session log or recording, sealed as it is written (see
+/// [`crate::seal`]).
 pub struct LogSink {
     path: PathBuf,
-    format: LogFormat,
-    text: Option<TextLog>,
+    encoder: Encoder,
     tx: mpsc::Sender<Msg>,
     error: Arc<Mutex<Option<String>>>,
     writer: Option<std::thread::JoinHandle<()>>,
@@ -336,7 +354,7 @@ fn make_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-fn create_new(path: &Path) -> io::Result<File> {
+pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -347,30 +365,86 @@ fn create_new(path: &Path) -> io::Result<File> {
     o.open(path)
 }
 
-impl LogSink {
-    /// Start a new log for session `name` in `dir`:
-    /// `<name>_<date>_<time>.log` (`.raw.log` for raw), a new file each
-    /// time (`-2`, `-3` if one with that name exists).
-    pub fn open(dir: &Path, name: &str, format: LogFormat, timestamps: bool) -> io::Result<Self> {
-        make_dir(dir)?;
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S");
-        let ext = match format {
-            LogFormat::Text => "log",
-            LogFormat::Raw => "raw.log",
+/// A new file `<name>_<date>_<time><suffix>.<ext>` in `dir` (`-2`, `-3`
+/// when that name is taken), with its chain started.
+fn new_file(
+    dir: &Path,
+    name: &str,
+    suffix: &str,
+    ext: &str,
+) -> io::Result<(File, PathBuf, Sealer)> {
+    make_dir(dir)?;
+    let stamp = jiff::ZonedDateTime::now().strftime("%Y-%m-%d_%H%M%S");
+    let base = format!("{}_{stamp}{suffix}", file_part(name));
+    let mut n = 1;
+    loop {
+        let file_name = if n == 1 {
+            format!("{base}.{ext}")
+        } else {
+            format!("{base}-{n}.{ext}")
         };
-        let base = format!("{}_{stamp}", file_part(name));
-        let mut n = 1;
-        let (file, path) = loop {
-            let file_name = if n == 1 {
-                format!("{base}.{ext}")
-            } else {
-                format!("{base}-{n}.{ext}")
-            };
-            let path = dir.join(file_name);
-            match create_new(&path) {
-                Ok(f) => break (f, path),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
-                Err(e) => return Err(e),
+        let path = dir.join(file_name);
+        // The chain is made first: a leftover chain with this name means
+        // the name is taken too.
+        if seal::chain_path(&path).exists() && n < 100 {
+            n += 1;
+            continue;
+        }
+        match create_new(&path) {
+            Ok(f) => {
+                let sealer = Sealer::new(&path, create_new)?;
+                return Ok((f, path, sealer));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Write `lines` (a terminal's scrollback and screen) as a sealed text
+/// log `<name>_<date>_<time>_saved.log` in `dir`; returns its path.
+///
+/// # Errors
+/// When the file cannot be written.
+pub fn save_lines(dir: &Path, name: &str, lines: &[String]) -> io::Result<PathBuf> {
+    let (file, path, mut sealer) = new_file(dir, name, "_saved", "log")?;
+    let mut w = BufWriter::new(file);
+    let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
+    let mut body = format!("--- {now} output of {name} saved from the terminal ---\n");
+    for l in lines {
+        body.push_str(l);
+        body.push('\n');
+    }
+    w.write_all(body.as_bytes())?;
+    w.flush()?;
+    w.get_ref().sync_all()?;
+    sealer.update(body.as_bytes());
+    sealer.finish()?;
+    Ok(path)
+}
+
+impl LogSink {
+    /// Start a new log or recording for session `name` in `dir`:
+    /// `<name>_<date>_<time>.log` (`.raw.log` for raw, `.cast` for a
+    /// recording), a new file each time, sealed in `<file>.chain`.
+    ///
+    /// # Errors
+    /// When the folder or the files cannot be made.
+    pub fn open(dir: &Path, name: &str, kind: SinkKind, timestamps: bool) -> io::Result<Self> {
+        let ext = match kind {
+            SinkKind::Log(LogFormat::Text) => "log",
+            SinkKind::Log(LogFormat::Raw) => "raw.log",
+            SinkKind::Cast { .. } => "cast",
+        };
+        let (file, path, sealer) = new_file(dir, name, "", ext)?;
+        let mut first = Vec::new();
+        let encoder = match kind {
+            SinkKind::Log(LogFormat::Text) => Encoder::Text(TextLog::new(timestamps)),
+            SinkKind::Log(LogFormat::Raw) => Encoder::Raw,
+            SinkKind::Cast { cols, rows } => {
+                let (enc, header) = CastEncoder::new(cols, rows, name);
+                first = header.into_bytes();
+                Encoder::Cast(enc)
             }
         };
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -378,45 +452,13 @@ impl LogSink {
         let err = error.clone();
         let writer = std::thread::Builder::new()
             .name("session-log".into())
-            .spawn(move || {
-                let mut w = BufWriter::new(file);
-                let fail = |e: io::Error| {
-                    if let Ok(mut slot) = err.lock() {
-                        slot.get_or_insert_with(|| e.to_string());
-                    }
-                };
-                while let Ok(msg) = rx.recv() {
-                    let mut close = false;
-                    let mut batch = vec![msg];
-                    // Write what has queued up, then flush once.
-                    while let Ok(m) = rx.try_recv() {
-                        batch.push(m);
-                    }
-                    for m in batch {
-                        match m {
-                            Msg::Data(d) => {
-                                if let Err(e) = w.write_all(&d) {
-                                    fail(e);
-                                    return;
-                                }
-                            }
-                            Msg::Close => close = true,
-                        }
-                    }
-                    if let Err(e) = w.flush() {
-                        fail(e);
-                        return;
-                    }
-                    if close {
-                        return;
-                    }
-                }
-                let _ = w.flush();
-            })?;
+            .spawn(move || write_loop(file, sealer, &rx, &err))?;
+        if !first.is_empty() {
+            let _ = tx.send(Msg::Data(first));
+        }
         Ok(Self {
             path,
-            format,
-            text: (format == LogFormat::Text).then(|| TextLog::new(timestamps)),
+            encoder,
             tx,
             error,
             writer: Some(writer),
@@ -437,38 +479,45 @@ impl LogSink {
 
     /// Terminal output.
     pub fn write(&mut self, bytes: &[u8]) {
-        let data = match &mut self.text {
-            Some(t) => {
+        let data = match &mut self.encoder {
+            Encoder::Text(t) => {
                 let mut s = String::new();
                 t.feed(bytes, &mut s);
                 s.into_bytes()
             }
-            None => bytes.to_vec(),
+            Encoder::Raw => bytes.to_vec(),
+            Encoder::Cast(c) => c.output(bytes).into_bytes(),
         };
         if !data.is_empty() {
             let _ = self.tx.send(Msg::Data(data));
         }
     }
 
-    /// A line of FeroShell's own (start, reconnect, stop), with the time.
-    pub fn note(&mut self, text: &str) {
-        let mut line = String::new();
-        if let Some(t) = &mut self.text {
-            t.finish(&mut line);
-        } else {
-            line.push_str("\r\n");
+    /// The terminal changed size (recordings note it).
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        if let Encoder::Cast(c) = &self.encoder {
+            let _ = self.tx.send(Msg::Data(c.resize(cols, rows).into_bytes()));
         }
-        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-        line.push_str(&format!("--- {now} {text} ---"));
-        line.push_str(if self.format == LogFormat::Raw {
-            "\r\n"
-        } else {
-            "\n"
-        });
+    }
+
+    /// A line of FeroShell's own (start, reconnect, stop), with the time.
+    /// Recordings hold only what the host sent, so they get none.
+    pub fn note(&mut self, text: &str) {
+        let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S");
+        let line = match &mut self.encoder {
+            Encoder::Text(t) => {
+                let mut line = String::new();
+                t.finish(&mut line);
+                line.push_str(&format!("--- {now} {text} ---\n"));
+                line
+            }
+            Encoder::Raw => format!("\r\n--- {now} {text} ---\r\n"),
+            Encoder::Cast(_) => return,
+        };
         let _ = self.tx.send(Msg::Data(line.into_bytes()));
     }
 
-    /// Finish the log: the last line, and everything written to disk.
+    /// Finish the log: the last line and seal, everything on disk.
     pub fn close(mut self) -> PathBuf {
         self.note("log closed");
         let _ = self.tx.send(Msg::Close);
@@ -479,11 +528,70 @@ impl LogSink {
     }
 }
 
+/// The writer thread: writes what comes, seals at least every
+/// [`seal::SEAL_EVERY`] while output comes, and finishes the chain at the
+/// end.
+fn write_loop(
+    file: File,
+    mut sealer: Sealer,
+    rx: &mpsc::Receiver<Msg>,
+    err: &Mutex<Option<String>>,
+) {
+    let fail = |e: io::Error| {
+        if let Ok(mut slot) = err.lock() {
+            slot.get_or_insert_with(|| e.to_string());
+        }
+    };
+    let mut w = BufWriter::new(file);
+    loop {
+        let first = match rx.recv_timeout(seal::SEAL_EVERY) {
+            Ok(m) => Some(m),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            // The sink is gone without a Close: finish anyway.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Msg::Close),
+        };
+        let mut close = false;
+        let mut batch: Vec<Msg> = first.into_iter().collect();
+        // Write what has queued up, then flush once.
+        while let Ok(m) = rx.try_recv() {
+            batch.push(m);
+        }
+        for m in batch {
+            match m {
+                Msg::Data(d) => {
+                    if let Err(e) = w.write_all(&d) {
+                        fail(e);
+                        return;
+                    }
+                    sealer.update(&d);
+                }
+                Msg::Close => close = true,
+            }
+        }
+        // Seal only what is on disk.
+        if let Err(e) = w.flush() {
+            fail(e);
+            return;
+        }
+        if close {
+            let done = w.get_ref().sync_all().and_then(|()| sealer.finish());
+            if let Err(e) = done {
+                fail(e);
+            }
+            return;
+        }
+        if let Err(e) = sealer.maybe_seal() {
+            fail(e);
+            return;
+        }
+    }
+}
+
 impl Drop for LogSink {
     fn drop(&mut self) {
         if self.writer.is_some() {
             let mut rest = String::new();
-            if let Some(t) = &mut self.text {
+            if let Encoder::Text(t) = &mut self.encoder {
                 t.finish(&mut rest);
             }
             if !rest.is_empty() {
@@ -492,6 +600,40 @@ impl Drop for LogSink {
             let _ = self.tx.send(Msg::Close);
         }
     }
+}
+
+/// A log or recording in the log folder.
+#[derive(Debug, Clone)]
+pub struct LogFile {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+/// The newest `limit` logs and recordings in `dir` (not their chains).
+#[must_use]
+pub fn recent(dir: &Path, limit: usize) -> Vec<LogFile> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<LogFile> = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.ends_with(".log") || n.ends_with(".cast")
+        })
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            meta.is_file().then(|| LogFile {
+                path: e.path(),
+                size: meta.len(),
+                modified: meta.modified().ok(),
+            })
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.modified));
+    files.truncate(limit);
+    files
 }
 
 #[cfg(test)]
@@ -591,7 +733,7 @@ mod tests {
     #[test]
     fn writes_a_text_log_and_a_raw_log() {
         let dir = temp_dir("write");
-        let mut log = LogSink::open(&dir, "web 01", LogFormat::Text, false).unwrap();
+        let mut log = LogSink::open(&dir, "web 01", SinkKind::Log(LogFormat::Text), false).unwrap();
         let name = log
             .path()
             .file_name()
@@ -620,19 +762,31 @@ mod tests {
             );
         }
         // Same second, same name: a second file, not appended.
-        let mut again = LogSink::open(&dir, "web 01", LogFormat::Raw, false).unwrap();
+        let mut again =
+            LogSink::open(&dir, "web 01", SinkKind::Log(LogFormat::Raw), false).unwrap();
         again.write(b"\x1b[1mraw\x1b[0m");
         let raw = again.close();
         assert_ne!(raw, path);
         assert!(fs::read(&raw).unwrap().starts_with(b"\x1b[1mraw\x1b[0m"));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        // Each with its chain, and both in the index; both check out.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+        for p in [&path, &raw] {
+            assert!(
+                matches!(
+                    seal::verify(p),
+                    seal::Verdict::Intact { finished: true, .. }
+                ),
+                "{:?}",
+                seal::verify(p)
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn dropping_a_log_keeps_its_last_line() {
         let dir = temp_dir("drop");
-        let mut log = LogSink::open(&dir, "x", LogFormat::Text, false).unwrap();
+        let mut log = LogSink::open(&dir, "x", SinkKind::Log(LogFormat::Text), false).unwrap();
         let path = log.path().to_owned();
         log.write(b"no newline yet");
         drop(log);
@@ -644,6 +798,40 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), "no newline yet\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn saved_output_and_recordings() {
+        let dir = temp_dir("saved");
+        let lines = vec!["$ uptime".to_owned(), " 10:00 up 3 days".to_owned()];
+        let saved = save_lines(&dir, "db", &lines).unwrap();
+        let name = saved.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("db_") && name.ends_with("_saved.log"),
+            "{name}"
+        );
+        let body = fs::read_to_string(&saved).unwrap();
+        assert!(body.ends_with("$ uptime\n 10:00 up 3 days\n"), "{body}");
+        assert!(matches!(
+            seal::verify(&saved),
+            seal::Verdict::Intact { finished: true, .. }
+        ));
+
+        let mut rec =
+            LogSink::open(&dir, "db", SinkKind::Cast { cols: 80, rows: 24 }, false).unwrap();
+        rec.note("not in a recording");
+        rec.write(b"\x1b[32mok\x1b[0m\r\n");
+        rec.resize(100, 30);
+        let cast = rec.close();
+        assert!(cast.to_string_lossy().ends_with(".cast"));
+        let parsed = crate::cast::parse(&fs::read_to_string(&cast).unwrap()).unwrap();
+        assert_eq!((parsed.cols, parsed.rows), (80, 24));
+        assert_eq!(parsed.events.len(), 1);
+        assert_eq!(parsed.events[0].1, "\x1b[32mok\x1b[0m\r\n");
+        assert!(matches!(
+            seal::verify(&cast),
+            seal::Verdict::Intact { finished: true, .. }
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }
