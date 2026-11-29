@@ -65,6 +65,13 @@ pub struct Settings {
     pub log_format: crate::logging::LogFormat,
     /// Start each line of a text log with the time.
     pub log_timestamps: bool,
+    /// Keys changed in the key bindings editor (only those that differ
+    /// from the defaults).
+    pub key_bindings: crate::keys::KeyOverrides,
+    /// The last picks in the command palette, newest first.
+    pub palette_recent: Vec<String>,
+    /// The find bar's regular expression option.
+    pub find_regex: bool,
 }
 
 impl Default for Settings {
@@ -89,6 +96,9 @@ impl Default for Settings {
             log_dir: String::new(),
             log_format: crate::logging::LogFormat::Text,
             log_timestamps: false,
+            key_bindings: crate::keys::KeyOverrides::new(),
+            palette_recent: Vec::new(),
+            find_regex: false,
         }
     }
 }

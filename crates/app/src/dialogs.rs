@@ -738,63 +738,38 @@ pub fn confirm(ctx: &egui::Context, id: &str, title: &str, text: &str, yes: &str
     result
 }
 
-/// Keyboard shortcuts, for the help dialog: (keys, action).
+/// Keyboard shortcuts, for the help dialog: (keys, action). The commands
+/// come from the key table (as the menus and the palette show them), then
+/// the keys that are not commands.
 #[must_use]
-pub fn shortcut_list() -> Vec<(String, &'static str)> {
-    let m = if cfg!(target_os = "macos") {
-        "Cmd+"
-    } else {
-        "Ctrl+Shift+"
-    };
-    vec![
-        (format!("{m}T"), "New connection (quick connect)"),
-        (format!("{m}N"), "New saved session"),
+pub fn shortcut_list(keymap: &crate::keys::Keymap) -> Vec<(String, String)> {
+    let mac = keymap.mac();
+    let mut out: Vec<(String, String)> = crate::keys::Command::ALL
+        .iter()
+        .filter(|c| !keymap.chords(**c).is_empty())
+        .map(|c| (keymap.labels(*c), c.info().title.to_owned()))
+        .collect();
+    let fixed = [
         (
-            format!("{m}W"),
-            "Close tab (in a split or tmux window: close the pane)",
-        ),
-        (format!("{m}C / {m}V"), "Copy / paste"),
-        (format!("{m}A"), "Select all"),
-        (format!("{m}B"), "Show or hide the side pane"),
-        (format!("{m}F"), "Files (SFTP) of the current tab"),
-        (format!("{m}P"), "Port forwards of the current tab"),
-        (
-            format!("{m}E / {m}O"),
-            "Split: the same session again to the right / below (tmux: a tmux split)",
-        ),
-        (
-            if cfg!(target_os = "macos") {
-                "Cmd+Option+arrows".to_owned()
-            } else {
-                "Ctrl+Shift+arrows".to_owned()
-            },
-            "Move to the pane in that direction (split tabs)",
-        ),
-        (
-            format!("{m}I"),
-            "Broadcast input to all panes of the tab, or stop",
-        ),
-        (format!("{m}L"), "Start or stop logging this terminal"),
-        (format!("{m}R"), "Reconnect"),
-        (
-            format!("{m}+ / {m}- / {m}0"),
-            "Larger / smaller / default font (this terminal)",
-        ),
-        (
-            if cfg!(target_os = "macos") {
-                "Cmd+wheel".to_owned()
-            } else {
-                "Ctrl+wheel".to_owned()
-            },
+            if mac { "⌘+wheel" } else { "Ctrl+wheel" },
             "Font size of the terminal under the pointer",
         ),
-        ("Ctrl+Tab / Ctrl+Shift+Tab".into(), "Next / previous tab"),
-        ("Shift+PageUp / PageDown".into(), "Scroll back / forward"),
+        ("Shift+PageUp / PageDown", "Scroll back / forward"),
         (
-            "Shift+drag, Shift+right-click".into(),
+            "Enter / Shift+Enter / Esc",
+            "In the find bar: older match / newer match / close",
+        ),
+        (
+            "Shift+drag, Shift+right-click",
             "Select or open the menu while an app uses the mouse",
         ),
-    ]
+    ];
+    out.extend(
+        fixed
+            .iter()
+            .map(|(k, w)| ((*k).to_owned(), (*w).to_owned())),
+    );
+    out
 }
 
 /// Show something until the user closes it.
