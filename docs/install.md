@@ -87,6 +87,17 @@ Plain Ctrl+C, Ctrl+V and every other Ctrl/Alt combination go to the server.
 Double-click selects a word, triple-click a line. When a program uses the
 mouse (htop, vim, tmux), hold Shift to select text or open the context menu.
 
+## Tools rail
+
+A strip of icons along the window's left edge opens the side pane's tools:
+Sessions, Files (SFTP) and Port forwards from the top, Settings and the pin
+at the bottom. Hover an icon for its name and shortcut; a click opens that
+tool, and a click on the open tool's icon closes it again. With the pin
+off (Settings › Keep tools open), an opened tool is a peek: a click in a
+terminal or connecting somewhere closes it again. Settings › Tools rail
+hides the rail; the tools then open from the View menu, their shortcuts and
+the page row at the top of the side pane, as before.
+
 ## Split panes and broadcast input
 
 A tab can hold up to 16 terminals side by side, each its own connection.

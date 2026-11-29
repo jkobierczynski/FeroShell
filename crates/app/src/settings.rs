@@ -53,6 +53,10 @@ pub struct Settings {
     pub window_size: [f32; 2],
     /// Where downloads go. Empty: the system downloads folder.
     pub download_dir: String,
+    /// Show the tools rail along the window's left edge.
+    pub tools_rail: bool,
+    /// Tools stay open; off: a click in a terminal closes them again.
+    pub tools_pinned: bool,
 }
 
 impl Default for Settings {
@@ -71,6 +75,8 @@ impl Default for Settings {
             side_pane_width: 260.0,
             window_size: [1000.0, 640.0],
             download_dir: String::new(),
+            tools_rail: true,
+            tools_pinned: true,
         }
     }
 }

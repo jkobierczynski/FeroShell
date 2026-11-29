@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! The tools rail: a narrow strip along the window's left edge with an
+//! icon for each tool of the side pane, as in FeroSSH. A click opens that
+//! tool; a click on the open tool's icon closes it again. The pin at the
+//! bottom keeps tools open, or lets a click in a terminal close them
+//! again (a peek).
+//!
+//! The icons are drawn with the painter, not taken from a font, so they
+//! look the same on every system.
+
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
+
+use crate::sidepane::Page;
+
+/// Width of the rail, in points.
+pub const WIDTH: f32 = 40.0;
+
+/// A button on the rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailItem {
+    /// A side pane page.
+    Tool(Page),
+    /// Keep tools open, or let them close again after use.
+    Pin,
+}
+
+/// The tools, top to bottom; Settings sits at the bottom, above the pin.
+const TOP: [Page; 3] = [Page::Sessions, Page::Files, Page::Forwards];
+
+impl RailItem {
+    /// The tooltip, without the shortcut.
+    #[must_use]
+    pub fn name(self, pinned: bool) -> &'static str {
+        match self {
+            RailItem::Tool(Page::Sessions) => "Sessions",
+            RailItem::Tool(Page::Files) => "Files (SFTP)",
+            RailItem::Tool(Page::Forwards) => "Port forwards",
+            RailItem::Tool(Page::Settings) => "Settings",
+            RailItem::Pin if pinned => "Tools stay open (click: a click in a terminal closes them)",
+            RailItem::Pin => "Tools close after use (click: keep them open)",
+        }
+    }
+}
+
+/// What the rail shows.
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    /// The open tool (highlighted).
+    pub open: Option<Page>,
+    /// Tools stay open.
+    pub pinned: bool,
+    /// Whether the shortcuts use Cmd (macOS) or Ctrl+Shift.
+    pub mac: bool,
+}
+
+fn shortcut(item: RailItem, mac: bool) -> Option<String> {
+    let key = match item {
+        RailItem::Tool(Page::Sessions) => "B",
+        RailItem::Tool(Page::Files) => "F",
+        RailItem::Tool(Page::Forwards) => "P",
+        _ => return None,
+    };
+    Some(if mac {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    })
+}
+
+/// The buttons and where they go in a rail of `height` starting at
+/// `top`: the tools from the top, Settings and the pin from the bottom.
+#[must_use]
+pub fn layout(top: Pos2, height: f32) -> Vec<(RailItem, Rect)> {
+    let pad = 4.0;
+    let size = WIDTH - 2.0 * pad;
+    let step = size + pad;
+    let mut out: Vec<(RailItem, Rect)> = TOP
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            #[allow(clippy::cast_precision_loss)]
+            let y = top.y + pad + i as f32 * step;
+            (
+                RailItem::Tool(*p),
+                Rect::from_min_size(pos2(top.x + pad, y), Vec2::splat(size)),
+            )
+        })
+        .collect();
+    let last_top = out.last().map_or(top.y, |(_, r)| r.max.y);
+    for (n, item) in [RailItem::Pin, RailItem::Tool(Page::Settings)]
+        .into_iter()
+        .enumerate()
+    {
+        #[allow(clippy::cast_precision_loss)]
+        let y = top.y + height - pad - size - n as f32 * step;
+        // A window too short for both groups: the tools win.
+        if y >= last_top + pad {
+            out.push((
+                item,
+                Rect::from_min_size(pos2(top.x + pad, y), Vec2::splat(size)),
+            ));
+        }
+    }
+    out
+}
+
+/// Draw the rail into `ui` (a narrow panel); returns the button clicked.
+pub fn show(ui: &mut egui::Ui, look: Look) -> Option<RailItem> {
+    let area = ui.max_rect();
+    let visuals = ui.visuals().clone();
+    let text = visuals.text_color();
+    let accent = visuals.selection.stroke.color;
+    let mut clicked = None;
+    for (item, rect) in layout(area.min, area.height()) {
+        let id = egui::Id::unique(("rail", format!("{item:?}")));
+        let r = ui.interact(rect, id, Sense::click());
+        let open = matches!(item, RailItem::Tool(p) if look.open == Some(p));
+        let on = open || (item == RailItem::Pin && look.pinned);
+        let painter = ui.painter();
+        if open {
+            painter.rect_filled(rect, 4.0, visuals.selection.bg_fill.gamma_multiply(0.6));
+            // The accent bar on the outer side of the open tool.
+            let inset = rect.height() / 4.0;
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(area.min.x, rect.min.y + inset),
+                    pos2(area.min.x + 3.0, rect.max.y - inset),
+                ),
+                1.0,
+                accent,
+            );
+        } else if r.is_pointer_button_down_on() {
+            painter.rect_filled(rect, 4.0, text.gamma_multiply(0.16));
+        } else if r.hovered() {
+            painter.rect_filled(rect, 4.0, text.gamma_multiply(0.08));
+        }
+        let colour = if on { text } else { text.gamma_multiply(0.6) };
+        icon(painter, rect.shrink(8.0), item, colour, look.pinned);
+        let tip = match shortcut(item, look.mac) {
+            Some(k) => format!("{} ({k})", item.name(look.pinned)),
+            None => item.name(look.pinned).to_owned(),
+        };
+        if r.on_hover_text(tip).clicked() {
+            clicked = Some(item);
+        }
+    }
+    clicked
+}
+
+/// Paint `item`'s icon in `r`.
+fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
+    let s = Stroke::new(1.6, c);
+    let (w, h) = (r.width(), r.height());
+    let at = |x: f32, y: f32| pos2(r.min.x + x * w, r.min.y + y * h);
+    match item {
+        // A stack of three servers, each with a light.
+        RailItem::Tool(Page::Sessions) => {
+            for i in 0..3 {
+                #[allow(clippy::cast_precision_loss)]
+                let y = i as f32 * 0.36;
+                let unit = Rect::from_min_max(at(0.0, y), at(1.0, y + 0.28));
+                p.rect_stroke(unit, 2.0, s, egui::StrokeKind::Middle);
+                p.circle_filled(at(0.8, y + 0.14), 1.4, c);
+            }
+        }
+        // A folder.
+        RailItem::Tool(Page::Files) => {
+            let pts = vec![
+                at(0.0, 0.15),
+                at(0.38, 0.15),
+                at(0.5, 0.3),
+                at(1.0, 0.3),
+                at(1.0, 0.9),
+                at(0.0, 0.9),
+            ];
+            p.add(egui::Shape::closed_line(pts, s));
+            p.line_segment([at(0.0, 0.42), at(1.0, 0.42)], s);
+        }
+        // Two arrows, one each way.
+        RailItem::Tool(Page::Forwards) => {
+            p.line_segment([at(0.0, 0.32), at(1.0, 0.32)], s);
+            p.line_segment([at(1.0, 0.32), at(0.75, 0.12)], s);
+            p.line_segment([at(1.0, 0.32), at(0.75, 0.52)], s);
+            p.line_segment([at(1.0, 0.72), at(0.0, 0.72)], s);
+            p.line_segment([at(0.0, 0.72), at(0.25, 0.52)], s);
+            p.line_segment([at(0.0, 0.72), at(0.25, 0.92)], s);
+        }
+        // A gear: a ring with eight teeth.
+        RailItem::Tool(Page::Settings) => {
+            let centre = r.center();
+            let radius = w.min(h) * 0.3;
+            p.circle_stroke(centre, radius, s);
+            p.circle_stroke(centre, radius * 0.35, s);
+            for i in 0..8 {
+                #[allow(clippy::cast_precision_loss)]
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment(
+                    [centre + d * radius, centre + d * (radius + w * 0.17)],
+                    Stroke::new(2.6, c),
+                );
+            }
+        }
+        // A pushpin, filled when pinned.
+        RailItem::Pin => {
+            let head = Rect::from_min_max(at(0.3, 0.0), at(0.7, 0.45));
+            if pinned {
+                p.rect_filled(head, 2.0, c);
+            } else {
+                p.rect_stroke(head, 2.0, s, egui::StrokeKind::Middle);
+            }
+            p.line_segment([at(0.15, 0.5), at(0.85, 0.5)], s);
+            p.line_segment([at(0.5, 0.5), at(0.5, 1.0)], s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_from_the_top_settings_and_pin_from_the_bottom() {
+        let l = layout(Pos2::ZERO, 600.0);
+        let items: Vec<RailItem> = l.iter().map(|(i, _)| *i).collect();
+        assert_eq!(
+            items,
+            [
+                RailItem::Tool(Page::Sessions),
+                RailItem::Tool(Page::Files),
+                RailItem::Tool(Page::Forwards),
+                RailItem::Pin,
+                RailItem::Tool(Page::Settings),
+            ]
+        );
+        assert_eq!(l[0].1.min, pos2(4.0, 4.0));
+        assert_eq!(l[3].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[4].1.max.y < l[3].1.min.y);
+    }
+
+    #[test]
+    fn a_short_window_keeps_the_tools() {
+        let l = layout(Pos2::ZERO, 130.0);
+        assert_eq!(l.len(), 3);
+    }
+}

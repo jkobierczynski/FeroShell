@@ -20,6 +20,7 @@ mod fonts;
 mod forwards;
 mod input;
 mod profiles;
+mod rail;
 mod reconnect;
 mod render;
 mod selection;
