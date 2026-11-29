@@ -1407,9 +1407,13 @@ impl App {
             }
             let body = Rect::from_min_max(rect.min + Vec2::new(0.0, header), rect.max);
             let fan: &[Box<dyn TermIo>] = if focused { &targets } else { &[] };
-            if self.pane_view(ui, i, body, keyboard && focused, split, fan) && !focused {
+            if self.pane_view(ui, i, body, keyboard && focused, split, fan) {
                 clicked = Some(id);
             }
+        }
+        // A peek at a tool ends with a click in a terminal.
+        if clicked.is_some() && !self.settings.settings.tools_pinned {
+            self.side_pane_open = false;
         }
         if let Some(id) = clicked {
             self.actions.push(Action::Focus(id));
@@ -2207,7 +2211,12 @@ impl App {
                     }
                 }
                 Action::DeleteProfile(id) => self.modal = Some(Modal::ConfirmDelete(id)),
-                Action::Connect(p) => self.open_tab(ctx, p),
+                Action::Connect(p) => {
+                    self.open_tab(ctx, p);
+                    if !self.settings.settings.tools_pinned {
+                        self.side_pane_open = false;
+                    }
+                }
                 Action::CloseTab(id) => {
                     let connected = self
                         .group_of(id)
@@ -2656,6 +2665,33 @@ impl eframe::App for App {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         }
         self.drag_and_drop(&ctx);
+        if self.settings.settings.tools_rail {
+            let look = crate::rail::Look {
+                open: self.side_pane_open.then_some(self.side_pane.page),
+                pinned: self.settings.settings.tools_pinned,
+                mac: cfg!(target_os = "macos"),
+            };
+            let clicked = egui::Panel::left("rail")
+                .resizable(false)
+                .exact_size(crate::rail::WIDTH)
+                .show(ui, |ui| crate::rail::show(ui, look))
+                .inner;
+            match clicked {
+                Some(crate::rail::RailItem::Tool(page)) => {
+                    if self.side_pane_open && self.side_pane.page == page {
+                        self.side_pane_open = false;
+                    } else {
+                        self.side_pane.page = page;
+                        self.side_pane_open = true;
+                    }
+                }
+                Some(crate::rail::RailItem::Pin) => {
+                    let s = &mut self.settings.settings;
+                    s.tools_pinned = !s.tools_pinned;
+                }
+                None => {}
+            }
+        }
         let mut file_toasts = Vec::new();
         if self.side_pane_open {
             let paths = self.paths.clone();

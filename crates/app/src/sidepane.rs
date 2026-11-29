@@ -82,12 +82,22 @@ impl SidePane {
         settings: &mut Settings,
         files: &FileInfo<'_>,
     ) -> Option<PaneAction> {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.page, Page::Sessions, "Sessions");
-            ui.selectable_value(&mut self.page, Page::Files, "Files");
-            ui.selectable_value(&mut self.page, Page::Forwards, "Forwards");
-            ui.selectable_value(&mut self.page, Page::Settings, "Settings");
-        });
+        if settings.tools_rail {
+            // The rail picks the page; the pane says which it is.
+            ui.heading(match self.page {
+                Page::Sessions => "Sessions",
+                Page::Files => "Files",
+                Page::Forwards => "Port forwards",
+                Page::Settings => "Settings",
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.page, Page::Sessions, "Sessions");
+                ui.selectable_value(&mut self.page, Page::Files, "Files");
+                ui.selectable_value(&mut self.page, Page::Forwards, "Forwards");
+                ui.selectable_value(&mut self.page, Page::Settings, "Settings");
+            });
+        }
         ui.separator();
         match self.page {
             Page::Sessions => self.sessions(ui, profiles, ssh_hosts),
@@ -465,6 +475,9 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) {
             ui.selectable_value(&mut s.tab_bar, TabBar::Always, "Always");
         });
     ui.checkbox(&mut s.side_pane_open, "Open the side pane at start");
+    ui.checkbox(&mut s.tools_rail, "Tools rail along the left edge");
+    ui.checkbox(&mut s.tools_pinned, "Keep tools open")
+        .on_hover_text("Off: a click in a terminal closes the side pane again");
     ui.checkbox(&mut s.confirm_close, "Ask before closing connected tabs");
 
     ui.add_space(8.0);
