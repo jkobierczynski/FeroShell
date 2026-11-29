@@ -34,6 +34,9 @@ fontique = "0.11"
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 # Already in the tree through russh; seals logs (hash chains).
 sha2 = { version = "0.11", default-features = false }
+# Already in the tree through alacritty_terminal's search; says what is
+# wrong with a find pattern (the search engine only says it failed).
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "time", "fs", "io-util", "net"] }
 # Settings and saved sessions are TOML, so they can be edited by hand.

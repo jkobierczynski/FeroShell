@@ -1511,6 +1511,7 @@ dependencies = [
  "feroshell-platform",
  "fontique",
  "jiff",
+ "regex-syntax",
  "serde",
  "sha2",
  "tokio",
