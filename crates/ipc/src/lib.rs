@@ -46,7 +46,7 @@ pub mod mux;
 pub mod userauth;
 
 /// Protocol version, in every frame. Bump on any change on the wire.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Largest body of a frame.
 pub const MAX_FRAME: usize = 1 << 20;
@@ -186,6 +186,21 @@ pub enum AuthResult {
         remaining: Vec<AuthMethod>,
         partial_success: bool,
     },
+}
+
+/// How the worker is confined, reported once in [`Message::Ready`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sandbox {
+    /// Confined; `detail` says how, for the user (e.g. "seccomp, Landlock
+    /// ABI 6").
+    On { detail: String },
+    /// The sandbox could not be applied. The worker serves nothing after
+    /// reporting this; the window refuses to use it.
+    Failed { reason: String },
+    /// Turned off by the user (`--no-sandbox`).
+    Off,
+    /// This platform has no worker sandbox (yet).
+    Unsupported,
 }
 
 /// The algorithms the key exchange picked.
@@ -372,8 +387,11 @@ pub enum Message {
     },
 
     // ---- worker → window -------------------------------------------------
-    /// The worker is running.
-    Ready,
+    /// The worker is running, and how it is confined. Always its first
+    /// message.
+    Ready {
+        sandbox: Sandbox,
+    },
     /// Open the transport to `host:port` as stream `chan`.
     OpenTransport {
         req: u32,
@@ -477,7 +495,7 @@ impl Message {
             | M::Sftp { .. }
             | M::Disconnect { .. }
             | M::Resize { .. } => side == Side::Window,
-            M::Ready
+            M::Ready { .. }
             | M::OpenTransport { .. }
             | M::HostKeyUnknown { .. }
             | M::KnownHostsWrite { .. }
@@ -1145,7 +1163,21 @@ impl Message {
                 w.u32(*chan);
                 w_pty(w, pty);
             }
-            M::Ready => w.u8(40),
+            M::Ready { sandbox } => {
+                w.u8(40);
+                match sandbox {
+                    Sandbox::On { detail } => {
+                        w.u8(0);
+                        w.str(detail);
+                    }
+                    Sandbox::Failed { reason } => {
+                        w.u8(1);
+                        w.str(reason);
+                    }
+                    Sandbox::Off => w.u8(2),
+                    Sandbox::Unsupported => w.u8(3),
+                }
+            }
             M::OpenTransport {
                 req,
                 chan,
@@ -1323,7 +1355,15 @@ impl Message {
                 chan: r.u32()?,
                 pty: r_pty(&mut r)?,
             },
-            40 => M::Ready,
+            40 => M::Ready {
+                sandbox: match r.u8()? {
+                    0 => Sandbox::On { detail: r.str()? },
+                    1 => Sandbox::Failed { reason: r.str()? },
+                    2 => Sandbox::Off,
+                    3 => Sandbox::Unsupported,
+                    _ => return Err(DecodeError("bad sandbox state")),
+                },
+            },
             41 => M::OpenTransport {
                 req: r.u32()?,
                 chan: r.u32()?,
