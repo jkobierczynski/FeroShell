@@ -671,6 +671,89 @@ fn theme_settings(ui: &mut egui::Ui, s: &mut Settings, custom: &[String]) {
     });
 }
 
+fn highlight_settings(ui: &mut egui::Ui, s: &mut Settings) {
+    use crate::highlight::{HighlightRule, IP, check, parse_colour};
+    ui.checkbox(
+        &mut s.highlight,
+        "Colour keywords (errors, warnings, IP addresses)",
+    );
+    ui.collapsing("Keyword rules", |ui| {
+        ui.weak(
+            "Plain text matches whole words; tick regex for a regular expression. \
+             @ip stands for IP addresses. Stop: the view stops following new output \
+             at a line that matches (Shift+End or scrolling to the bottom follows again).",
+        );
+        let mut remove = None;
+        let mut swap = None;
+        let n = s.highlight_rules.len();
+        for (i, r) in s.highlight_rules.iter_mut().enumerate() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut r.enabled, "");
+                ui.add(
+                    egui::TextEdit::singleline(&mut r.name)
+                        .hint_text("name")
+                        .desired_width(90.0),
+                );
+                let mut rgb = parse_colour(&r.colour).map_or([224, 176, 64], |c| [c.0, c.1, c.2]);
+                if ui.color_edit_button_srgb(&mut rgb).changed() {
+                    r.colour = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+                }
+            });
+            ui.add(
+                egui::TextEdit::singleline(&mut r.pattern)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text(format!("text, regex or {IP}"))
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut r.regex, "regex");
+                ui.checkbox(&mut r.case_sensitive, "Aa");
+                ui.checkbox(&mut r.background, "background");
+                ui.checkbox(&mut r.stop, "stop");
+            });
+            if let Err(e) = check(r) {
+                ui.colored_label(egui::Color32::from_rgb(0xe0, 0x60, 0x50), e);
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(i > 0, egui::Button::new("▲").small())
+                    .clicked()
+                {
+                    swap = Some(i - 1);
+                }
+                if ui
+                    .add_enabled(i + 1 < n, egui::Button::new("▼").small())
+                    .clicked()
+                {
+                    swap = Some(i);
+                }
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = swap {
+            s.highlight_rules.swap(i, i + 1);
+        }
+        if let Some(i) = remove {
+            s.highlight_rules.remove(i);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Add rule").clicked() {
+                s.highlight_rules.push(HighlightRule {
+                    name: "New rule".into(),
+                    ..HighlightRule::default()
+                });
+            }
+            if ui.button("Default rules").clicked() {
+                s.highlight_rules = HighlightRule::defaults();
+            }
+        });
+    });
+}
+
 fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> Option<PaneAction> {
     let mut action = None;
     ui.heading("Terminal");
@@ -701,6 +784,7 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> O
     });
     ui.weak("Font changes apply at once; scrollback applies to new tabs.");
     theme_settings(ui, s, files.custom_themes);
+    highlight_settings(ui, s);
     ui.checkbox(&mut s.copy_on_select, "Copy selected text automatically");
     ui.checkbox(&mut s.allow_title_change, "Let servers set the tab title");
     ui.checkbox(

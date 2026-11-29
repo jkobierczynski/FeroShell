@@ -81,6 +81,10 @@ pub struct Settings {
     pub theme: String,
     /// Themes by host or tag; the first match wins.
     pub theme_rules: Vec<crate::theme::ThemeRule>,
+    /// Colour keywords (errors, warnings, IP addresses, own rules).
+    pub highlight: bool,
+    /// The keyword rules; earlier ones win where matches overlap.
+    pub highlight_rules: Vec<crate::highlight::HighlightRule>,
     /// Themes saved for one session: saved sessions by their id, other
     /// hosts by name.
     pub session_themes: std::collections::BTreeMap<String, String>,
@@ -115,6 +119,8 @@ impl Default for Settings {
             find_regex: false,
             theme: crate::theme::DEFAULT.into(),
             theme_rules: crate::theme::ThemeRule::defaults(),
+            highlight: true,
+            highlight_rules: crate::highlight::HighlightRule::defaults(),
             session_themes: std::collections::BTreeMap::new(),
         }
     }

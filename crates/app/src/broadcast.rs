@@ -77,6 +77,10 @@ impl TermIo for Fanout<'_> {
     fn send_mouse(&self, bytes: Vec<u8>) {
         self.primary.send_mouse(bytes);
     }
+
+    fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
+        self.primary.take_stop()
+    }
 }
 
 #[cfg(test)]

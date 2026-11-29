@@ -112,6 +112,20 @@ enum State {
     Osc,
     /// `ESC` inside an OSC (`ESC \` ends it).
     OscEsc,
+    /// In a CSI (after `ESC [`), up to its final byte.
+    Csi,
+}
+
+/// The longest line of output looked at for stop rules (bytes).
+const MAX_LINE: usize = 4096;
+
+/// A line of output a stop rule matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopHit {
+    /// Its number, counting the lines of output ([`Scanner::lines`]).
+    pub line: u64,
+    /// The rule's name.
+    pub rule: String,
 }
 
 /// The longest OSC body kept to look at (an OSC 133 is a few bytes, an
@@ -141,6 +155,14 @@ pub struct Scanner {
     prompt_host: Option<String>,
     /// Notifications (OSC 9, OSC 777) not yet taken.
     notes: Vec<Note>,
+    /// The text of the line being output, escapes left out.
+    line: Vec<u8>,
+    /// A carriage return came: the next text starts the line again.
+    cr: bool,
+    /// Lines of output so far.
+    lines: u64,
+    /// The first line a stop rule matched, not yet taken.
+    stop: Option<StopHit>,
 }
 
 /// The folder in a `user@host:dir$ ` prompt (bash's default on Debian and
@@ -291,6 +313,17 @@ pub fn start_in(dir: &str) -> Option<String> {
 }
 
 impl Scanner {
+    /// Lines of output so far.
+    #[must_use]
+    pub fn lines(&self) -> u64 {
+        self.lines
+    }
+
+    /// The first line a stop rule matched since the last call.
+    pub fn take_stop(&mut self) -> Option<StopHit> {
+        self.stop.take()
+    }
+
     /// The notifications asked for since the last call.
     pub fn take_notes(&mut self) -> Vec<Note> {
         std::mem::take(&mut self.notes)
@@ -321,13 +354,57 @@ impl Scanner {
     pub fn scan(&mut self, bytes: &[u8]) -> Vec<Piece> {
         let mut pieces = Vec::new();
         let mut from = 0;
+        let rules = crate::highlight::current();
+        let stops = rules.has_stop();
         for (i, &b) in bytes.iter().enumerate() {
             let ended = match (self.state, b) {
                 (State::Ground, 0x1b) => {
                     self.state = State::Esc;
                     false
                 }
+                (State::Ground, b'\n') => {
+                    if stops && self.stop.is_none() {
+                        let text = String::from_utf8_lossy(&self.line);
+                        if let Some(rule) = rules.stop_match(&text) {
+                            self.stop = Some(StopHit {
+                                line: self.lines,
+                                rule: rule.to_owned(),
+                            });
+                        }
+                    }
+                    self.lines += 1;
+                    self.line.clear();
+                    self.cr = false;
+                    false
+                }
+                (State::Ground, b'\r') => {
+                    self.cr = true;
+                    false
+                }
+                (State::Ground, b) if b >= 0x20 && b != 0x7f => {
+                    if self.cr {
+                        self.line.clear();
+                        self.cr = false;
+                    }
+                    if self.line.len() < MAX_LINE {
+                        self.line.push(b);
+                    }
+                    false
+                }
                 (State::Ground, _) => false,
+                (State::Esc, b'[') => {
+                    self.state = State::Csi;
+                    false
+                }
+                (State::Csi, 0x1b) => {
+                    self.state = State::Esc;
+                    false
+                }
+                (State::Csi, 0x40..=0x7e | 0x18 | 0x1a) => {
+                    self.state = State::Ground;
+                    false
+                }
+                (State::Csi, _) => false,
                 (State::Esc, b']') => {
                     self.state = State::Osc;
                     self.body.clear();
@@ -722,6 +799,37 @@ mod tests {
             parse_note("777;notify;t\u{1b}x;b").map(|n| n.title),
             Some(Some("t x".into()))
         );
+    }
+
+    #[test]
+    fn finds_stop_lines_in_coloured_output() {
+        crate::highlight::set(crate::highlight::Highlighter::new(
+            &[crate::highlight::HighlightRule {
+                name: "Boom".into(),
+                pattern: "boom".into(),
+                stop: true,
+                ..crate::highlight::HighlightRule::default()
+            }],
+            true,
+        ));
+        let mut s = Scanner::default();
+        // Escapes are not text; CRLF ends a line; a CR alone starts it again.
+        s.scan(b"one\r\ntwo \x1b[1;31mbo");
+        assert_eq!(s.take_stop(), None, "not before the line ends");
+        s.scan(b"om\x1b[0m!\r\nthree\rboom over\rplain\nboom\n");
+        assert_eq!(
+            s.take_stop(),
+            Some(StopHit {
+                line: 1,
+                rule: "Boom".into()
+            })
+        );
+        assert_eq!(s.lines(), 4);
+        // The third line was overwritten by "plain"; line 3 matched while
+        // line 1 was not taken yet, so the next hit is line 5.
+        s.scan(b"x\nboom\n");
+        assert_eq!(s.take_stop().map(|h| h.line), Some(5));
+        crate::highlight::set(crate::highlight::Highlighter::default());
     }
 
     #[test]

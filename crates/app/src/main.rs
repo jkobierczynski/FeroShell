@@ -21,6 +21,7 @@ mod files;
 mod find;
 mod fonts;
 mod forwards;
+mod highlight;
 mod input;
 mod keys;
 mod links;

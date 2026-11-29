@@ -810,6 +810,7 @@ impl SessionHandle {
             pane,
             terminal,
             cmd: self.cmd.clone(),
+            shared: self.shared.clone(),
         })
     }
 
@@ -922,11 +923,24 @@ pub struct PaneIo {
     pane: PaneId,
     terminal: Arc<Mutex<Terminal>>,
     cmd: mpsc::UnboundedSender<Cmd>,
+    shared: Arc<Shared>,
+}
+
+/// A stop rule's hit in one terminal (`None`: the shell, else a tmux pane).
+fn take_stop(shared: &Shared, pane: Option<PaneId>) -> Option<(crate::shell::StopHit, u64)> {
+    let mut scanners = lock(&shared.scanners);
+    let s = scanners.get_mut(&pane)?;
+    let hit = s.take_stop()?;
+    Some((hit, s.lines()))
 }
 
 impl crate::view::TermIo for PaneIo {
     fn terminal(&self) -> MutexGuard<'_, Terminal> {
         lock(&self.terminal)
+    }
+
+    fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
+        take_stop(&self.shared, Some(self.pane))
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -980,6 +994,10 @@ impl crate::view::TermIo for ShellIo {
 impl crate::view::TermIo for SessionHandle {
     fn terminal(&self) -> MutexGuard<'_, Terminal> {
         SessionHandle::terminal(self)
+    }
+
+    fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
+        take_stop(&self.shared, None)
     }
 
     fn send(&self, bytes: Vec<u8>) {
