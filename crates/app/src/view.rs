@@ -54,6 +54,8 @@ pub struct ViewOutput {
     pub zoom: f32,
     /// An entry of [`TerminalView::menu`] chosen in the context menu.
     pub menu: Option<u32>,
+    /// A link to open: Ctrl+click (Cmd+click on macOS) or the context menu.
+    pub open_link: Option<crate::render::Link>,
 }
 
 /// An extra entry for a terminal's context menu, set by the window before
@@ -89,6 +91,8 @@ pub struct TerminalView {
     pub menu: Vec<MenuItem>,
     /// The colours to draw with, set by the window before drawing.
     pub theme: crate::theme::Theme,
+    /// The link under the pointer when the context menu opened.
+    menu_link: Option<crate::render::Link>,
     /// The find bar's current match.
     pub current_mark: Option<crate::find::Hit>,
 }
@@ -214,6 +218,7 @@ impl TerminalView {
             &self.theme,
         );
         paint(ui.painter(), &frame, area, cell, font);
+        let hovered_link = self.link_hover(ui, &response, &frame, area, cell);
 
         if keyboard {
             if let Some(c) = &frame.cursor {
@@ -238,11 +243,58 @@ impl TerminalView {
         } else {
             self.pointer(&ctx, session, &frame, area, cell, copy_on_select, &mut out);
         }
+        if response.secondary_clicked() {
+            self.menu_link.clone_from(&hovered_link);
+        }
         self.context_menu(&response, session, &mut out);
-        if response.hovered() {
+        if hovered_link.is_some() && ctx.input(|i| i.modifiers.command) {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        } else if response.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
         out
+    }
+
+    /// The link under the pointer: underlined, with its real target in a
+    /// tooltip (an OSC 8 link's text need not say where it goes).
+    fn link_hover(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        frame: &Frame,
+        area: Rect,
+        cell: Vec2,
+    ) -> Option<crate::render::Link> {
+        let pos = response.hover_pos()?;
+        let link = link_at(frame, area, cell, pos)?.clone();
+        #[allow(clippy::cast_precision_loss)]
+        let y = area.min.y + (link.row + 1) as f32 * cell.y - 1.0;
+        #[allow(clippy::cast_precision_loss)]
+        let (x0, x1) = (
+            area.min.x + link.start as f32 * cell.x,
+            area.min.x + link.end as f32 * cell.x,
+        );
+        let fg = color(self.theme.foreground);
+        ui.painter().hline(x0..=x1, y, Stroke::new(1.0, fg));
+        let key = if cfg!(target_os = "macos") {
+            "Cmd"
+        } else {
+            "Ctrl"
+        };
+        let what = match crate::links::classify(&link.url) {
+            Ok(crate::links::Target::Web(_)) => format!("{key}+click to open in the browser"),
+            Ok(crate::links::Target::Ssh(_)) => format!("{key}+click to connect in a new tab"),
+            Ok(crate::links::Target::Sftp(_)) => {
+                format!("{key}+click to open its files in a new tab")
+            }
+            Err(e) => format!("Not opened: {e}"),
+        };
+        let url = link.url.clone();
+        response.clone().on_hover_ui_at_pointer(|ui| {
+            ui.label(egui::RichText::new(url).monospace());
+            ui.weak(what);
+        });
+        Some(link)
     }
 
     fn keyboard(
@@ -382,6 +434,18 @@ impl TerminalView {
                     pressed,
                     ..
                 } => {
+                    // Ctrl+click (Cmd+click) on a link opens it, before the
+                    // application or a selection gets the click.
+                    if button == egui::PointerButton::Primary
+                        && mods.command
+                        && area.contains(pos)
+                        && let Some(l) = link_at(frame, area, cell, pos)
+                    {
+                        if pressed {
+                            out.open_link = Some(l.clone());
+                        }
+                        continue;
+                    }
                     let b = match button {
                         egui::PointerButton::Primary => MouseButton::Left,
                         egui::PointerButton::Middle => MouseButton::Middle,
@@ -535,6 +599,21 @@ impl TerminalView {
             return;
         }
         response.context_menu(|ui| {
+            if let Some(l) = self.menu_link.clone() {
+                let open_ok = crate::links::classify(&l.url).is_ok();
+                if ui
+                    .add_enabled(open_ok, egui::Button::new("Open link"))
+                    .clicked()
+                {
+                    out.open_link = Some(l.clone());
+                    ui.close();
+                }
+                if ui.button("Copy link").clicked() {
+                    out.copy = Some(l.url.clone());
+                    ui.close();
+                }
+                ui.separator();
+            }
             let has_selection = self.selection.as_ref().is_some_and(|s| !s.is_empty());
             if ui
                 .add_enabled(has_selection, egui::Button::new("Copy"))
@@ -589,6 +668,17 @@ impl TerminalView {
             }
         });
     }
+}
+
+/// The link at `pos`, if any.
+fn link_at(frame: &Frame, area: Rect, cell: Vec2, pos: Pos2) -> Option<&crate::render::Link> {
+    let rel = pos - area.min;
+    if rel.x < 0.0 || rel.y < 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (col, row) = ((rel.x / cell.x) as usize, (rel.y / cell.y) as usize);
+    frame.links.iter().find(|l| l.contains(row, col))
 }
 
 fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &FontId) {

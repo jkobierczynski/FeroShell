@@ -279,6 +279,28 @@ name, text below 3:1 contrast on its background) is named in the menu
 with the reason. Colours a program sets for itself (OSC 4, 10, 11) still
 win over the theme.
 
+## Links
+
+Web addresses in the output (`https://…`, `http://…`) and links a program
+marks with OSC 8 (as `ls --hyperlink`, `gcc`, `systemd` and others print)
+are underlined when the pointer is on them, and a tooltip shows where the
+link really goes. **Ctrl+click** (Cmd+click on macOS) opens it; the
+right-click menu has *Open link* and *Copy link*.
+
+- Web pages open in your browser.
+- `ssh://[user@]host[:port]` connects in a new tab, and
+  `sftp://[user@]host[:port]` opens a new tab with Files; both go through
+  `~/.ssh/config` as `ssh` would. (The folder in an `sftp://` link is not
+  used yet; Files starts in the home folder.)
+- An OSC 8 link whose text is not the address it opens (text
+  `https://bank.example` leading to another site) is shown first, and
+  opens only after you confirm.
+- Every other kind of link (`file:`, `mailto:`, custom schemes) is never
+  opened; the tooltip says so.
+
+A URL is found within one screen line: one that wraps onto the next line
+is cut at the line's end.
+
 ## Logs and recordings
 
 **Logging.** Session › Start logging (Ctrl+Shift+L) writes what the

@@ -9,7 +9,7 @@
 
 use fero_core::term::Terminal;
 pub use fero_core::term::alacritty_terminal::term::TermMode;
-use fero_core::term::alacritty_terminal::term::cell::Flags;
+use fero_core::term::alacritty_terminal::term::cell::{Flags, Hyperlink};
 use fero_core::term::alacritty_terminal::term::color::Colors;
 use fero_core::term::alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
@@ -141,6 +141,31 @@ pub struct Frame {
     /// The cursor's colour, and of the text under a block cursor.
     pub cursor_color: Rgb,
     pub cursor_text: Rgb,
+    /// The links on screen.
+    pub links: Vec<Link>,
+}
+
+/// A link on screen: an OSC 8 hyperlink or a URL in the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub row: usize,
+    /// First column, and the column after the last.
+    pub start: usize,
+    pub end: usize,
+    /// Where it leads.
+    pub url: String,
+    /// Set by the program (OSC 8): the text shown may differ from `url`.
+    pub explicit: bool,
+    /// The text shown for it.
+    pub text: String,
+}
+
+impl Link {
+    /// Whether the cell at `row`, `col` is part of it.
+    #[must_use]
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        row == self.row && (self.start..self.end).contains(&col)
+    }
 }
 
 /// Find matches to highlight: all of them, and the current one.
@@ -172,6 +197,10 @@ pub fn snapshot(
     let rows = terminal.rows();
     let cols = terminal.cols();
     let mut lines: Vec<Vec<Run>> = vec![Vec::new(); rows];
+    // Per row: the characters with their columns (to find URLs in), and
+    // the cells with an OSC 8 hyperlink.
+    let mut chars: Vec<Vec<(usize, char)>> = vec![Vec::new(); rows];
+    let mut hyper: Vec<Vec<(usize, Hyperlink)>> = vec![Vec::new(); rows];
 
     for indexed in content.display_iter {
         let cell = indexed.cell;
@@ -189,6 +218,10 @@ pub fn snapshot(
             continue;
         }
         let col = point.column.0;
+        chars[row].push((col, if cell.c == '\0' { ' ' } else { cell.c }));
+        if let Some(h) = cell.hyperlink() {
+            hyper[row].push((col, h));
+        }
         let flags = cell.flags;
         let mut fg_color = cell.fg;
         if flags.contains(Flags::DIM)
@@ -285,10 +318,12 @@ pub fn snapshot(
         })
         .flatten();
 
+    let links = find_links(&chars, &hyper);
     Frame {
         cols,
         rows,
         lines,
+        links,
         cursor,
         display_offset: offset,
         history: terminal.history_size(),
@@ -297,6 +332,66 @@ pub fn snapshot(
         cursor_color: resolve(Color::Named(NamedColor::Cursor), colors, theme),
         cursor_text: theme.cursor_text,
     }
+}
+
+/// The links of each row: OSC 8 hyperlinks (a run of cells with the same
+/// link), then URLs in the text that do not overlap one.
+fn find_links(chars: &[Vec<(usize, char)>], hyper: &[Vec<(usize, Hyperlink)>]) -> Vec<Link> {
+    let mut links = Vec::new();
+    for (row, cells) in hyper.iter().enumerate() {
+        let mut current: Option<(Link, &Hyperlink)> = None;
+        for (col, h) in cells {
+            match &mut current {
+                Some((l, prev)) if *prev == h && l.end + 1 >= *col => l.end = col + 1,
+                _ => {
+                    if let Some((l, _)) = current.take() {
+                        links.push(l);
+                    }
+                    current = Some((
+                        Link {
+                            row,
+                            start: *col,
+                            end: col + 1,
+                            url: h.uri().to_owned(),
+                            explicit: true,
+                            text: String::new(),
+                        },
+                        h,
+                    ));
+                }
+            }
+        }
+        if let Some((l, _)) = current {
+            links.push(l);
+        }
+    }
+    for l in &mut links {
+        l.text = chars[l.row]
+            .iter()
+            .filter(|(c, _)| (l.start..l.end).contains(c))
+            .map(|(_, ch)| *ch)
+            .collect::<String>()
+            .trim()
+            .to_owned();
+    }
+    for (row, cells) in chars.iter().enumerate() {
+        for (start, end, url) in crate::links::find_urls(cells) {
+            let overlaps = links
+                .iter()
+                .any(|l| l.row == row && l.start < end && start < l.end);
+            if !overlaps {
+                links.push(Link {
+                    row,
+                    start,
+                    end,
+                    text: url.clone(),
+                    url,
+                    explicit: false,
+                });
+            }
+        }
+    }
+    links
 }
 
 #[cfg(test)]
@@ -330,6 +425,35 @@ mod tests {
             (1, 2, "界")
         );
         assert_eq!((runs[2].col, runs[2].text.trim_end()), (3, "b"));
+    }
+
+    #[test]
+    fn finds_hyperlinks_and_urls() {
+        let mut t = Terminal::new(60, 2, TerminalSettings::default());
+        t.advance(b"\x1b]8;;https://real.example/x\x1b\\click\x1b]8;;\x1b\\ or https://a.b/c.\r\n");
+        let f = snapshot(&t, None, true, Marks::default(), &Theme::default());
+        assert_eq!(
+            f.links,
+            [
+                Link {
+                    row: 0,
+                    start: 0,
+                    end: 5,
+                    url: "https://real.example/x".into(),
+                    explicit: true,
+                    text: "click".into()
+                },
+                Link {
+                    row: 0,
+                    start: 9,
+                    end: 22,
+                    url: "https://a.b/c".into(),
+                    explicit: false,
+                    text: "https://a.b/c".into()
+                }
+            ]
+        );
+        assert!(f.links[0].contains(0, 4) && !f.links[0].contains(0, 5));
     }
 
     #[test]

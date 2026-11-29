@@ -350,6 +350,36 @@ impl AgentConnector for SystemAgent {
     }
 }
 
+/// Open a web page in the default browser. Only `http://` and
+/// `https://` URLs are passed on (the caller checks them; this refuses
+/// anything else as well, so no other program can be started this way).
+///
+/// # Errors
+/// Another kind of URL, or the browser could not be started.
+pub fn open_url(url: &str) -> std::io::Result<()> {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://"))
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "only http and https links are opened",
+        ));
+    }
+    // Windows: Explorer hands a URL to the default browser, without a
+    // shell (`cmd /c start` would read `&` in the URL).
+    spawn_detached(
+        if cfg!(windows) {
+            "explorer"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        },
+        url.as_ref(),
+    )
+}
+
 /// Show `dir` in the system's file manager.
 ///
 /// # Errors
@@ -362,8 +392,14 @@ pub fn open_in_file_manager(dir: &Path) -> std::io::Result<()> {
     } else {
         "xdg-open"
     };
+    spawn_detached(program, dir.as_os_str())
+}
+
+/// Start `program` with one argument, its output discarded, and reap it
+/// when it exits.
+fn spawn_detached(program: &str, arg: &std::ffi::OsStr) -> std::io::Result<()> {
     std::process::Command::new(program)
-        .arg(dir)
+        .arg(arg)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

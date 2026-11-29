@@ -114,6 +114,8 @@ enum Modal {
     ConfirmDelete(String),
     ConfirmKillPane(u64, PaneId),
     ConfirmKillWindow(u64, WindowId),
+    /// An OSC 8 link whose text does not say where it goes.
+    ConfirmLink(crate::render::Link),
 }
 
 /// Amber: a dropped connection, maybe coming back.
@@ -300,6 +302,10 @@ fn retry_text(r: &Retry) -> String {
 /// Commands from menus, shortcuts, buttons and the side pane, applied at
 /// the end of the frame.
 enum Action {
+    /// Open a link from a terminal (checked again here).
+    OpenLink(crate::render::Link),
+    /// Open it without asking (after the confirmation).
+    FollowLink(String),
     /// Give the focused terminal this theme (`None`: its session's again).
     SetTheme(Option<String>),
     /// Keep the focused terminal's theme for its session.
@@ -865,6 +871,42 @@ impl App {
             rows,
             move || wake_ctx.request_repaint(),
         )
+    }
+
+    /// Open a checked link: a web page in the browser, `ssh://` as a new
+    /// tab, `sftp://` as a new tab with Files open.
+    fn follow_link(&mut self, ctx: &egui::Context, url: &str) {
+        use crate::links::Target;
+        match crate::links::classify(url) {
+            Err(e) => self.toast(format!("Link not opened: {e}")),
+            Ok(Target::Web(u)) => {
+                if let Err(e) = feroshell_platform::open_url(&u) {
+                    self.toast(format!("Could not open the browser: {e}"));
+                }
+            }
+            Ok(Target::Ssh(d) | Target::Sftp(d)) => {
+                let files = url.to_ascii_lowercase().starts_with("sftp:");
+                // As `ssh user@host` would: through ~/.ssh/config.
+                let text = d.text();
+                let profile = match self.ssh_config.resolve(&text) {
+                    Some(h) => h.profile,
+                    None => {
+                        let mut p = Profile::parse_destination(&text, &self.default_user);
+                        p.name = p.destination();
+                        p.auth = AuthPreference::Agent;
+                        p
+                    }
+                };
+                if let Err(e) = profile.validate() {
+                    self.toast(format!("Link not opened: {e}"));
+                    return;
+                }
+                self.open_tab(ctx, profile);
+                if files {
+                    self.actions.push(Action::ShowFiles);
+                }
+            }
+        }
     }
 
     /// What a session's saved theme is filed under: a saved session by
@@ -2562,6 +2604,9 @@ impl App {
             let id = tab.id;
             Self::pane_menu_pick(&mut self.actions, &self.pane_menu_targets, id, code);
         }
+        if let Some(link) = out.open_link {
+            self.actions.push(Action::OpenLink(link));
+        }
         if out.zoom != 0.0 {
             self.actions.push(Action::ZoomTerminal(tab.id, out.zoom));
         }
@@ -2956,6 +3001,33 @@ impl App {
                     Some(true) => {
                         self.actions
                             .push(Action::Tmux(tab, TmuxCmd::KillPane(pane)));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Modal::ConfirmLink(link) => {
+                let link = link.clone();
+                let what = match crate::links::classify(&link.url) {
+                    Ok(crate::links::Target::Web(_)) => "Open this page in the browser?",
+                    Ok(crate::links::Target::Ssh(_)) => "Connect to this host in a new tab?",
+                    Ok(crate::links::Target::Sftp(_)) => "Open this host's files in a new tab?",
+                    Err(_) => "Open this link?",
+                };
+                match dialogs::confirm(
+                    ctx,
+                    "link",
+                    what,
+                    &format!(
+                        "The link reads \"{}\" but leads to:\n\n{}",
+                        crate::dialogs::shorten(&link.text, 80),
+                        crate::dialogs::shorten(&link.url, 300)
+                    ),
+                    "Open",
+                ) {
+                    Some(true) => {
+                        self.actions.push(Action::FollowLink(link.url));
                         true
                     }
                     Some(false) => true,
@@ -3420,6 +3492,18 @@ impl App {
                         t.font_size = (size != default).then_some(size);
                     }
                 }
+                Action::OpenLink(link) => {
+                    // A program's link (OSC 8) whose text is not the very
+                    // address it opens is shown and confirmed first.
+                    let plain = !link.explicit
+                        || link.text.trim_end_matches('/') == link.url.trim_end_matches('/');
+                    match crate::links::classify(&link.url) {
+                        Err(e) => self.toast(format!("Link not opened: {e}")),
+                        Ok(_) if !plain => self.modal = Some(Modal::ConfirmLink(link)),
+                        Ok(_) => self.actions.push(Action::FollowLink(link.url)),
+                    }
+                }
+                Action::FollowLink(url) => self.follow_link(ctx, &url),
                 Action::SetTheme(name) => {
                     // The focused pane only; the other panes keep theirs.
                     if let Some(t) = self.tabs.get_mut(self.active) {

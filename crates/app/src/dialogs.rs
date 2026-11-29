@@ -783,3 +783,15 @@ pub fn info(ctx: &egui::Context, id: &str, content: impl FnOnce(&mut egui::Ui)) 
     });
     close || modal.should_close()
 }
+
+/// `text` cut to `max` characters, with an ellipsis when cut.
+#[must_use]
+pub fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let mut s: String = text.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
