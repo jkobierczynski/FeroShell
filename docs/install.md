@@ -362,6 +362,35 @@ them under a key the server never sees. Without the marks these commands
 say so and do nothing else. In tmux (control mode) they work when tmux
 passes the marks on.
 
+## Keyword highlighting
+
+Words in the output are coloured as they appear: errors (`error`,
+`failed`, `fatal`, `refused`, `denied`, …) red, warnings (`warning`,
+`deprecated`) amber, IP addresses (v4 and v6, with a `/prefix`) blue.
+Only the view's colours change; the program's text and its own colours
+are kept, and a selection or a find match is drawn over them.
+
+Settings › *Colour keywords* turns it off; *Keyword rules* edits the
+rules, earlier ones first where they overlap:
+
+- **Pattern**: plain text matches whole words; tick *regex* for a regular
+  expression (Rust regex syntax, size-limited); `@ip` stands for IP
+  addresses (real ones: `999.1.1.1`, versions like `1.2.3.4.5` and
+  `std::` are left alone).
+- **Aa**: match case. **background**: colour the background (the text
+  then dark) instead of the text.
+- **stop**: *stop following at a match*. When new output has a line
+  that matches, the view stops scrolling with it and shows that line a
+  third from the top while the output goes on underneath; a notice at the
+  top right says which rule. Click the notice, press Shift+End or scroll
+  to the bottom to follow again. Already scrolled back, the view is left
+  alone. (A rule with *stop* stops the view even with *Colour keywords*
+  off.)
+
+Highlighting looks at the rows on screen, so it costs nothing for output
+you do not see. A line is matched within one screen row: a word wrapped
+onto the next row is not found.
+
 ## Notifications
 
 A program can ask for attention: the bell, or a notification with

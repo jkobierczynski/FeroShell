@@ -21,6 +21,8 @@ name = "feroshell-worker"
 path = "src/bin/worker.rs"
 
 [dependencies]
+# Keyword highlighting patterns (already in the tree through alacritty_terminal).
+regex-automata = "0.4"
 fero-core.workspace = true
 feroshell-platform.workspace = true
 # glow (OpenGL) instead of wgpu: much smaller binary and dependency tree.

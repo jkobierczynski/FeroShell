@@ -45,6 +45,11 @@ pub trait TermIo {
     fn send_mouse(&self, bytes: Vec<u8>) {
         self.send(bytes);
     }
+    /// A line of output a stop rule matched since the last call, and the
+    /// number of output lines now.
+    fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
+        None
+    }
 }
 
 /// What the view asks the app to do after a frame.
@@ -79,6 +84,8 @@ pub enum MenuItem {
 /// Per-tab view state: selection, scrolling and mouse tracking.
 #[derive(Debug, Default)]
 pub struct TerminalView {
+    /// Following stopped at a line a stop rule matched: the rule's name.
+    stopped: Option<String>,
     selection: Option<Selection>,
     dragging: bool,
     scroll_acc: f32,
@@ -275,6 +282,7 @@ impl TerminalView {
             (f32::from(rows) * cell.y * ppp) as u32,
         );
         let focused = keyboard && ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.follow_stop(session);
         let marks = crate::render::Marks {
             hits: &self.marks,
             current: self.current_mark,
@@ -289,6 +297,10 @@ impl TerminalView {
         paint(ui.painter(), &frame, area, cell, font);
         let hovered_link = self.link_hover(ui, &response, &frame, area, cell);
         self.paint_prompts(ui, &response, &frame, area, cell);
+        if self.stopped_notice(ui, area) {
+            session.terminal().scroll_to_bottom();
+            self.stopped = None;
+        }
 
         if keyboard {
             if let Some(c) = &frame.cursor {
@@ -323,6 +335,78 @@ impl TerminalView {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
         out
+    }
+
+    /// A stop rule matched new output: stop following at that line (a
+    /// third from the top of the view) while output goes on. Following
+    /// again (scrolled to the bottom) ends it.
+    fn follow_stop(&mut self, session: &dyn TermIo) {
+        let hit = session.take_stop();
+        let mut t = session.terminal();
+        let offset = t.term().grid().display_offset();
+        if offset == 0 {
+            self.stopped = None;
+        }
+        let Some((hit, now)) = hit else { return };
+        if offset != 0 || self.stopped.is_some() {
+            // Already looking back: leave the view where it is.
+            return;
+        }
+        let history = i32::try_from(t.history_size()).unwrap_or(0);
+        let rows = i32::try_from(t.rows()).unwrap_or(1);
+        let cursor = i32::try_from(t.cursor().0).unwrap_or(0);
+        let back = i32::try_from(now.saturating_sub(hit.line)).unwrap_or(i32::MAX);
+        // Counted in output lines; long lines wrap, so look near the guess.
+        let guess = cursor.saturating_sub(back);
+        let rules = crate::highlight::current();
+        let text = |line: i32| {
+            Selection {
+                anchor: GridPoint { line, col: 0 },
+                head: GridPoint {
+                    line,
+                    col: t.cols().saturating_sub(1),
+                },
+            }
+            .text(&t)
+        };
+        let line = (0..8)
+            .flat_map(|d| [guess - d, guess + d])
+            .filter(|l| (-history..rows).contains(l))
+            .find(|&l| rules.stop_match(&text(l)).is_some())
+            .unwrap_or(guess);
+        if history == 0 || line < -history {
+            // Nothing to scroll back to, or already gone from the scrollback.
+            return;
+        }
+        let offset = (rows / 3 - line).clamp(1, history);
+        t.scroll(offset);
+        self.stopped = Some(hit.rule);
+    }
+
+    /// The "stopped at a match" notice over the top right of the view;
+    /// `true` when clicked (follow again).
+    fn stopped_notice(&self, ui: &egui::Ui, area: Rect) -> bool {
+        let Some(rule) = &self.stopped else {
+            return false;
+        };
+        let text = format!("Stopped at a match ({rule}): click or Shift+End to follow");
+        let font = FontId::proportional(12.0);
+        let galley = ui.painter().layout_no_wrap(text, font, Color32::BLACK);
+        let size = galley.size() + Vec2::new(16.0, 8.0);
+        let rect = Rect::from_min_size(
+            Pos2::new(area.max.x - size.x - 12.0, area.min.y + 6.0),
+            size,
+        );
+        let response = ui.interact(rect, ui.scope_id().with("stopped-notice"), Sense::click());
+        let fill = if response.hovered() {
+            Color32::from_rgb(0xf0, 0xc0, 0x50)
+        } else {
+            Color32::from_rgb(0xe0, 0xb0, 0x40)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+        ui.painter()
+            .galley(rect.min + Vec2::new(8.0, 4.0), galley, Color32::BLACK);
+        response.clicked()
     }
 
     /// Shell integration on screen: a red bar beside the prompt of a

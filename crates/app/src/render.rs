@@ -8,6 +8,7 @@
 //! stay on the grid even if the font's glyph widths are not exact.
 
 use fero_core::term::Terminal;
+use fero_core::term::alacritty_terminal::index::{Column, Line};
 pub use fero_core::term::alacritty_terminal::term::TermMode;
 use fero_core::term::alacritty_terminal::term::cell::{Flags, Hyperlink};
 use fero_core::term::alacritty_terminal::term::color::Colors;
@@ -183,6 +184,58 @@ const MATCH_BG: Rgb = Rgb(0xd8, 0xb4, 0x4a);
 const CURRENT_BG: Rgb = Rgb(0xff, 0x7a, 0x1a);
 const MATCH_FG: Rgb = Rgb(0, 0, 0);
 
+/// Text on a highlighted background.
+const HIGHLIGHT_ON_BG: Rgb = Rgb(0x10, 0x10, 0x10);
+
+/// The keyword highlights of the rows on screen: per row, `(first column,
+/// column after, colour, on the background)`.
+fn highlight_rows(
+    terminal: &Terminal,
+    offset: usize,
+    rows: usize,
+    cols: usize,
+) -> Vec<Vec<(usize, usize, Rgb, bool)>> {
+    let h = crate::highlight::current();
+    let mut out = vec![Vec::new(); rows];
+    if !h.enabled {
+        return out;
+    }
+    let grid = terminal.term().grid();
+    for (row, spans) in out.iter_mut().enumerate() {
+        let Ok(line) = i32::try_from(row) else { break };
+        let line = line - i32::try_from(offset).unwrap_or(0);
+        let cells = &grid[Line(line)];
+        // The row's text, and the column each byte of it is in.
+        let mut text = String::with_capacity(cols);
+        let mut col_of: Vec<usize> = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let cell = &cells[Column(c)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            text.push(ch);
+            col_of.extend(std::iter::repeat_n(c, ch.len_utf8()));
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        col_of.push(cols);
+        for s in h.spans(&text) {
+            let end = col_of
+                .get(s.end)
+                .copied()
+                .unwrap_or(cols)
+                .max(col_of[s.start] + 1);
+            spans.push((col_of[s.start], end, s.colour, s.background));
+        }
+    }
+    out
+}
+
 /// Take a snapshot. `focused` selects a filled or hollow block cursor.
 #[must_use]
 pub fn snapshot(
@@ -205,6 +258,8 @@ pub fn snapshot(
     let mut hyper: Vec<Vec<(usize, Hyperlink)>> = vec![Vec::new(); rows];
     // Shell integration: the first row of each prompt on screen.
     let mut prompts: Vec<(usize, u64)> = Vec::new();
+    // Keyword highlighting: per row, the columns to colour.
+    let highlight = highlight_rows(terminal, offset, rows, cols);
 
     for indexed in content.display_iter {
         let cell = indexed.cell;
@@ -265,6 +320,15 @@ pub fn snapshot(
             (fg, bg) = (MATCH_FG, CURRENT_BG);
         } else if marks.hits.iter().any(|h| h.contains(point.line.0, col)) {
             (fg, bg) = (MATCH_FG, MATCH_BG);
+        } else if let Some(&(_, _, colour, background)) = highlight[row]
+            .iter()
+            .find(|(a, b, _, _)| (*a..*b).contains(&col))
+        {
+            if background {
+                (fg, bg) = (HIGHLIGHT_ON_BG, colour);
+            } else {
+                fg = colour;
+            }
         }
         let style = Style {
             fg,

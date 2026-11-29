@@ -1514,6 +1514,7 @@ dependencies = [
  "feroshell-worker",
  "fontique",
  "jiff",
+ "regex-automata",
  "regex-syntax",
  "russh",
  "serde",

@@ -433,6 +433,8 @@ pub struct App {
     themes: crate::theme::Library,
     /// When the theme files were last read.
     themes_read: std::time::Instant,
+    /// The keyword rules last put in use, to notice settings changes.
+    highlight_applied: Option<(bool, Vec<crate::highlight::HighlightRule>)>,
     /// The theme under the pointer in View › Theme, shown on the active
     /// tab while it rests there.
     theme_preview: Option<String>,
@@ -536,6 +538,7 @@ impl App {
             themes,
             theme_preview: None,
             themes_read: std::time::Instant::now(),
+            highlight_applied: None,
             settings,
             profiles,
             tabs: Vec::new(),
@@ -3904,6 +3907,19 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Keyword rules changed in the settings: use them from now on.
+        let s = &self.settings.settings;
+        if self
+            .highlight_applied
+            .as_ref()
+            .is_none_or(|(on, rules)| *on != s.highlight || *rules != s.highlight_rules)
+        {
+            crate::highlight::set(crate::highlight::Highlighter::new(
+                &s.highlight_rules,
+                s.highlight,
+            ));
+            self.highlight_applied = Some((s.highlight, s.highlight_rules.clone()));
+        }
         let modal_open = self.editor.is_some()
             || self.quick.is_some()
             || self.modal.is_some()
