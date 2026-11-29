@@ -131,7 +131,7 @@ const PANE_INSET: f32 = 3.0;
 const TAB_HOVER_SHOW: f64 = 0.6;
 
 /// View › Theme: the themes in columns by group (as in FeroSSH), the one
-/// in use ticked; resting on one shows it on the tab.
+/// in use ticked; resting on one shows it on the focused pane.
 #[allow(clippy::too_many_arguments)]
 fn theme_menu(
     ui: &mut egui::Ui,
@@ -887,10 +887,8 @@ impl App {
         let s = &self.settings.settings;
         let p = &t.profile;
         let rule = crate::theme::rule_for(&s.theme_rules, &p.name, &p.host, &p.group);
-        let previewed = self
-            .tabs
-            .get(self.active)
-            .is_some_and(|a| a.group == t.group);
+        // The preview shows on the focused pane, which a pick would change.
+        let previewed = index == self.active;
         let name = self
             .theme_preview
             .as_deref()
@@ -3423,12 +3421,9 @@ impl App {
                     }
                 }
                 Action::SetTheme(name) => {
-                    if let Some(t) = self.tabs.get(self.active) {
-                        // The whole tab: a pick applies to all its panes.
-                        let group = t.group;
-                        for t in self.tabs.iter_mut().filter(|t| t.group == group) {
-                            t.theme.clone_from(&name);
-                        }
+                    // The focused pane only; the other panes keep theirs.
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.theme = name;
                     }
                 }
                 Action::SaveSessionTheme => {

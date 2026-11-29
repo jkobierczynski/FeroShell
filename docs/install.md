@@ -232,13 +232,15 @@ the page row at the top of the side pane, as before.
 the default, Catppuccin, Dracula, Gruvbox, Nord, Solarized Dark, Tokyo
 Night and more), light ones, the two warning themes **Production** (muted
 red, red cursor) and **Staging** (amber), and the classics (Campbell, One
-Half, PuTTY, Tango). Resting the pointer on a theme shows it on the tab;
-a click keeps it for that tab's panes. Every theme's text reads at 4.5:1
+Half, PuTTY, Tango). The menu works on the focused pane: resting the
+pointer on a theme shows it there, a click keeps it for that pane only, so
+each pane of a split can have its own theme (click a pane first to pick
+it). A new split starts with the theme of the pane it came from. Every theme's text reads at 4.5:1
 contrast or better (a test checks it). The same menu has:
 
-- *Back to the session's theme*: undo a pick.
-- *Save theme for this session*: the session opens in this theme from now
-  on (a saved session by its id, an ssh_config host or quick connect by
+- *Back to the session's theme*: undo the pane's pick.
+- *Save theme for this session*: the focused pane's session opens in
+  this theme from now on (a saved session by its id, an ssh_config host or quick connect by
   its name).
 - *Use as default theme*: for every terminal with no other theme
   (also Settings › Theme).
