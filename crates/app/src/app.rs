@@ -124,7 +124,7 @@ const REC: Color32 = Color32::from_rgb(0xe0, 0x50, 0x50);
 /// The divider is a single line of this width.
 const DIVIDER_GAP: f32 = 1.0;
 /// Margin around each pane of a split, where its outline is drawn.
-const PANE_INSET: f32 = 4.0;
+const PANE_INSET: f32 = 3.0;
 
 /// Tabs are easy to hit and stand out from each other (as in FeroSSH).
 const TAB_HEIGHT: f32 = 30.0;
@@ -1973,14 +1973,6 @@ impl App {
                 clicked = Some(id);
             }
         }
-        for (rect, color) in outlines {
-            ui.painter().rect_stroke(
-                rect,
-                0.0,
-                egui::Stroke::new(2.0, color),
-                egui::StrokeKind::Inside,
-            );
-        }
         // A peek at a tool ends with a click in a terminal.
         if clicked.is_some() && !self.settings.settings.tools_pinned {
             self.side_pane_open = false;
@@ -1990,6 +1982,18 @@ impl App {
         }
         if split {
             self.draw_dividers(ui, group, area, gap);
+        }
+        // A thin line around the focused (or receiving) pane: on a shared
+        // edge it is drawn over the divider itself, so there is never a
+        // second line next to it; at the outer edges it is the pane's
+        // first pixel, clear of the text by the pane's margin.
+        for (rect, color) in outlines {
+            ui.painter().rect_stroke(
+                rect.expand(gap).intersect(area),
+                0.0,
+                egui::Stroke::new(1.0, color),
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
