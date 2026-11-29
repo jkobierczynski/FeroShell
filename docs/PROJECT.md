@@ -41,7 +41,7 @@ Tagline family: *"Secure connections. Forged in Rust."*
 - **Smallest and most secure** multi-terminal SSH client on all three platforms.
 - **Single binary per platform. No runtime to install** (no .NET, JVM, Electron, Python or WebView).
 - **Minimalist UI:** a menu bar on top as the only fixed chrome. Optional draggable icon/tool bars and an optional side pane (settings, session manager, SFTP browser), all hidden by default.
-- Multiple terminals in **tabs** (splits later).
+- Multiple terminals in **tabs** and **split panes**.
 - **tmux awareness** through tmux control mode (`tmux -CC`), with tmux panes mapped to native tabs and splits.
 - **SFTP file transfer** with a browser in the side pane and drag-and-drop upload.
 - A good terminal: correct VT/xterm emulation, 256 colours and truecolour, scrollback, mouse reporting, bracketed paste, Unicode and wide characters.
@@ -163,8 +163,11 @@ Include Linux screenshots made with Xvfb, and the CI release artifacts for all t
 ### Phase 5: tmux control mode
 - `tmux -CC` integration with panes as native tabs and splits, and reattach after reconnect.
 
-### Later
-- Port forwarding UI, jump hosts (ProxyJump), session logging for audit trails, broadcast input to multiple sessions, serial console.
+### Phases 6 to 12
+Done: 6 jump hosts, 7 port forwarding, 8 hosts from `~/.ssh/config`,
+9 automatic reconnect, 10 split panes and broadcast input. In progress:
+11 session logging. Next: 12 scrollback search and command palette.
+After that, the plan in §11.
 
 ---
 
@@ -202,3 +205,132 @@ Include Linux screenshots made with Xvfb, and the CI release artifacts for all t
 1. **Start `fero-core` fresh.** FeroSSH will migrate to it later. FeroSSH may be
    read for reference, but no code is copied from it.
 2. **Minimum supported OS versions:** Windows 10 22H2+, macOS 13+, Ubuntu 22.04+.
+
+---
+
+## 11. Feature status and plan
+
+Compared with FeroSSH's feature list (read for reference, nothing
+copied). FeroSSH-only items that rest on Windows (AppContainer sandbox,
+WinRM, Credential Manager, Windows Hello, imports from Windows-only
+clients) are listed under *Not planned* with the reason.
+
+### 11.1 Implemented (phases 0 to 10, merged)
+
+**Connections and sign-in**
+- SSH with key files, agent (`SSH_AUTH_SOCK`, Windows OpenSSH pipe, Pageant), password and keyboard-interactive (one-time codes).
+- Strict host keys: fingerprint prompt for new hosts, a changed key blocks the connection with no bypass; `known_hosts` shared with OpenSSH, hashed entries, `@revoked` honoured.
+- Modern crypto only (ring backend, no aws-lc); RSA keys opt-in per session with SHA-2 only, never `ssh-rsa`/SHA-1.
+- Key passphrases optionally in the OS keychain; passwords never stored; secrets zeroized.
+- Saved sessions (TOML), quick connect, session editor with an Advanced section.
+- Hosts from `~/.ssh/config` (Include, Match-free subset, ProxyJump), live reload, "Save as session", `feroshell <host>` on the command line.
+- Jump hosts (ProxyJump), each hop with its own host key check and login; ProxyCommand refused with an explanation.
+- Port forwarding: local, remote and dynamic (SOCKS), from the profile, `~/.ssh/config` or added live in the side pane.
+- Automatic reconnect: backoff 1/2/4/8/15/30 s for 15 min, keepalive drop detection, connect timeout, LOST bar with Reconnect now / Stop; tmux reattach and forwards restarted.
+
+**Terminal**
+- alacritty_terminal grid: 256 colours and truecolour, Unicode and wide characters, mouse reporting, bracketed paste, scrollback.
+- Copy/paste, copy-on-select (option), select all; OSC 52 clipboard writes and title changes off unless allowed.
+- Font family and size in the settings; a font size per terminal (Ctrl+Shift+Plus/Minus/0, Ctrl+wheel, "Use this font size everywhere").
+
+**Tabs, panes, tools**
+- Tabs; split panes (right/below), divider drag, focus with Ctrl+Shift+arrows, drag panes and tabs to move, swap or merge; right-click menus (move to new tab / into tab / split into tabs).
+- Broadcast input to the tab or all tabs, with a banner, per-pane opt-out.
+- Side pane with Sessions, Files, Port forwards and Settings; tools rail along the left edge with a pin (on branch `hermes/tool-rail`).
+- tmux control mode (`tmux -CC`): windows as tabs, panes as splits, reattach after reconnect.
+- SFTP browser: upload/download with progress and resume, drag-and-drop upload.
+
+**Project**
+- CI on Linux, macOS and Windows (fmt, clippy, tests, audit, deny), release artifacts, Apache-2.0 with SPDX headers.
+
+### 11.2 In progress: phase 11, session logging
+Built on `hermes/session-log` (both repos), not yet merged:
+- Start/stop per terminal (Session menu, Ctrl+Shift+L, REC mark), "Log this session" per saved session, "Log every session".
+- Text logs (escape sequences removed, line edits applied, full-screen programs left out) or raw logs; optional timestamps; one log across reconnects; files 0600 in a 0700 folder.
+
+Still to do for phase 11:
+- Save the scrollback of a terminal to a log after the fact ("turned on late").
+- Tamper evidence: a SHA-256 hash chain next to each log and a chained index, with a "Check a log" command.
+- Session recordings in asciicast v2 (`.cast`) and a player tab.
+- Docs and PR texts.
+
+### 11.3 Plan for what is missing
+
+Each phase ends with tests, docs and a PR, as before. Sizes are rough:
+S about a day, M a few days, L a week or more.
+
+**Phase 12: find and act (agreed)**
+- Find in scrollback (Ctrl+Shift+F), next/previous, highlight, regex option. M
+- Command palette: every menu action, saved session and ssh_config host, fuzzy matching, recent picks first. M
+- Key bindings editor (shortcuts shown everywhere from one table). M
+
+**Phase 13: terminal comfort**
+- Colour themes: a built-in set (dark, light, classic) and custom theme files; Production/Staging warning themes; theme per saved session and rules by host pattern. M
+- Clickable links: OSC 8 and plain URLs, Ctrl+click after showing the real target; `ssh://` and `sftp://` open a tab. S
+- Shell integration (OSC 133): jump between commands, select or copy a command's output, mark failed commands. M
+- OSC 7 working directory: new tabs, splits and the SFTP browser follow `cd`. S
+- Notifications: bell and OSC 9/777 mark the tab and optionally raise a desktop notification. S
+- Keyword highlighting (errors, warnings, IPs) with user rules; "stop following at a match". M
+- Full screen (F11), hide the menu bar, a test pattern page. S
+- Images in the terminal (Sixel, kitty, iTerm2) behind an option. L (later in the order)
+
+**Phase 14: sessions and layout**
+- New tabs and splits on a host already connected open another channel on the same connection (no second login). M (fero-core: channel API, additive)
+- Rename a terminal; session manager listing open sessions (state, forwards, logging, tmux); hide a pane and show it again. M
+- Workspaces: save tabs, splits and their sessions under a name, reopen (also `--workspace NAME`), optionally the last layout at start. M
+- Recent connections. S
+- Join a tab into another as a pane by keyboard; tab reorder by drag (check against what exists). S
+
+**Phase 15: connection reach**
+- SOCKS5 and HTTP proxies per session (and the usual `nc -X` ProxyCommand forms done natively). M (fero-core: connector, additive)
+- ProxyCommand support after a confirmation per command line (app only; fero-core stays process-free). S
+- OpenSSH escape sequences (`~.`, `~C` with `-L/-R/-D/-K`, `~#`, `~?`). S
+- Agent forwarding with a confirmation per signature. M (fero-core)
+- X11 forwarding (off by default). M
+- Host certificates (`@cert-authority`), `UpdateHostKeys`, SSHFP checks. M (fero-core)
+- FIDO2 security keys (`sk-` keys) from files and through the agent. L (brief §5 asks for it; needs a cross-platform FIDO path, see open questions)
+- Per-session older algorithms ("legacy" switch with no SHA-1, CBC or DSA). S
+
+**Phase 16: files**
+- Two-pane Local/Remote browser, sort, filter, bookmarks, sync browsing. M
+- Rename, delete, new folder, permissions; overwrite/skip/keep-both on conflicts; safe local names. M
+- Download by dragging out to the desktop (platform drag-out support permitting). M
+- Transfer queue with pause, resume, retry, cancel; SHA-256 verify option. M
+- "Edit locally": open a remote file in the local editor and upload on save. M
+- SFTP-only sessions (`sftp://` and accounts without a shell). S
+- ZMODEM (`rz`/`sz`), off by default. M
+
+**Phase 17: keys, secrets and data**
+- New key (Ed25519, with passphrase) and "Copy public key to this server" (ssh-copy-id). S
+- Known hosts manager: list, search, remove. S
+- Password sources: commands for 1Password, Bitwarden, KeePassXC CLIs, run without a shell and confirmed once. M
+- Encrypted export/import of sessions and settings (Argon2id + ChaCha20-Poly1305); optional master-password vault. M
+- Portable mode (data folder next to the binary). S
+
+**Phase 18: scripts and automation**
+- Script library (per category, files on disk), run in a pane or broadcast; arguments with defaults. M
+- Login scripts (`expect`/`send`/`password`/`pause`) and script steps (`@expect`, `@capture`, `@key`, labels and jumps). L
+- Run a script on many hosts without tabs, with a live report and CSV export. L
+- Auto-responses (`--More--` and the like) with rate limits; production guard; record keystrokes as a script. M
+
+**Phase 19: other transports**
+- Serial consoles (port, speed, framing, flow control, break). M
+- Telnet, clearly marked as unencrypted. M
+- Mosh (SSH login, then UDP, own protocol implementation). L
+
+**Phase 20: extras**
+- Server status bar (CPU, memory, disk, network) on its own channel. M
+- Coding-agent helpers: start an agent in tmux, an agent dashboard, paste images/files to the host. L
+- Signed update check (opt-in, never downloads). S
+- Remote apps through FeroStream. L (depends on FeroStream for Linux/macOS)
+
+### 11.4 Not planned (and why)
+- **AppContainer sandbox and worker processes:** Windows-only mechanism. A cross-platform equivalent (a separate network process with seccomp/sandbox-exec/AppContainer) is a large design question; see open questions.
+- **WinRM, Kerberos via Windows SSPI, Windows Hello keys, Credential Manager-specific features, imports from PuTTY/WinSCP/MobaXterm/mRemoteNG/SecureCRT, standby hotkey:** Windows-specific. Kerberos (GSSAPI) on all platforms can come later if asked.
+- **RDP and VNC viewers, virtual desktops:** non-goal in §3.
+
+### 11.5 Open questions for Jurgen
+1. Order of phases 13 to 20: is this the right priority?
+2. FIDO2 keys: acceptable to use a crate such as `ctap-hid-fido2` (pure Rust, HID) plus the platform APIs where they exist, or wait?
+3. Process separation (network in a sandboxed helper) on Linux/macOS/Windows: wanted, and if so before or after the feature work?
+4. Themes: port FeroSSH's palette values (published theme colours, MIT/Apache) or start from a smaller set?
