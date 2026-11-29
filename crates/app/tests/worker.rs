@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use feroshell_ipc::mux::Mux;
-use feroshell_ipc::{Connect, ErrorInfo, IoKind, Message, Reply, Side};
+use feroshell_ipc::{Connect, ErrorInfo, IoKind, Message, Reply, Sandbox, Side};
 
 fn worker() -> tokio::process::Child {
     tokio::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
@@ -31,7 +31,16 @@ async fn the_worker_asks_for_its_transport_and_reports_failure() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(first.msg, Message::Ready);
+    assert!(
+        matches!(
+            first.msg,
+            Message::Ready {
+                sandbox: Sandbox::On { .. } | Sandbox::Unsupported
+            }
+        ),
+        "{:?}",
+        first.msg
+    );
 
     let connect = Connect {
         host: "example.invalid".into(),
@@ -102,7 +111,11 @@ async fn the_worker_refuses_messages_it_may_not_get() {
     let mut child = worker();
     let mut stdin = child.stdin.take().unwrap();
     // `Ready` is the worker's own message: the window may not send it.
-    let frame = Message::Ready.encode().unwrap();
+    let frame = Message::Ready {
+        sandbox: Sandbox::Off,
+    }
+    .encode()
+    .unwrap();
     stdin.write_all(&frame).await.unwrap();
     stdin.flush().await.unwrap();
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
@@ -110,4 +123,45 @@ async fn the_worker_refuses_messages_it_may_not_get() {
         .expect("the worker stops on a protocol error")
         .unwrap();
     assert!(status.success(), "{status:?}");
+}
+
+/// `--check-sandbox` passes here (Linux CI runs it with and without
+/// Landlock; elsewhere it says there is no sandbox yet).
+#[test]
+fn the_sandbox_check_passes() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
+        .arg("--check-sandbox")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    println!("{text}");
+    assert!(out.status.success(), "{text}");
+    if cfg!(target_os = "linux") {
+        assert!(text.contains("sandbox: on (seccomp"), "{text}");
+        assert!(text.contains("All checks passed."), "{text}");
+    }
+}
+
+/// With `--no-sandbox` the worker says so (and still works).
+#[tokio::test]
+async fn no_sandbox_is_reported() {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_feroshell-worker"))
+        .arg("--no-sandbox")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let (_mux, mut inbound) = Mux::start(Side::Window, stdout, stdin);
+    let first = tokio::time::timeout(Duration::from_secs(20), inbound.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first.msg,
+        Message::Ready {
+            sandbox: Sandbox::Off
+        }
+    );
 }

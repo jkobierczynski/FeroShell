@@ -44,7 +44,13 @@ use std::sync::Arc;
 
 use eframe::egui;
 
-const USAGE: &str = "usage: feroshell [SESSION-NAME | [user@]host[:port]]\n\nA host is looked up in ~/.ssh/config, as ssh does.";
+const USAGE: &str = "usage: feroshell [--no-sandbox] [SESSION-NAME | [user@]host[:port]]
+       feroshell --check-sandbox
+
+A host is looked up in ~/.ssh/config, as ssh does.
+
+  --check-sandbox  show how SSH connections are confined on this system
+  --no-sandbox     run SSH connections without their sandbox";
 
 /// The window icon (256×256 RGBA, generated from `assets/icon.svg`).
 const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-256.rgba");
@@ -61,6 +67,11 @@ fn main() -> eframe::Result {
                 println!("FeroShell {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
+            "--check-sandbox" => {
+                let code = remote::check_sandbox();
+                std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
+            }
+            "--no-sandbox" => remote::disable_sandbox(),
             a if a.starts_with('-') => {
                 eprintln!("unknown option {a}\n{USAGE}");
                 std::process::exit(2);
