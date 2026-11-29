@@ -290,8 +290,8 @@ right-click menu has *Open link* and *Copy link*.
 - Web pages open in your browser.
 - `ssh://[user@]host[:port]` connects in a new tab, and
   `sftp://[user@]host[:port]` opens a new tab with Files; both go through
-  `~/.ssh/config` as `ssh` would. (The folder in an `sftp://` link is not
-  used yet; Files starts in the home folder.)
+  `~/.ssh/config` as `ssh` would. Files opens at the link's folder
+  (`sftp://host/var/log`; `sftp://host/~/src` is under the home folder).
 - An OSC 8 link whose text is not the address it opens (text
   `https://bank.example` leading to another site) is shown first, and
   opens only after you confirm.
@@ -303,8 +303,9 @@ is cut at the line's end.
 
 ## Shell integration
 
-A shell that marks its prompts and commands (OSC 133) lets FeroShell
-find each command in the scrollback:
+A shell that marks its prompts and commands (OSC 133) and reports its
+folder (OSC 7) lets FeroShell find each command in the scrollback and
+follow `cd`:
 
 - **View › Previous command / Next command** (Ctrl+Shift+PageUp /
   PageDown, Cmd+PageUp / PageDown on macOS) scroll to the prompt before or
@@ -316,23 +317,39 @@ find each command in the scrollback:
   finished command straight to the clipboard.
 - A command that **failed** gets a red bar beside its prompt; the pointer
   on the bar shows its exit code.
+- **Split right / below** and **Session › Duplicate tab** (Ctrl+Shift+D,
+  Cmd+D on macOS) open the same session again with its shell in the
+  folder the current one is in. A reconnect also goes back to that
+  folder.
+- **Files** goes to the shell's folder after each `cd` while *Follow* in
+  its path bar is on (the default; off for a tab opened from an
+  `sftp://` link with a folder).
 
-fish 4 marks its prompts by itself. For bash (4.4 or later), add to
-`~/.bashrc` on the server:
+fish 4 does both by itself. For bash (4.4 or later), add to `~/.bashrc`
+on the server:
 
 ```bash
 PS0=$'\e]133;C\a'
-PROMPT_COMMAND='printf "\e]133;D;%s\a\e]133;A\a" "$?"'"${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+PROMPT_COMMAND='printf "\e]133;D;%s\a\e]7;file://%s%s\a\e]133;A\a" "$?" "$HOSTNAME" "${PWD// /%20}"'"${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 PS1="$PS1"'\[\e]133;B\a\]'
 ```
 
 and for zsh, to `~/.zshrc`:
 
 ```zsh
-precmd() { local ret=$?; printf '\e]133;D;%s\a\e]133;A\a' $ret }
+precmd() { local ret=$?; printf '\e]133;D;%s\a\e]7;file://%s%s\a\e]133;A\a' $ret "$HOST" "${PWD// /%20}" }
 preexec() { printf '\e]133;C\a' }
 PS1="$PS1"$'%{\e]133;B\a%}'
 ```
+
+A new terminal starts in the folder by asking the server to run
+`cd 'folder'; exec "$SHELL" -l` instead of a plain shell. That reads the
+same in sh, bash, zsh and fish; a login shell of another kind (csh, a
+Windows shell) or a folder name with a quote or backslash in it gets the
+plain shell in the home folder instead (the folder is then simply not
+used). Reports from another machine (an `ssh` typed into the shell) are
+not followed: only the host named in the shell's first report counts.
+In tmux tabs, tmux decides where its new panes start.
 
 The marks are kept with the lines they belong to, so they scroll and are
 dropped with the scrollback. A program cannot fake one: FeroShell stores

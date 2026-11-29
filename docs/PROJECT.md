@@ -384,6 +384,7 @@ none for macOS; cargo-fuzz (libFuzzer, needs C++) only in its CI job.
 - Clickable links: OSC 8 and plain URLs, Ctrl+click after showing the real target; `ssh://` and `sftp://` open a tab. S
 - **14c done (CI run 46298775678 green; branch `hermes/phase14c-shell-integration`):** OSC 133 marks kept in the grid (private OSC 8 addresses with a per-process key), previous/next command (Ctrl+Shift+PageUp/PageDown), select command output, copy last command's output, red bar with exit code for failed commands; bash/zsh snippets in install.md.
 - Shell integration (OSC 133): jump between commands, select or copy a command's output, mark failed commands. M
+- **14d done (branch `hermes/phase14d-cwd`, stacked on 14c):** OSC 7 read with the OSC 133 scanner (other hosts not followed); splits, Duplicate tab (Ctrl+Shift+D) and reconnects start the shell in that folder via `cd 'dir'; exec "$SHELL" -l` (POSIX/fish login shells; others get the home folder); Files follows `cd` (toggle), opens at an `sftp://` link's folder. Not yet: tmux panes' split folder (fero-core's split-window), Files at the start folder when the new shell itself reports none.
 - OSC 7 working directory: new tabs, splits and the SFTP browser follow `cd`. S
 - Notifications: bell and OSC 9/777 mark the tab and optionally raise a desktop notification. S
 - Keyword highlighting (errors, warnings, IPs) with user rules; "stop following at a match". M

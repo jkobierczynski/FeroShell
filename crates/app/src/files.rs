@@ -362,6 +362,12 @@ struct Browser {
     confirm: Option<Confirm>,
     /// Dropped files waiting for the connection.
     queued_uploads: Vec<PathBuf>,
+    /// Go where the terminal's shell is (`cd` in the shell, OSC 7).
+    follow: bool,
+    /// The shell folder last followed.
+    followed: Option<String>,
+    /// The folder to show first, instead of the home folder.
+    start: Option<String>,
 }
 
 impl Browser {
@@ -381,6 +387,9 @@ impl Browser {
             rename: None,
             confirm: None,
             queued_uploads: Vec::new(),
+            follow: true,
+            followed: None,
+            start: None,
         }
     }
 
@@ -429,6 +438,9 @@ pub struct FilesOutput {
 #[derive(Default)]
 pub struct Files {
     browsers: HashMap<u64, Browser>,
+    /// Folders to open first, by tab (`sftp://` links), until its browser
+    /// connects.
+    starts: HashMap<u64, String>,
     transfers: Vec<Transfer>,
     next_id: u64,
 }
@@ -450,6 +462,8 @@ pub struct ActiveTab<'a> {
     pub session: &'a SessionHandle,
     /// Name for transfer labels.
     pub name: &'a str,
+    /// The folder the tab's shell is in, if it reports it (OSC 7).
+    pub cwd: Option<String>,
 }
 
 impl Files {
@@ -457,6 +471,12 @@ impl Files {
     /// their own connection and finish or fail on their own.
     pub fn forget_tab(&mut self, tab: u64) {
         self.browsers.remove(&tab);
+    }
+
+    /// Show `path` in a tab's browser (an `sftp://` link's folder), and stop
+    /// following the shell there.
+    pub fn open_at(&mut self, tab: u64, path: String) {
+        self.starts.insert(tab, path);
     }
 
     /// Number of running transfers.
@@ -599,7 +619,15 @@ impl Files {
         tab: &ActiveTab<'_>,
         out: &mut FilesOutput,
     ) {
-        let b = self.browsers.entry(tab.id).or_insert_with(Browser::new);
+        let starts = &mut self.starts;
+        let b = self.browsers.entry(tab.id).or_insert_with(|| {
+            let mut b = Browser::new();
+            if let Some(p) = starts.remove(&tab.id) {
+                b.follow = false;
+                b.start = Some(p);
+            }
+            b
+        });
         if matches!(b.conn, Conn::None) {
             b.conn = Conn::Opening(tab.session.open_sftp());
         }
@@ -607,13 +635,30 @@ impl Files {
             match rx.try_recv() {
                 Ok(Ok(sftp)) => {
                     b.conn = Conn::Ready(sftp);
-                    b.list(rt, ctx, ".".into());
+                    let start = b
+                        .start
+                        .take()
+                        .or_else(|| b.follow.then(|| tab.cwd.clone()).flatten());
+                    b.followed.clone_from(&tab.cwd);
+                    b.list(rt, ctx, start.unwrap_or_else(|| ".".into()));
                 }
                 Ok(Err(e)) => b.conn = Conn::Failed(e),
                 Err(oneshot::error::TryRecvError::Empty) => {}
                 Err(oneshot::error::TryRecvError::Closed) => {
                     b.conn = Conn::Failed("the session ended".into());
                 }
+            }
+        }
+        // The shell went to another folder: go there too.
+        if b.follow
+            && b.loading.is_none()
+            && matches!(b.conn, Conn::Ready(_))
+            && tab.cwd.is_some()
+            && tab.cwd != b.followed
+        {
+            b.followed.clone_from(&tab.cwd);
+            if let Some(cwd) = tab.cwd.clone() {
+                b.list(rt, ctx, cwd);
             }
         }
         if let Some(r) = b.loading.as_ref().and_then(Pending::poll) {
@@ -783,6 +828,20 @@ impl Files {
                     {
                         reset_inline_field(&ctx, "upload");
                         b.upload_path = Some(String::new());
+                    }
+                    let follow = ui
+                        .selectable_label(b.follow, "Follow")
+                        .on_hover_text(if tab.cwd.is_some() {
+                            "Follow the terminal: show the folder the shell is in after each cd"
+                        } else {
+                            "Follow the terminal: needs a shell that reports its folder (OSC 7), see the guide"
+                        });
+                    if follow.clicked() {
+                        b.follow = !b.follow;
+                        if b.follow {
+                            // Go to the shell's folder now.
+                            b.followed = None;
+                        }
                     }
                     if b.loading.is_some() || b.op.is_some() || b.upload_check.is_some() {
                         ui.spinner();

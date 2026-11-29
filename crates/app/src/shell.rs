@@ -114,8 +114,9 @@ enum State {
     OscEsc,
 }
 
-/// The longest OSC body kept to look at (an OSC 133 is a few bytes).
-const MAX_BODY: usize = 32;
+/// The longest OSC body kept to look at (an OSC 133 is a few bytes, an
+/// OSC 7 a path). A longer one is not acted on.
+const MAX_BODY: usize = 4096;
 
 /// Finds OSC 133 marks in one terminal's output, across reads.
 #[derive(Debug, Default)]
@@ -126,9 +127,69 @@ pub struct Scanner {
     current: Option<u64>,
     /// A prompt mark is open (between `A` and `B`/`C`).
     open: bool,
+    /// The OSC body was longer than [`MAX_BODY`].
+    overflow: bool,
+    /// The shell's working directory, from its last OSC 7.
+    cwd: Option<Cwd>,
+    /// The host named in the first OSC 7: the one connected to. Reports
+    /// from another host (an `ssh` typed into the shell) are not taken.
+    host: Option<String>,
+}
+
+/// A working directory a shell reported (OSC 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cwd {
+    /// The host name in the report (empty if none): the shell may be on
+    /// another machine than the one connected to (ssh from the shell).
+    pub host: String,
+    /// The absolute path.
+    pub path: String,
+}
+
+/// The working directory in an OSC 7 body (after `7;`):
+/// `file://host/path` (or kitty's `kitty-shell-cwd://`), percent-encoded.
+#[must_use]
+pub fn parse_cwd(url: &str) -> Option<Cwd> {
+    let rest = url
+        .strip_prefix("file://")
+        .or_else(|| url.strip_prefix("kitty-shell-cwd://"))?;
+    let slash = rest.find('/')?;
+    let (host, path) = rest.split_at(slash);
+    let path = crate::links::percent_decode(path)?;
+    if path.chars().any(char::is_control) || path.split('/').any(|p| p == "..") {
+        return None;
+    }
+    let path = if path.len() > 1 {
+        path.trim_end_matches('/').to_owned()
+    } else {
+        path
+    };
+    Some(Cwd {
+        host: host.to_owned(),
+        path,
+    })
+}
+
+/// A shell command that starts the login shell in `dir`, for a new
+/// terminal on the same host; the shell's home if `dir` is gone. `None` for
+/// a path that cannot be quoted for every shell (a backslash or quote).
+#[must_use]
+pub fn start_in(dir: &str) -> Option<String> {
+    if !dir.starts_with('/') || dir.contains(['\\', '\'']) || dir.chars().any(char::is_control) {
+        return None;
+    }
+    // Plain words, single quotes and `"$SHELL"` read the same in sh, bash,
+    // zsh and fish.
+    Some(format!("cd '{dir}' 2>/dev/null; exec \"$SHELL\" -l"))
 }
 
 impl Scanner {
+    /// The shell's working directory, if it reported one.
+    #[must_use]
+    pub fn cwd(&self) -> Option<&Cwd> {
+        self.cwd.as_ref()
+    }
+
     /// Split `bytes` into what to feed the terminal.
     pub fn scan(&mut self, bytes: &[u8]) -> Vec<Piece> {
         let mut pieces = Vec::new();
@@ -143,6 +204,7 @@ impl Scanner {
                 (State::Esc, b']') => {
                     self.state = State::Osc;
                     self.body.clear();
+                    self.overflow = false;
                     false
                 }
                 (State::Esc, 0x1b) => false,
@@ -166,6 +228,8 @@ impl Scanner {
                 (State::Osc, b) => {
                     if self.body.len() < MAX_BODY {
                         self.body.push(b);
+                    } else {
+                        self.overflow = true;
                     }
                     false
                 }
@@ -177,6 +241,7 @@ impl Scanner {
                     // ESC ] again: a new OSC.
                     self.state = State::Osc;
                     self.body.clear();
+                    self.overflow = false;
                     false
                 }
                 (State::OscEsc, _) => {
@@ -201,6 +266,18 @@ impl Scanner {
 
     /// Act on the OSC just ended; what to put in after it.
     fn mark(&mut self) -> Option<Vec<u8>> {
+        if self.overflow {
+            return None;
+        }
+        if let Some(url) = self.body.strip_prefix(b"7;") {
+            if let Some(cwd) = std::str::from_utf8(url).ok().and_then(parse_cwd) {
+                let host = self.host.get_or_insert_with(|| cwd.host.clone());
+                if cwd.host.is_empty() || host.is_empty() || *host == cwd.host {
+                    self.cwd = Some(cwd);
+                }
+            }
+            return None;
+        }
         let body = self.body.strip_prefix(b"133;")?;
         let (kind, params) = match body.split_first() {
             Some((k, rest)) => (*k, rest.strip_prefix(b";").unwrap_or_default()),
@@ -413,6 +490,49 @@ mod tests {
         assert!(prompts(&t).is_empty());
         assert!(is_mark("feroshell-prompt:x:1"));
         assert_eq!(mark_id("feroshell-prompt:0000000000000000:1"), None);
+    }
+
+    #[test]
+    fn reads_the_working_directory() {
+        let mut s = Scanner::default();
+        s.scan(b"\x1b]7;file://web1/home/me/my%20dir/\x07");
+        assert_eq!(
+            s.cwd(),
+            Some(&Cwd {
+                host: "web1".into(),
+                path: "/home/me/my dir".into()
+            })
+        );
+        // Split across reads, ST, no host.
+        s.scan(b"\x1b]7;file:///tm");
+        s.scan(b"p\x1b\\");
+        assert_eq!(s.cwd().map(|c| c.path.as_str()), Some("/tmp"));
+        // Not taken: another scheme, a relative path, `..`, control bytes.
+        for bad in [
+            &b"\x1b]7;http://x/etc\x07"[..],
+            b"\x1b]7;file://x\x07",
+            b"\x1b]7;file://x/a/../b\x07",
+            b"\x1b]7;file://x/a%0ab\x07",
+        ] {
+            s.scan(bad);
+            assert_eq!(s.cwd().map(|c| c.path.as_str()), Some("/tmp"));
+        }
+        assert_eq!(parse_cwd("file:///").map(|c| c.path), Some("/".into()));
+        // Another host (ssh typed into the shell) is not followed.
+        let mut s = Scanner::default();
+        s.scan(b"\x1b]7;file://web1/srv\x07\x1b]7;file://db2/var\x07");
+        assert_eq!(s.cwd().map(|c| c.path.as_str()), Some("/srv"));
+    }
+
+    #[test]
+    fn start_command_quotes_safely() {
+        assert_eq!(
+            start_in("/srv/my app").as_deref(),
+            Some("cd '/srv/my app' 2>/dev/null; exec \"$SHELL\" -l")
+        );
+        assert_eq!(start_in("/a'b"), None);
+        assert_eq!(start_in("/a\\b"), None);
+        assert_eq!(start_in("relative"), None);
     }
 
     #[test]
