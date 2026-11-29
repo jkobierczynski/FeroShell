@@ -21,9 +21,10 @@ use crate::dialogs::{
 use crate::files::{ActiveTab, Files};
 use crate::fonts;
 use crate::forwards::{ForwardsPage, ForwardsTab};
+use crate::logging::LogSink;
 use crate::profiles::ProfileStore;
 use crate::reconnect::{Retry, Seen, Step};
-use crate::session::{Failure, SessionConfig, SessionHandle, Status, TmuxCmd};
+use crate::session::{Failure, SessionConfig, SessionHandle, SessionLog, Status, TmuxCmd};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
 use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
 use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview, drop_side};
@@ -108,6 +109,9 @@ enum Modal {
 
 /// Amber: a dropped connection, maybe coming back.
 const LOST: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x40);
+
+/// The colour of the logging mark.
+const REC: Color32 = Color32::from_rgb(0xe0, 0x50, 0x50);
 
 /// Points between the panes of a split tab.
 /// The divider is a single line of this width.
@@ -199,6 +203,10 @@ enum Action {
     Unsplit(u64),
     /// Show the active tab's port forwards in the side pane.
     ShowForwards,
+    /// Start or stop logging a terminal.
+    ToggleLog(u64),
+    /// Show the log folder in the file manager.
+    OpenLogFolder,
 }
 
 struct Toast {
@@ -330,6 +338,52 @@ impl App {
         app
     }
 
+    /// A new log for session `name`, in the folder from the settings.
+    /// Ok: the log and a message saying where it goes.
+    fn open_log(&self, name: &str) -> Result<(LogSink, String), String> {
+        let s = &self.settings.settings;
+        let dir = s.log_dir().unwrap_or_else(|| self.paths.log_dir.clone());
+        match LogSink::open(&dir, name, s.log_format, s.log_timestamps) {
+            Ok(mut sink) => {
+                sink.note(&format!("log of {name} started"));
+                let msg = format!("Logging to {}", sink.path().display());
+                Ok((sink, msg))
+            }
+            Err(e) => Err(format!("Cannot log to {}: {e}", dir.display())),
+        }
+    }
+
+    /// Start logging `session` (a terminal of session `name`).
+    fn start_log(&mut self, session: &SessionHandle, name: &str) {
+        let msg = match self.open_log(name) {
+            Ok((sink, msg)) => {
+                session.set_log(Some(sink));
+                msg
+            }
+            Err(msg) => msg,
+        };
+        self.toast(msg);
+    }
+
+    /// Start or stop logging terminal `id`.
+    fn toggle_log(&mut self, id: u64) {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        if let Some(path) = self.tabs[i].session.set_log(None) {
+            self.toast(format!("Log saved: {}", path.display()));
+            return;
+        }
+        let msg = match self.open_log(&self.tabs[i].profile.name) {
+            Ok((sink, msg)) => {
+                self.tabs[i].session.set_log(Some(sink));
+                msg
+            }
+            Err(msg) => msg,
+        };
+        self.toast(msg);
+    }
+
     fn toast(&mut self, text: impl Into<String>) {
         self.toasts.push(Toast {
             text: text.into(),
@@ -371,6 +425,7 @@ impl App {
             reattach_tmux: None,
             extra_forwards: Vec::new(),
             mark_reconnect: false,
+            log: SessionLog::default(),
         }
     }
 
@@ -394,6 +449,10 @@ impl App {
             .unwrap_or_default();
         // A retry after a failed attempt adds no second marker.
         config.mark_reconnect = reuse.is_some_and(SessionHandle::was_connected);
+        // One log goes on through reconnects.
+        if let Some(r) = reuse {
+            config.log = r.log_arc();
+        }
         SessionHandle::start(
             self.runtime.handle(),
             config,
@@ -407,6 +466,9 @@ impl App {
 
     fn new_terminal(&mut self, ctx: &egui::Context, profile: Profile, group: Option<u64>) -> Tab {
         let session = self.start_session(ctx, profile.clone(), None);
+        if profile.log_session || self.settings.settings.log_all_sessions {
+            self.start_log(&session, &profile.name);
+        }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         Tab {
@@ -833,6 +895,11 @@ impl App {
                 });
             }
         }
+        if take(m, Key::L)
+            && let Some(t) = self.active_tab()
+        {
+            self.actions.push(Action::ToggleLog(t.id));
+        }
         if take(m, Key::I) {
             self.actions
                 .push(Action::Broadcast(if self.broadcast == Scope::Off {
@@ -878,12 +945,16 @@ impl App {
         };
         let has_tab = !self.tabs.is_empty();
         let mut chosen_scope = None;
+        let mut log_click = false;
         let split = self.active_is_split();
         let own_size = self
             .tabs
             .get(self.active)
             .is_some_and(|t| t.font_size.is_some());
         let in_tmux = self.tabs.get(self.active).is_some_and(|t| t.tmux.active);
+        let logging = self
+            .active_tab()
+            .is_some_and(|t| t.session.log_path().is_some());
         let mut act =
             |ui: &mut egui::Ui, label: &str, shortcut: Option<String>, enabled: bool, a: Action| {
                 let mut b = egui::Button::new(label);
@@ -927,6 +998,19 @@ impl App {
                     has_tab,
                     Action::CloseTab(active.unwrap_or(0)),
                 );
+                ui.separator();
+                act(
+                    ui,
+                    if logging {
+                        "Stop logging"
+                    } else {
+                        "Start logging"
+                    },
+                    Some(key("L")),
+                    has_tab,
+                    Action::ToggleLog(active.unwrap_or(0)),
+                );
+                act(ui, "Open log folder", None, true, Action::OpenLogFolder);
                 if !in_tmux {
                     ui.separator();
                     act(
@@ -1143,6 +1227,7 @@ impl App {
                     Some(r) => format!("{text} · {}", retry_text(r)),
                     None => text,
                 };
+                let log = t.session.log_path();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut rt = RichText::new(text).small();
                     rt = match color {
@@ -1150,11 +1235,25 @@ impl App {
                         None => rt.weak(),
                     };
                     ui.label(rt);
+                    if let Some(path) = log {
+                        let r = ui
+                            .add(
+                                egui::Label::new(RichText::new("● REC").small().color(REC))
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text(format!("Logging to {}\nClick to stop", path.display()));
+                        if r.clicked() {
+                            log_click = true;
+                        }
+                    }
                 });
             }
         });
         if let Some(s) = chosen_scope {
             self.actions.push(Action::Broadcast(s));
+        }
+        if log_click && let Some(t) = self.active_tab() {
+            self.actions.push(Action::ToggleLog(t.id));
         }
     }
 
@@ -1177,6 +1276,11 @@ impl App {
                 let rep_id = layout.map_or(t.id, |l| l.focused);
                 let t = self.tabs.iter().find(|x| x.id == rep_id).unwrap_or(t);
                 let activity = self.tabs.iter().any(|x| x.group == t.group && x.activity);
+                // Any terminal of the tab being logged.
+                let logged = self
+                    .tabs
+                    .iter()
+                    .any(|x| x.group == t.group && x.session.log_path().is_some());
                 let dot = match t.session.status() {
                     Status::Connected(_) => Color32::from_rgb(0x50, 0xc0, 0x70),
                     Status::Connecting | Status::Authenticating => {
@@ -1200,6 +1304,9 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("●").color(dot).small());
+                            if logged {
+                                ui.label(RichText::new("REC").small().color(REC));
+                            }
                             let mut title = RichText::new(if t.tmux.active {
                                 format!("{} · tmux", t.title())
                             } else if panes > 1 {
@@ -1546,6 +1653,11 @@ impl App {
             Status::Failed(_) => Color32::from_rgb(0xe0, 0x60, 0x50),
         };
         child.label(RichText::new("●").color(dot).small());
+        if t.session.log_path().is_some() {
+            child
+                .label(RichText::new("REC").small().color(REC))
+                .on_hover_text("This terminal is being logged");
+        }
         child.add(
             egui::Label::new(RichText::new(t.title()).small())
                 .truncate()
@@ -2424,6 +2536,15 @@ impl App {
                     self.side_pane_open = true;
                     self.side_pane.page = Page::Files;
                 }
+                Action::ToggleLog(id) => self.toggle_log(id),
+                Action::OpenLogFolder => {
+                    let s = &self.settings.settings;
+                    let dir = s.log_dir().unwrap_or_else(|| self.paths.log_dir.clone());
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = feroshell_platform::open_in_file_manager(&dir) {
+                        self.toast(format!("Cannot open {}: {e}", dir.display()));
+                    }
+                }
                 Action::ShowForwards => {
                     self.side_pane_open = true;
                     self.side_pane.page = Page::Forwards;
@@ -2665,6 +2786,18 @@ impl eframe::App for App {
             egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         }
         self.drag_and_drop(&ctx);
+        // A log that could not be written (disk full, folder gone) stops.
+        let failed: Vec<(usize, String)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.session.log_error().map(|e| (i, e)))
+            .collect();
+        for (i, e) in failed {
+            let path = self.tabs[i].session.set_log(None);
+            let path = path.map(|p| p.display().to_string()).unwrap_or_default();
+            self.toast(format!("Logging stopped, cannot write {path}: {e}"));
+        }
         if self.settings.settings.tools_rail {
             let look = crate::rail::Look {
                 open: self.side_pane_open.then_some(self.side_pane.page),
@@ -2700,6 +2833,7 @@ impl eframe::App for App {
                 known_hosts: &paths.known_hosts,
                 ssh_config: &paths.ssh_config,
                 keychain: Keychain::backend_name(),
+                log_dir: &paths.log_dir,
             };
             let r = egui::Panel::left("side")
                 .resizable(true)
@@ -2749,6 +2883,7 @@ impl eframe::App for App {
                 Some(PaneAction::Delete(id)) => self.actions.push(Action::DeleteProfile(id)),
                 Some(PaneAction::New) => self.actions.push(Action::NewProfile),
                 Some(PaneAction::QuickConnect) => self.actions.push(Action::QuickConnect),
+                Some(PaneAction::OpenLogFolder) => self.actions.push(Action::OpenLogFolder),
                 Some(PaneAction::ConnectConfig(id)) => {
                     if let Some(h) = self.ssh_config.get(&id) {
                         self.actions.push(Action::Connect(h.profile.clone()));

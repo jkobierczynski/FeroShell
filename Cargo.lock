@@ -1487,7 +1487,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 [[package]]
 name = "fero-core"
 version = "0.0.0"
-source = "git+https://github.com/jkobierczynski/fero-core?rev=99672891c039208b2953aa299891b6575b5555e0#99672891c039208b2953aa299891b6575b5555e0"
+source = "git+https://github.com/jkobierczynski/fero-core?rev=2ad681c44961f223d2277de07e7bfb75868949bb#2ad681c44961f223d2277de07e7bfb75868949bb"
 dependencies = [
  "alacritty_terminal",
  "data-encoding",
@@ -1506,6 +1506,7 @@ dependencies = [
 name = "feroshell"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "eframe",
  "fero-core",
  "feroshell-platform",

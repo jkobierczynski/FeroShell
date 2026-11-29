@@ -52,6 +52,7 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::forwards::{ForwardInfo, Forwarder, FwdCmd};
+use crate::logging::LogSink;
 
 /// Everything a session needs to start.
 #[derive(Debug, Clone)]
@@ -75,7 +76,13 @@ pub struct SessionConfig {
     pub extra_forwards: Vec<Forward>,
     /// Write "--- reconnecting ---" into a reused terminal.
     pub mark_reconnect: bool,
+    /// The terminal's log (shared with the sessions before and after a
+    /// reconnect, so one log covers them all).
+    pub log: SessionLog,
 }
+
+/// A terminal's session log, if one is being written.
+pub type SessionLog = Arc<Mutex<Option<LogSink>>>;
 
 /// The jump host a session is connecting to or authenticating with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +389,7 @@ struct Shared {
     was_connected: AtomicBool,
     /// The forwards added to the tab that this session was to restore.
     extra_forwards: Vec<Forward>,
+    log: SessionLog,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -392,6 +400,16 @@ impl Shared {
     fn set_status(&self, s: Status) {
         if matches!(s, Status::Connected(_)) {
             self.was_connected.store(true, Ordering::Relaxed);
+        }
+        // Only the ends of a connection that was up.
+        if self.was_connected.load(Ordering::Relaxed)
+            && let Some(log) = lock(&self.log).as_mut()
+        {
+            match &s {
+                Status::Lost(m) => log.note(&format!("connection lost: {m}")),
+                Status::Closed(m) => log.note(&format!("session ended: {m}")),
+                _ => {}
+            }
         }
         *lock(&self.status) = s;
         (self.wake)();
@@ -456,6 +474,9 @@ impl SessionHandle {
                     // Once per drop, not once per attempt.
                     if config.mark_reconnect {
                         term.advance(b"\r\n\x1b[0m\x1b[2m--- reconnecting ---\x1b[0m\r\n");
+                        if let Some(log) = lock(&config.log).as_mut() {
+                            log.note("reconnecting");
+                        }
                     }
                 }
                 t
@@ -484,6 +505,7 @@ impl SessionHandle {
             forwards: Arc::new(Mutex::new(Vec::new())),
             was_connected: AtomicBool::new(false),
             extra_forwards: config.extra_forwards.clone(),
+            log: config.log.clone(),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -526,6 +548,28 @@ impl SessionHandle {
     #[must_use]
     pub fn terminal_arc(&self) -> Arc<Mutex<Terminal>> {
         self.terminal.clone()
+    }
+
+    /// The terminal's log, kept across reconnects.
+    pub fn log_arc(&self) -> SessionLog {
+        self.shared.log.clone()
+    }
+
+    /// Where the terminal is being logged to, if it is.
+    pub fn log_path(&self) -> Option<PathBuf> {
+        lock(&self.shared.log).as_ref().map(|l| l.path().to_owned())
+    }
+
+    /// Start writing `sink`; a log already running is closed first.
+    /// Returns the path of the log closed.
+    pub fn set_log(&self, sink: Option<LogSink>) -> Option<PathBuf> {
+        let old = std::mem::replace(&mut *lock(&self.shared.log), sink);
+        old.map(LogSink::close)
+    }
+
+    /// A write error of the running log (it has stopped then).
+    pub fn log_error(&self) -> Option<String> {
+        lock(&self.shared.log).as_ref().and_then(LogSink::error)
     }
 
     /// Current connection state.
@@ -947,6 +991,9 @@ async fn run(
                                 }
                             }
                             Segment::ControlStart => {
+                                if let Some(log) = lock(&shared.log).as_mut() {
+                                    log.note("tmux control mode: tmux windows are not logged");
+                                }
                                 ctl = Some(start_control(terminal, shared, cfg));
                             }
                             Segment::Control(item) => {
@@ -1060,6 +1107,10 @@ fn feed_terminal(terminal: &Mutex<Terminal>, shared: &Shared, bytes: &[u8], pane
         t.advance(bytes);
         (t.take_responses(), t.take_events())
     };
+    // The shell's output; tmux windows (panes) are not logged.
+    if !pane && let Some(log) = lock(&shared.log).as_mut() {
+        log.write(bytes);
+    }
     for e in events {
         match e {
             TerminalEvent::Title(s) if !pane => *lock(&shared.title) = Some(s),

@@ -7,6 +7,7 @@ use eframe::egui::{self, RichText};
 use fero_core::config::{AuthPreference, JumpHost, Profile, ProfileList};
 use fero_core::ssh_config::SshConfigHost;
 
+use crate::logging::LogFormat;
 use crate::settings::{FONT_SIZE_RANGE, SCROLLBACK_RANGE, Settings, TabBar, default_font_family};
 use crate::splits::MAX_PANES;
 
@@ -49,6 +50,8 @@ pub enum PaneAction {
     ConnectConfigSplit(String),
     /// Connect all these profiles in one new tab, split.
     ConnectGroup(Vec<String>),
+    /// Show the log folder in the file manager.
+    OpenLogFolder,
 }
 
 /// Side pane state.
@@ -70,6 +73,8 @@ pub struct FileInfo<'a> {
     pub ssh_config: &'a std::path::Path,
     /// Name of the keychain backend.
     pub keychain: &'a str,
+    /// The default log folder.
+    pub log_dir: &'a std::path::Path,
 }
 
 impl SidePane {
@@ -103,8 +108,9 @@ impl SidePane {
             Page::Sessions => self.sessions(ui, profiles, ssh_hosts),
             Page::Files | Page::Forwards => None,
             Page::Settings => {
-                egui::ScrollArea::vertical().show(ui, |ui| settings_page(ui, settings, files));
-                None
+                egui::ScrollArea::vertical()
+                    .show(ui, |ui| settings_page(ui, settings, files))
+                    .inner
             }
         }
     }
@@ -425,7 +431,8 @@ impl SidePane {
     }
 }
 
-fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) {
+fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> Option<PaneAction> {
+    let mut action = None;
     ui.heading("Terminal");
     ui.label("Font");
     ui.horizontal(|ui| {
@@ -496,6 +503,38 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) {
     });
 
     ui.add_space(8.0);
+    ui.heading("Logging");
+    ui.label("Log folder");
+    ui.horizontal(|ui| {
+        let hint = files.log_dir.display().to_string();
+        ui.add(
+            egui::TextEdit::singleline(&mut s.log_dir)
+                .hint_text(hint)
+                .desired_width(180.0),
+        );
+        if ui.button("Default").clicked() {
+            s.log_dir.clear();
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Format");
+        ui.selectable_value(&mut s.log_format, LogFormat::Text, "Text")
+            .on_hover_text("Readable text, without colours or escape sequences");
+        ui.selectable_value(&mut s.log_format, LogFormat::Raw, "Raw")
+            .on_hover_text("Every byte as received; `cat` it in a terminal to see it with colours");
+    });
+    ui.add_enabled(
+        s.log_format == LogFormat::Text,
+        egui::Checkbox::new(&mut s.log_timestamps, "Time at the start of each line"),
+    );
+    ui.checkbox(&mut s.log_all_sessions, "Log every session")
+        .on_hover_text("Otherwise only sessions with \"Log this session\" on, and terminals you start logging by hand");
+    ui.weak("Logs hold everything the terminal shows, including secrets printed on screen. What you type at a password prompt is not echoed, so it is not in the log.");
+    if ui.button("Open log folder").clicked() {
+        action = Some(PaneAction::OpenLogFolder);
+    }
+
+    ui.add_space(8.0);
     ui.heading("Security");
     ui.checkbox(
         &mut s.offer_keychain,
@@ -515,4 +554,5 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) {
     path(ui, "Settings and sessions", files.config_dir);
     path(ui, "Known hosts (shared with OpenSSH)", files.known_hosts);
     path(ui, "OpenSSH config (read only)", files.ssh_config);
+    action
 }

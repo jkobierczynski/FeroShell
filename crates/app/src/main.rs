@@ -19,6 +19,7 @@ mod files;
 mod fonts;
 mod forwards;
 mod input;
+mod logging;
 mod profiles;
 mod rail;
 mod reconnect;
