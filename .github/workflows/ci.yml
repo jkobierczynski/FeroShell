@@ -65,7 +65,14 @@ jobs:
         run: cargo fmt --all --check
 
       - name: build
-        run: cargo build --workspace --all-targets --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo build --workspace --all-targets --locked --message-format=short 2>&1 | tee build.log; then
+            msg=$(grep -E '(error|warning)' build.log | head -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=build failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
 
       - name: clippy
         shell: bash
