@@ -71,6 +71,8 @@ struct Tab {
     /// This terminal's own font size (`None`: the default from the
     /// settings). Changed with the zoom keys while it has the keyboard.
     font_size: Option<f32>,
+    /// A theme picked for this terminal (View › Theme), over the session's.
+    theme: Option<String>,
     /// A recording played back (no connection) from this file.
     playback: Option<std::path::PathBuf>,
     /// The find bar, while open.
@@ -127,6 +129,108 @@ const DIVIDER_GAP: f32 = 1.0;
 const PANE_INSET: f32 = 3.0;
 /// Seconds a dragged pane rests over a tab before that tab is shown.
 const TAB_HOVER_SHOW: f64 = 0.6;
+
+/// View › Theme: the themes in columns by group (as in FeroSSH), the one
+/// in use ticked; resting on one shows it on the focused pane.
+#[allow(clippy::too_many_arguments)]
+fn theme_menu(
+    ui: &mut egui::Ui,
+    current: Option<&str>,
+    picked: bool,
+    custom: &[String],
+    problems: &[(String, String)],
+    preview: &mut Option<String>,
+    action: &mut Option<Action>,
+) {
+    use crate::theme::{Group, Theme};
+    // Both kinds of entries set it.
+    let chosen = std::cell::RefCell::new(None);
+    let mut entry = |ui: &mut egui::Ui, name: &str| {
+        let on = current.is_some_and(|c| c == name);
+        let r = ui.selectable_label(on, name);
+        if r.hovered() {
+            *preview = Some(name.to_owned());
+        }
+        if r.clicked() {
+            *chosen.borrow_mut() = Some(Action::SetTheme(Some(name.to_owned())));
+            ui.close();
+        }
+    };
+    let names = |g: Group| {
+        Theme::builtin()
+            .iter()
+            .filter(move |t| t.group() == g)
+            .map(|t| t.name.as_ref())
+    };
+    let item = |ui: &mut egui::Ui, label: &str, enabled: bool, a: Action| {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            *chosen.borrow_mut() = Some(a);
+            ui.close();
+        }
+    };
+    ui.horizontal_top(|ui| {
+        for col in [
+            &[Group::Dark][..],
+            &[Group::Light],
+            &[Group::Warning, Group::Classic],
+        ] {
+            ui.vertical(|ui| {
+                ui.set_min_width(170.0);
+                for g in col {
+                    ui.label(RichText::new(g.label()).weak().small());
+                    for n in names(*g) {
+                        entry(ui, n);
+                    }
+                    ui.add_space(6.0);
+                }
+                if !col.contains(&Group::Classic) {
+                    return;
+                }
+                if !custom.is_empty() {
+                    ui.label(RichText::new("Your themes").weak().small());
+                    for n in custom {
+                        entry(ui, n);
+                    }
+                    ui.add_space(6.0);
+                }
+                // The commands, here rather than under the columns: the
+                // dark column is as tall as a small window.
+                ui.separator();
+                item(
+                    ui,
+                    "Back to the session's theme",
+                    picked,
+                    Action::SetTheme(None),
+                );
+                item(
+                    ui,
+                    "Save theme for this session",
+                    true,
+                    Action::SaveSessionTheme,
+                );
+                if let Some(c) = current {
+                    item(
+                        ui,
+                        "Use as default theme",
+                        true,
+                        Action::SetDefaultTheme(c.to_owned()),
+                    );
+                }
+                item(ui, "Open themes folder", true, Action::OpenThemesFolder);
+                for (file, why) in problems {
+                    ui.label(
+                        RichText::new(format!("{file}: {why}"))
+                            .small()
+                            .color(Color32::from_rgb(0xe0, 0x90, 0x60)),
+                    );
+                }
+            });
+        }
+    });
+    if let Some(a) = chosen.into_inner() {
+        *action = Some(a);
+    }
+}
 
 /// Tabs are easy to hit and stand out from each other (as in FeroSSH).
 const TAB_HEIGHT: f32 = 30.0;
@@ -196,6 +300,13 @@ fn retry_text(r: &Retry) -> String {
 /// Commands from menus, shortcuts, buttons and the side pane, applied at
 /// the end of the frame.
 enum Action {
+    /// Give the focused terminal this theme (`None`: its session's again).
+    SetTheme(Option<String>),
+    /// Keep the focused terminal's theme for its session.
+    SaveSessionTheme,
+    /// Make this theme the default.
+    SetDefaultTheme(String),
+    OpenThemesFolder,
     QuickConnect,
     NewProfile,
     EditProfile(String),
@@ -294,6 +405,13 @@ pub struct App {
     keychain: Arc<dyn Secrets>,
     settings: SettingsFile,
     profiles: ProfileStore,
+    /// The built-in themes and the theme files.
+    themes: crate::theme::Library,
+    /// When the theme files were last read.
+    themes_read: std::time::Instant,
+    /// The theme under the pointer in View › Theme, shown on the active
+    /// tab while it rests there.
+    theme_preview: Option<String>,
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
@@ -385,11 +503,15 @@ impl App {
         if let Err(e) = fonts::install(&cc.egui_ctx, &font_family) {
             eprintln!("{e}");
         }
+        let themes = crate::theme::Library::load(&startup.paths.config_dir.join("themes"));
         let mut app = Self {
             runtime,
             paths: startup.paths,
             keychain: Arc::new(Keychain::new()),
             side_pane_open: settings.settings.side_pane_open,
+            themes,
+            theme_preview: None,
+            themes_read: std::time::Instant::now(),
             settings,
             profiles,
             tabs: Vec::new(),
@@ -571,6 +693,7 @@ impl App {
             group: id,
             no_broadcast: true,
             font_size: None,
+            theme: None,
             playback: Some(path.to_owned()),
             find: None,
         };
@@ -744,6 +867,60 @@ impl App {
         )
     }
 
+    /// What a session's saved theme is filed under: a saved session by
+    /// its id, anything else (ssh_config hosts, quick connects) by name.
+    fn session_key(&self, p: &Profile) -> String {
+        if self.profiles.list.profiles.iter().any(|x| x.id == p.id) {
+            p.id.clone()
+        } else {
+            p.name.clone()
+        }
+    }
+
+    /// The theme terminal `index` draws with: its own pick, else its
+    /// session's saved theme, else the first matching rule's, else the
+    /// default; then the rule's tint, if any, over it.
+    fn theme_of(&self, index: usize) -> crate::theme::Theme {
+        let Some(t) = self.tabs.get(index) else {
+            return crate::theme::Theme::default();
+        };
+        let s = &self.settings.settings;
+        let p = &t.profile;
+        let rule = crate::theme::rule_for(&s.theme_rules, &p.name, &p.host, &p.group);
+        // The preview shows on the focused pane, which a pick would change.
+        let previewed = index == self.active;
+        let name = self
+            .theme_preview
+            .as_deref()
+            .filter(|_| previewed)
+            .or(t.theme.as_deref())
+            .or_else(|| {
+                s.session_themes
+                    .get(&self.session_key(p))
+                    .map(String::as_str)
+            })
+            .or_else(|| rule.map(|r| r.theme.as_str()).filter(|n| !n.is_empty()))
+            .unwrap_or(&s.theme);
+        let theme = self
+            .themes
+            .find(name)
+            .or_else(|| self.themes.find(&s.theme))
+            .unwrap_or_default();
+        match rule.and_then(|r| r.tint.mix()) {
+            Some((colour, amount)) => theme.tinted(colour, amount),
+            None => theme,
+        }
+    }
+
+    /// Read the theme files again, at most every few seconds (the theme
+    /// menu calls this when it opens, so a new or edited file shows up).
+    fn reload_themes(&mut self) {
+        if self.themes_read.elapsed() > Duration::from_secs(2) {
+            self.themes = crate::theme::Library::load(&self.paths.config_dir.join("themes"));
+            self.themes_read = std::time::Instant::now();
+        }
+    }
+
     fn new_terminal(&mut self, ctx: &egui::Context, profile: Profile, group: Option<u64>) -> Tab {
         let session = self.start_session(ctx, profile.clone(), None);
         if profile.log_session || self.settings.settings.log_all_sessions {
@@ -764,6 +941,7 @@ impl App {
             group: group.unwrap_or(id),
             no_broadcast: false,
             font_size: None,
+            theme: None,
             playback: None,
             find: None,
         }
@@ -792,10 +970,11 @@ impl App {
             self.toast(format!("A tab holds at most {MAX_PANES} panes"));
             return;
         }
-        let size = cur.font_size;
+        let (size, theme) = (cur.font_size, cur.theme.clone());
         let mut tab = self.new_terminal(ctx, profile, Some(group));
-        // A split starts at the size of the pane it was split from.
+        // A split starts at the size and theme of the pane it was split from.
         tab.font_size = size;
+        tab.theme = theme;
         let id = tab.id;
         let Some(layout) = self.layouts.get_mut(&group) else {
             return;
@@ -1331,6 +1510,22 @@ impl App {
         let recording = self
             .active_tab()
             .is_some_and(|t| t.session.file_path(LogSlot::Recording).is_some());
+        // For View › Theme.
+        let current_theme = has_tab.then(|| self.theme_of(self.active).name.into_owned());
+        let picked = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.theme.is_some());
+        let custom: Vec<String> = self
+            .themes
+            .custom
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        let problems = self.themes.problems.clone();
+        let mut theme_menu_open = false;
+        let mut preview = None;
+        let mut theme_action = None;
         let mut act =
             |ui: &mut egui::Ui, label: &str, shortcut: Option<String>, enabled: bool, a: Action| {
                 let mut b = egui::Button::new(label);
@@ -1629,6 +1824,21 @@ impl App {
                     Action::ZoomForAll,
                 );
                 ui.separator();
+                ui.add_enabled_ui(has_tab, |ui| {
+                    ui.menu_button("Theme", |ui| {
+                        theme_menu_open = true;
+                        theme_menu(
+                            ui,
+                            current_theme.as_deref(),
+                            picked,
+                            &custom,
+                            &problems,
+                            &mut preview,
+                            &mut theme_action,
+                        );
+                    });
+                });
+                ui.separator();
                 act(
                     ui,
                     "Next tab",
@@ -1738,6 +1948,13 @@ impl App {
         }
         if rec_click && let Some(t) = self.active_tab() {
             self.actions.push(Action::ToggleRecording(t.id));
+        }
+        if let Some(a) = theme_action {
+            self.actions.push(a);
+        }
+        self.theme_preview = preview;
+        if theme_menu_open {
+            self.reload_themes();
         }
     }
 
@@ -2044,6 +2261,12 @@ impl App {
             // In a split every pane keeps a margin for the outline, so the
             // line never covers text and the panes don't shift on focus.
             let body = if split { rect.shrink(PANE_INSET) } else { rect };
+            if split {
+                // The margin in the terminal's own background.
+                let bg = self.theme_of(i).background;
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgb(bg.0, bg.1, bg.2));
+            }
             if self.pane_view(ui, i, body, keyboard && focused, split, fan) {
                 clicked = Some(id);
             }
@@ -2249,6 +2472,7 @@ impl App {
         broadcast_to: &[Box<dyn TermIo>],
     ) -> bool {
         let font = self.font_of(index);
+        let theme = self.theme_of(index);
         let copy_on_select = self.settings.settings.copy_on_select;
         let close_label = if split { "Close pane" } else { "Close tab" };
         let Some(tab) = self.tabs.get_mut(index) else {
@@ -2257,6 +2481,8 @@ impl App {
         if keyboard {
             tab.activity = false;
         }
+        tab.tmux.theme.clone_from(&theme);
+        tab.view.theme = theme;
         let status = tab.session.status();
         let tmux = tab.session.tmux();
         // The find bar over this terminal, and its matches on screen. A
@@ -3194,6 +3420,44 @@ impl App {
                         t.font_size = (size != default).then_some(size);
                     }
                 }
+                Action::SetTheme(name) => {
+                    // The focused pane only; the other panes keep theirs.
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.theme = name;
+                    }
+                }
+                Action::SaveSessionTheme => {
+                    if let Some(i) = self.tabs.get(self.active).map(|_| self.active) {
+                        let name = self.theme_of(i).name.into_owned();
+                        let key = self.session_key(&self.tabs[i].profile);
+                        let what = self.tabs[i].profile.name.clone();
+                        self.settings
+                            .settings
+                            .session_themes
+                            .insert(key, name.clone());
+                        self.toast(format!("{what} opens in {name} from now on"));
+                    }
+                }
+                Action::SetDefaultTheme(name) => {
+                    self.toast(format!("{name} is now the default theme"));
+                    self.settings.settings.theme = name;
+                }
+                Action::OpenThemesFolder => {
+                    let dir = self.paths.config_dir.join("themes");
+                    let made = std::fs::create_dir_all(&dir).and_then(|()| {
+                        let example = dir.join("example.theme.txt");
+                        if example.exists() {
+                            Ok(())
+                        } else {
+                            std::fs::write(example, crate::theme::EXAMPLE)
+                        }
+                    });
+                    if let Err(e) =
+                        made.and_then(|()| feroshell_platform::open_in_file_manager(&dir))
+                    {
+                        self.toast(format!("Could not open {}: {e}", dir.display()));
+                    }
+                }
                 Action::ZoomForAll => {
                     // This terminal's size becomes everyone's default.
                     if let Some(size) = self.tabs.get(self.active).and_then(|t| t.font_size) {
@@ -3400,6 +3664,12 @@ impl eframe::App for App {
         if self.side_pane_open {
             let paths = self.paths.clone();
             let log_folder = self.log_dir();
+            let custom_themes: Vec<String> = self
+                .themes
+                .custom
+                .iter()
+                .map(|t| t.name.to_string())
+                .collect();
             let files = FileInfo {
                 config_dir: &paths.config_dir,
                 known_hosts: &paths.known_hosts,
@@ -3407,6 +3677,7 @@ impl eframe::App for App {
                 keychain: Keychain::backend_name(),
                 log_dir: &paths.log_dir,
                 log_folder: &log_folder,
+                custom_themes: &custom_themes,
             };
             let r = egui::Panel::left("side")
                 .resizable(true)

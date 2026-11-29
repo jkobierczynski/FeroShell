@@ -45,6 +45,8 @@ pub struct TmuxTab {
     pending_focus: Option<(PaneId, Instant)>,
     /// In control mode (last frame).
     pub active: bool,
+    /// The colours its panes draw with.
+    pub theme: crate::theme::Theme,
 }
 
 impl TmuxTab {
@@ -169,6 +171,7 @@ impl TmuxTab {
                 continue;
             };
             let view = self.views.entry(p).or_default();
+            view.theme.clone_from(&self.theme);
             let fanout = crate::broadcast::Fanout {
                 primary: &io,
                 others: if focused == Some(p) {

@@ -226,6 +226,59 @@ terminal or connecting somewhere closes it again. Settings › Tools rail
 hides the rail; the tools then open from the View menu, their shortcuts and
 the page row at the top of the side pane, as before.
 
+## Colour themes
+
+**View › Theme** lists 44 themes in three columns: dark ones (GitHub Dark,
+the default, Catppuccin, Dracula, Gruvbox, Nord, Solarized Dark, Tokyo
+Night and more), light ones, the two warning themes **Production** (muted
+red, red cursor) and **Staging** (amber), and the classics (Campbell, One
+Half, PuTTY, Tango). The menu works on the focused pane: resting the
+pointer on a theme shows it there, a click keeps it for that pane only, so
+each pane of a split can have its own theme (click a pane first to pick
+it). A new split starts with the theme of the pane it came from. Every theme's text reads at 4.5:1
+contrast or better (a test checks it). The same menu has:
+
+- *Back to the session's theme*: undo the pane's pick.
+- *Save theme for this session*: the focused pane's session opens in
+  this theme from now on (a saved session by its id, an ssh_config host or quick connect by
+  its name).
+- *Use as default theme*: for every terminal with no other theme
+  (also Settings › Theme).
+- *Open themes folder*: your own themes, see below.
+
+**Themes by host or tag** (Settings › Themes by host or tag) pick the
+theme from where a session connects, so a production shell never looks
+like a test box. Each rule has host patterns (`*.prod.example.com
+!sandbox.prod.example.com`, matched against the session's name and host
+name), tags (a saved session's group, or the `# folder:` of a host in
+`~/.ssh/config`), a theme, and an optional red or amber tint over the
+pane's theme. The first rule that matches is used. A new settings file
+starts with two: tag `production` gives Production, tag `staging` gives
+Staging (*Default rules* brings them back). A pane's theme is, in order:
+your pick in View › Theme, the session's saved theme, the first matching
+rule's theme, the default; a rule's tint applies over any of them.
+
+**Your own themes** are text files ending in `.theme` in the `themes`
+folder of the config folder (View › Theme › Open themes folder, which also
+writes an `example.theme.txt`). The format is FeroSSH's, so its theme files
+work as they are (their font and window colour lines are left out):
+
+```text
+Name       Sandstorm
+Base       Nord            # start from a built-in theme (optional)
+Foreground #D8DEE9
+Background #2E3440
+Cursor     #88C0D0
+CursorText #2E3440
+Color1     #BF616A         # Color0 to Color15: the ANSI colours
+```
+
+They are listed under *Your themes*; the folder is read again when the
+menu opens. A file that cannot be used (a bad colour, a built-in theme's
+name, text below 3:1 contrast on its background) is named in the menu
+with the reason. Colours a program sets for itself (OSC 4, 10, 11) still
+win over the theme.
+
 ## Logs and recordings
 
 **Logging.** Session › Start logging (Ctrl+Shift+L) writes what the

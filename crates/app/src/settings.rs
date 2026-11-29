@@ -72,6 +72,13 @@ pub struct Settings {
     pub palette_recent: Vec<String>,
     /// The find bar's regular expression option.
     pub find_regex: bool,
+    /// The colour theme of terminals with no other theme.
+    pub theme: String,
+    /// Themes by host or tag; the first match wins.
+    pub theme_rules: Vec<crate::theme::ThemeRule>,
+    /// Themes saved for one session: saved sessions by their id, other
+    /// hosts by name.
+    pub session_themes: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -99,6 +106,9 @@ impl Default for Settings {
             key_bindings: crate::keys::KeyOverrides::new(),
             palette_recent: Vec::new(),
             find_regex: false,
+            theme: crate::theme::DEFAULT.into(),
+            theme_rules: crate::theme::ThemeRule::defaults(),
+            session_themes: std::collections::BTreeMap::new(),
         }
     }
 }

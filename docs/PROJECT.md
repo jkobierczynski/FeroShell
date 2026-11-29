@@ -378,6 +378,7 @@ Linux, more features of windows-sys (already in the tree) for Windows,
 none for macOS; cargo-fuzz (libFuzzer, needs C++) only in its CI job.
 
 **Phase 14: terminal comfort**
+- **14a done (branch `hermes/phase14a-themes`):** colour themes. 44 built-in themes from FeroSSH (credited in NOTICE), contrast test, View › Theme with live preview, per-session saved theme, default theme, rules by host pattern or tag (saved session group / ssh_config folder) with red or amber tint, FeroSSH-format `.theme` files. Not yet: ssh_config `Tag` keyword as a tag (needs fero-core's parser), answering OSC 10/11 colour queries (fero-core terminal).
 - Colour themes (decided 2026-11-29: port FeroSSH's palette values): its 42 built-in themes (dark, light, classics), each a few dozen bytes of published palette colours (MIT, Tokyo Night Apache-2.0, credited in NOTICE), 4.5:1 contrast checked by a test; Production and Staging warning themes; custom theme files; theme per saved session and rules by host pattern or tag, with an optional tint. M
 - Clickable links: OSC 8 and plain URLs, Ctrl+click after showing the real target; `ssh://` and `sftp://` open a tab. S
 - Shell integration (OSC 133): jump between commands, select or copy a command's output, mark failed commands. M

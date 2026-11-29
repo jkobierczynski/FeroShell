@@ -37,6 +37,7 @@ mod settings;
 mod sidepane;
 mod splits;
 mod ssh_hosts;
+mod theme;
 mod tmux_ui;
 mod view;
 
