@@ -1508,14 +1508,25 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "fero-core",
+ "feroshell-ipc",
  "feroshell-platform",
+ "feroshell-worker",
  "fontique",
  "jiff",
  "regex-syntax",
+ "russh",
  "serde",
  "sha2",
  "tokio",
  "toml",
+ "zeroize",
+]
+
+[[package]]
+name = "feroshell-ipc"
+version = "0.1.0"
+dependencies = [
+ "tokio",
  "zeroize",
 ]
 
@@ -1529,6 +1540,16 @@ dependencies = [
  "tokio",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
+ "zeroize",
+]
+
+[[package]]
+name = "feroshell-worker"
+version = "0.1.0"
+dependencies = [
+ "fero-core",
+ "feroshell-ipc",
+ "tokio",
  "zeroize",
 ]
 
@@ -4372,6 +4393,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

@@ -16,9 +16,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::remote::Remote as Session;
 use eframe::egui::{self, Color32, RichText};
 use fero_core::forward::{Forward, ForwardKind, pump, socks_accept};
-use fero_core::ssh::Session;
 use fero_core::traits::Connector;
 use feroshell_platform::TcpConnector;
 use tokio::net::{TcpListener, TcpStream};
