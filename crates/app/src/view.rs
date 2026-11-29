@@ -15,7 +15,7 @@ use crate::input::{
     Key, Mods, MouseAction, MouseButton, encode_key, encode_mouse, encode_paste, encode_text,
     mouse_reporting,
 };
-use crate::render::{CURSOR, CursorKind, Frame, Rgb, TermMode, snapshot};
+use crate::render::{CursorKind, Frame, Rgb, TermMode, snapshot};
 use crate::selection::{GridPoint, Selection};
 
 fn color(c: Rgb) -> Color32 {
@@ -87,6 +87,8 @@ pub struct TerminalView {
     pub marks: Vec<crate::find::Hit>,
     /// Extra context menu entries after the standard ones.
     pub menu: Vec<MenuItem>,
+    /// The colours to draw with, set by the window before drawing.
+    pub theme: crate::theme::Theme,
     /// The find bar's current match.
     pub current_mark: Option<crate::find::Hit>,
 }
@@ -204,11 +206,17 @@ impl TerminalView {
             hits: &self.marks,
             current: self.current_mark,
         };
-        let frame = snapshot(&session.terminal(), self.selection.as_ref(), focused, marks);
+        let frame = snapshot(
+            &session.terminal(),
+            self.selection.as_ref(),
+            focused,
+            marks,
+            &self.theme,
+        );
         paint(ui.painter(), &frame, area, cell, font);
 
         if keyboard {
-            if let Some(c) = frame.cursor {
+            if let Some(c) = &frame.cursor {
                 #[allow(clippy::cast_precision_loss)]
                 let r = Rect::from_min_size(
                     area.min + Vec2::new(c.col as f32 * cell.x, c.row as f32 * cell.y),
@@ -634,7 +642,7 @@ fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &
             painter.galley(pos, galley, fg);
         }
     }
-    if let Some(c) = frame.cursor {
+    if let Some(c) = &frame.cursor {
         #[allow(clippy::cast_precision_loss)]
         let r = Rect::from_min_size(
             Pos2::new(
@@ -643,10 +651,18 @@ fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &
             ),
             Vec2::new(c.cols as f32 * cell.x, cell.y),
         );
-        let cc = color(CURSOR);
+        let cc = color(frame.cursor_color);
         match c.kind {
             CursorKind::Block => {
-                painter.rect_filled(r, CornerRadius::ZERO, cc.gamma_multiply(0.7));
+                painter.rect_filled(r, CornerRadius::ZERO, cc);
+                if !c.text.trim().is_empty() {
+                    let fg = color(frame.cursor_text);
+                    let galley = painter.layout_no_wrap(c.text.clone(), font.clone(), fg);
+                    if c.bold {
+                        painter.galley(r.min + Vec2::new(1.0 / ppp, 0.0), galley.clone(), fg);
+                    }
+                    painter.galley(r.min, galley, fg);
+                }
             }
             CursorKind::Hollow => {
                 painter.rect_stroke(

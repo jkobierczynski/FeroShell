@@ -99,6 +99,8 @@ pub struct FileInfo<'a> {
     pub log_dir: &'a std::path::Path,
     /// The log folder in use (the settings' or the default).
     pub log_folder: &'a std::path::Path,
+    /// The names of the user's theme files' themes.
+    pub custom_themes: &'a [String],
 }
 
 impl SidePane {
@@ -534,6 +536,141 @@ impl SidePane {
     }
 }
 
+/// Pick a theme name: the built-in ones by group, then the user's.
+fn theme_combo(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut String,
+    custom: &[String],
+    none: Option<&str>,
+) {
+    use crate::theme::{Group, Theme};
+    let shown = if value.is_empty() {
+        none.unwrap_or_default().to_owned()
+    } else {
+        value.clone()
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(shown)
+        .height(400.0)
+        .show_ui(ui, |ui| {
+            if let Some(none) = none {
+                ui.selectable_value(value, String::new(), none);
+            }
+            for g in [Group::Dark, Group::Light, Group::Warning, Group::Classic] {
+                ui.label(egui::RichText::new(g.label()).weak().small());
+                for t in Theme::builtin().iter().filter(|t| t.group() == g) {
+                    ui.selectable_value(value, t.name.to_string(), t.name.as_ref());
+                }
+            }
+            if !custom.is_empty() {
+                ui.label(egui::RichText::new("Your themes").weak().small());
+                for n in custom {
+                    ui.selectable_value(value, n.clone(), n);
+                }
+            }
+        });
+}
+
+/// A space-separated list in one text field. The text is kept as typed
+/// (a trailing space included) while it still reads as the list.
+fn list_field(ui: &mut egui::Ui, id: egui::Id, list: &mut Vec<String>) {
+    let split = |t: &str| t.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(id))
+        .filter(|t| split(t) == *list)
+        .unwrap_or_else(|| list.join(" "));
+    if ui
+        .add(egui::TextEdit::singleline(&mut text).desired_width(150.0))
+        .changed()
+    {
+        *list = split(&text);
+    }
+    ui.data_mut(|d| d.insert_temp(id, text));
+}
+
+/// Settings › Theme: the default and the rules by host or tag.
+fn theme_settings(ui: &mut egui::Ui, s: &mut Settings, custom: &[String]) {
+    use crate::theme::{ThemeRule, Tint};
+    ui.horizontal(|ui| {
+        ui.label("Theme");
+        theme_combo(ui, "default-theme", &mut s.theme, custom, None);
+    });
+    ui.collapsing("Themes by host or tag", |ui| {
+        ui.weak(
+            "The first rule that matches a session sets its theme. Hosts are \
+             patterns like *.prod.example.com, !sandbox (space-separated); a tag is \
+             a saved session's group or an ssh_config host's folder.",
+        );
+        let mut remove = None;
+        let mut swap = None;
+        let n = s.theme_rules.len();
+        for (i, r) in s.theme_rules.iter_mut().enumerate() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Hosts");
+                list_field(ui, egui::Id::unique(("rule-hosts", i)), &mut r.hosts);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Tags  ");
+                list_field(ui, egui::Id::unique(("rule-tags", i)), &mut r.tags);
+            });
+            ui.horizontal(|ui| {
+                theme_combo(
+                    ui,
+                    ("rule-theme", i),
+                    &mut r.theme,
+                    custom,
+                    Some("(keep theme)"),
+                );
+                egui::ComboBox::from_id_salt(("rule-tint", i))
+                    .selected_text(match r.tint {
+                        Tint::None => "no tint",
+                        Tint::Red => "red tint",
+                        Tint::Amber => "amber tint",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut r.tint, Tint::None, "no tint");
+                        ui.selectable_value(&mut r.tint, Tint::Red, "red tint");
+                        ui.selectable_value(&mut r.tint, Tint::Amber, "amber tint");
+                    });
+            });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(i > 0, egui::Button::new("▲").small())
+                    .clicked()
+                {
+                    swap = Some(i - 1);
+                }
+                if ui
+                    .add_enabled(i + 1 < n, egui::Button::new("▼").small())
+                    .clicked()
+                {
+                    swap = Some(i);
+                }
+                if ui.small_button("Remove").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = swap {
+            s.theme_rules.swap(i, i + 1);
+        }
+        if let Some(i) = remove {
+            s.theme_rules.remove(i);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Add rule").clicked() {
+                s.theme_rules.push(ThemeRule::default());
+            }
+            if ui.button("Default rules").clicked() {
+                s.theme_rules = ThemeRule::defaults();
+            }
+        });
+    });
+}
+
 fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> Option<PaneAction> {
     let mut action = None;
     ui.heading("Terminal");
@@ -563,6 +700,7 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> O
         ui.label("lines");
     });
     ui.weak("Font changes apply at once; scrollback applies to new tabs.");
+    theme_settings(ui, s, files.custom_themes);
     ui.checkbox(&mut s.copy_on_select, "Copy selected text automatically");
     ui.checkbox(&mut s.allow_title_change, "Let servers set the tab title");
     ui.checkbox(

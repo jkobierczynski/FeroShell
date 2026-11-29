@@ -15,6 +15,7 @@ use fero_core::term::alacritty_terminal::vte::ansi::{Color, CursorShape, NamedCo
 
 use crate::find::Hit;
 use crate::selection::{GridPoint, Selection};
+use crate::theme::Theme;
 
 /// A colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,72 +28,30 @@ impl Rgb {
     }
 }
 
-/// Default foreground.
-pub const FOREGROUND: Rgb = Rgb(0xd4, 0xd4, 0xd4);
-/// Default background.
-pub const BACKGROUND: Rgb = Rgb(0x1a, 0x1b, 0x1e);
-/// Cursor colour.
-pub const CURSOR: Rgb = Rgb(0xe0, 0xa0, 0x40);
-
-const ANSI: [Rgb; 16] = [
-    Rgb(0x1a, 0x1b, 0x1e),
-    Rgb(0xcd, 0x3f, 0x45),
-    Rgb(0x8a, 0xb4, 0x5f),
-    Rgb(0xd7, 0xb8, 0x5c),
-    Rgb(0x4f, 0x8c, 0xc9),
-    Rgb(0xa6, 0x6f, 0xc4),
-    Rgb(0x4f, 0xb4, 0xb4),
-    Rgb(0xc8, 0xc8, 0xc8),
-    Rgb(0x5c, 0x5f, 0x66),
-    Rgb(0xf0, 0x5a, 0x5f),
-    Rgb(0xa6, 0xd1, 0x7a),
-    Rgb(0xf0, 0xd0, 0x74),
-    Rgb(0x6c, 0xa8, 0xe8),
-    Rgb(0xc4, 0x8c, 0xe2),
-    Rgb(0x6c, 0xd4, 0xd4),
-    Rgb(0xf4, 0xf4, 0xf4),
-];
-
-/// The xterm 256-colour palette entry `i`.
-#[must_use]
-pub fn palette(i: u8) -> Rgb {
-    match i {
-        0..=15 => ANSI[usize::from(i)],
-        16..=231 => {
-            let i = i - 16;
-            let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-            Rgb(level(i / 36), level((i / 6) % 6), level(i % 6))
-        }
-        _ => {
-            let v = 8 + (i - 232) * 10;
-            Rgb(v, v, v)
-        }
-    }
-}
-
-fn named(n: NamedColor) -> Rgb {
+fn named(n: NamedColor, theme: &Theme) -> Rgb {
     let i = n as usize;
     if i < 16 {
-        return ANSI[i];
+        return theme.ansi[i];
     }
     match n {
-        NamedColor::Background => BACKGROUND,
-        NamedColor::Cursor => CURSOR,
-        NamedColor::BrightForeground => ANSI[15],
-        NamedColor::DimForeground => FOREGROUND.dim(),
-        NamedColor::Foreground => FOREGROUND,
-        dim => ANSI[(dim as usize).saturating_sub(NamedColor::DimBlack as usize) % 8].dim(),
+        NamedColor::Background => theme.background,
+        NamedColor::Cursor => theme.cursor,
+        NamedColor::BrightForeground => theme.ansi[15],
+        NamedColor::DimForeground => theme.foreground.dim(),
+        NamedColor::Foreground => theme.foreground,
+        dim => theme.ansi[(dim as usize).saturating_sub(NamedColor::DimBlack as usize) % 8].dim(),
     }
 }
 
-fn resolve(c: Color, colors: &Colors) -> Rgb {
+/// A cell colour in `theme`; colours the server set (OSC 4, 10, 11) win.
+fn resolve(c: Color, colors: &Colors, theme: &Theme) -> Rgb {
     let to = |o: Option<fero_core::term::alacritty_terminal::vte::ansi::Rgb>| {
         o.map(|r| Rgb(r.r, r.g, r.b))
     };
     match c {
         Color::Spec(r) => Rgb(r.r, r.g, r.b),
-        Color::Indexed(i) => to(colors[usize::from(i)]).unwrap_or_else(|| palette(i)),
-        Color::Named(n) => to(colors[n]).unwrap_or_else(|| named(n)),
+        Color::Indexed(i) => to(colors[usize::from(i)]).unwrap_or_else(|| theme.indexed(i)),
+        Color::Named(n) => to(colors[n]).unwrap_or_else(|| named(n, theme)),
     }
 }
 
@@ -143,7 +102,7 @@ pub enum CursorKind {
 }
 
 /// The cursor, in viewport coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
     /// Row.
     pub row: usize,
@@ -153,6 +112,11 @@ pub struct Cursor {
     pub cols: usize,
     /// Shape.
     pub kind: CursorKind,
+    /// The character under it, drawn in the cursor text colour on a
+    /// block cursor.
+    pub text: String,
+    /// That character is bold.
+    pub bold: bool,
 }
 
 /// The visible screen.
@@ -174,6 +138,9 @@ pub struct Frame {
     pub mode: TermMode,
     /// Background colour of the terminal (may be changed by the server).
     pub background: Rgb,
+    /// The cursor's colour, and of the text under a block cursor.
+    pub cursor_color: Rgb,
+    pub cursor_text: Rgb,
 }
 
 /// Find matches to highlight: all of them, and the current one.
@@ -196,6 +163,7 @@ pub fn snapshot(
     selection: Option<&Selection>,
     focused: bool,
     marks: Marks<'_>,
+    theme: &Theme,
 ) -> Frame {
     let term = terminal.term();
     let content = term.renderable_content();
@@ -229,11 +197,11 @@ pub fn snapshot(
         {
             fg_color = Color::Named(n.to_dim());
         }
-        let mut fg = resolve(fg_color, colors);
+        let mut fg = resolve(fg_color, colors, theme);
         if flags.contains(Flags::DIM) && !matches!(fg_color, Color::Named(_)) {
             fg = fg.dim();
         }
-        let mut bg = resolve(cell.bg, colors);
+        let mut bg = resolve(cell.bg, colors, theme);
         if flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
@@ -293,7 +261,8 @@ pub fn snapshot(
             if row >= rows {
                 return None;
             }
-            let wide = term.grid()[p].flags.contains(Flags::WIDE_CHAR);
+            let under = &term.grid()[p];
+            let wide = under.flags.contains(Flags::WIDE_CHAR);
             let kind = match content.cursor.shape {
                 _ if !focused => CursorKind::Hollow,
                 CursorShape::Beam => CursorKind::Beam,
@@ -306,6 +275,12 @@ pub fn snapshot(
                 col: p.column.0,
                 cols: if wide { 2 } else { 1 },
                 kind,
+                text: if under.c == '\0' {
+                    String::new()
+                } else {
+                    under.c.to_string()
+                },
+                bold: under.flags.contains(Flags::BOLD),
             })
         })
         .flatten();
@@ -318,7 +293,9 @@ pub fn snapshot(
         display_offset: offset,
         history: terminal.history_size(),
         mode: content.mode,
-        background: resolve(Color::Named(NamedColor::Background), colors),
+        background: resolve(Color::Named(NamedColor::Background), colors, theme),
+        cursor_color: resolve(Color::Named(NamedColor::Cursor), colors, theme),
+        cursor_text: theme.cursor_text,
     }
 }
 
@@ -331,12 +308,12 @@ mod tests {
     fn groups_runs_and_resolves_colours() {
         let mut t = Terminal::new(20, 2, TerminalSettings::default());
         t.advance(b"ab\x1b[31mcd\x1b[38;2;1;2;3me\x1b[0m");
-        let f = snapshot(&t, None, true, Marks::default());
+        let f = snapshot(&t, None, true, Marks::default(), &Theme::default());
         let runs = &f.lines[0];
         assert_eq!(runs[0].text, "ab");
-        assert_eq!(runs[0].style.fg, FOREGROUND);
+        assert_eq!(runs[0].style.fg, Theme::default().foreground);
         assert_eq!(runs[1].text, "cd");
-        assert_eq!(runs[1].style.fg, ANSI[1]);
+        assert_eq!(runs[1].style.fg, Theme::default().ansi[1]);
         assert_eq!(runs[2].text, "e");
         assert_eq!(runs[2].style.fg, Rgb(1, 2, 3));
         assert_eq!(f.cursor.unwrap().col, 5);
@@ -346,7 +323,7 @@ mod tests {
     fn wide_chars_get_own_run() {
         let mut t = Terminal::new(10, 1, TerminalSettings::default());
         t.advance("a界b".as_bytes());
-        let runs = &snapshot(&t, None, true, Marks::default()).lines[0];
+        let runs = &snapshot(&t, None, true, Marks::default(), &Theme::default()).lines[0];
         assert_eq!(runs[0].text, "a");
         assert_eq!(
             (runs[1].col, runs[1].cols, runs[1].text.as_str()),
@@ -356,9 +333,18 @@ mod tests {
     }
 
     #[test]
-    fn palette_cube_and_grey() {
-        assert_eq!(palette(16), Rgb(0, 0, 0));
-        assert_eq!(palette(231), Rgb(255, 255, 255));
-        assert_eq!(palette(232), Rgb(8, 8, 8));
+    fn another_theme_draws_the_same_screen_in_its_colours() {
+        let mut t = Terminal::new(20, 2, TerminalSettings::default());
+        t.advance(b"a\x1b[31mb\x1b[0m");
+        let light = Theme::builtin_named("Solarized Light").unwrap();
+        let f = snapshot(&t, None, true, Marks::default(), light);
+        assert_eq!(f.background, light.background);
+        assert_eq!(f.lines[0][0].style.fg, light.foreground);
+        assert_eq!(f.lines[0][1].style.fg, light.ansi[1]);
+        assert_eq!(f.cursor_color, light.cursor);
+        // A colour the server set for itself wins over the theme's.
+        t.advance(b"\x1b]11;rgb:01/02/03\x07");
+        let f = snapshot(&t, None, true, Marks::default(), light);
+        assert_eq!(f.background, Rgb(1, 2, 3));
     }
 }

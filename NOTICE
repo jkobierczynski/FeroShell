@@ -3,3 +3,19 @@ Copyright 2026 Jurgen Kobierczynski
 
 This product is licensed under the Apache License, Version 2.0.
 See the LICENSE file for the full licence text.
+
+Colour themes
+-------------
+The built-in colour themes are colour values only (no code), the same as
+FeroSSH's. Each is the theme's published terminal palette as collected in
+iTerm2-Color-Schemes (https://github.com/mbadolato/iTerm2-Color-Schemes,
+MIT License, Copyright (c) Mark Badolato and contributors). The themes
+themselves are MIT licensed by their authors (Ayu, Carbonfox, Nightfox,
+Dawnfox, Catppuccin, Dracula, Everforest, GitHub, Gruvbox, Gruvbox
+Material, Kanagawa, Monokai, Night Owl, Nord, One Dark, One Half, Rosé
+Pine, Snazzy, Solarized, Tomorrow, Campbell), except:
+- Tokyo Night, Tokyo Night Storm and Tokyo Night Day: the terminal port in
+  tokyonight.nvim, Apache License 2.0 (Copyright Folke Lemaitre).
+- Tango Dark and Tango Light: the Tango palette, public domain.
+- PuTTY: PuTTY's default colours, MIT License (Copyright Simon Tatham).
+Production and Staging are FeroSSH's own, based on Nord.
