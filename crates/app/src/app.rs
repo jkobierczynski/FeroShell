@@ -123,6 +123,8 @@ const REC: Color32 = Color32::from_rgb(0xe0, 0x50, 0x50);
 /// Points between the panes of a split tab.
 /// The divider is a single line of this width.
 const DIVIDER_GAP: f32 = 1.0;
+/// Margin around each pane of a split, where its outline is drawn.
+const PANE_INSET: f32 = 4.0;
 
 /// Tabs are easy to hit and stand out from each other (as in FeroSSH).
 const TAB_HEIGHT: f32 = 30.0;
@@ -1964,13 +1966,16 @@ impl App {
                 self.tabs[i].view.menu.clear();
             }
             let fan: &[Box<dyn TermIo>] = if focused { &targets } else { &[] };
-            if self.pane_view(ui, i, rect, keyboard && focused, split, fan) {
+            // In a split every pane keeps a margin for the outline, so the
+            // line never covers text and the panes don't shift on focus.
+            let body = if split { rect.shrink(PANE_INSET) } else { rect };
+            if self.pane_view(ui, i, body, keyboard && focused, split, fan) {
                 clicked = Some(id);
             }
         }
         for (rect, color) in outlines {
             ui.painter().rect_stroke(
-                rect.shrink(1.0),
+                rect,
                 0.0,
                 egui::Stroke::new(2.0, color),
                 egui::StrokeKind::Inside,
