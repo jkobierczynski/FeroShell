@@ -197,6 +197,9 @@ impl TmuxTab {
             if o.copy.is_some() {
                 out.copy = o.copy;
             }
+            if o.open_link.is_some() {
+                out.open_link = o.open_link;
+            }
         }
         // Borders in the one-cell gaps between panes.
         let painter = ui.painter();

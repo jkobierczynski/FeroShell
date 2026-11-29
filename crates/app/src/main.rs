@@ -23,6 +23,7 @@ mod fonts;
 mod forwards;
 mod input;
 mod keys;
+mod links;
 mod logging;
 mod palette;
 mod profiles;
