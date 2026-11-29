@@ -57,5 +57,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "ti
 toml = "0.9"
 zeroize = "1"
 
+[target.'cfg(windows)'.dependencies]
+# Starts each worker in its AppContainer, job and mitigations (phase 13d).
+feroshell-appcontainer.workspace = true
+
 [lints]
 workspace = true

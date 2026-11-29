@@ -56,21 +56,123 @@ pub fn disable_sandbox() {
 /// How long a worker may take to start and confine itself.
 const WORKER_START: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// `--check-sandbox`: run the worker's own check, its report going to our
-/// standard output. The exit code is the worker's.
+/// `--check-sandbox`: start a worker as for a connection and run its own
+/// check, its report going to our standard output. We prepare what it
+/// tries to reach (a directory with a file, a listening port), so each
+/// probe is refused by the sandbox and not because nothing is there. The
+/// exit code is the worker's.
 pub fn check_sandbox() -> std::process::ExitCode {
-    let path = worker_path();
-    match std::process::Command::new(&path)
-        .arg("--check-sandbox")
-        .status()
+    #[cfg(windows)]
     {
-        Ok(s) if s.success() => std::process::ExitCode::SUCCESS,
+        // The release build has no console of its own.
+        let _ = feroshell_appcontainer::attach_parent_console();
+    }
+    let path = worker_path();
+    let dir = std::env::temp_dir().join(format!("feroshell-sandbox-check-{}", std::process::id()));
+    let prepared = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join("probe.txt"), b"probe"))
+        .and_then(|()| std::net::TcpListener::bind("127.0.0.1:0"));
+    let listener = match prepared {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("FeroShell: could not prepare the check: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let port = listener
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(0)
+        .to_string();
+    let dir_arg = dir.to_string_lossy().into_owned();
+    let args = [
+        "--check-sandbox",
+        "--probe-dir",
+        &dir_arg,
+        "--probe-port",
+        &port,
+    ];
+    let code = run_check(&path, &args);
+    let _ = std::fs::remove_dir_all(&dir);
+    drop(listener);
+    match code {
+        Ok(0) => std::process::ExitCode::SUCCESS,
         Ok(_) => std::process::ExitCode::FAILURE,
         Err(e) => {
             eprintln!("FeroShell: could not start {}: {e}", path.display());
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(not(windows))]
+fn run_check(path: &Path, args: &[&str]) -> std::io::Result<i32> {
+    let status = std::process::Command::new(path).args(args).status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// On Windows the worker must be started in its AppContainer, its report
+/// read from its pipe.
+#[cfg(windows)]
+fn run_check(path: &Path, args: &[&str]) -> std::io::Result<i32> {
+    use std::io::Write;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let mut c = feroshell_appcontainer::spawn(path, args).await?;
+        drop(c.stdin);
+        let mut text = Vec::new();
+        c.stdout.read_to_end(&mut text).await?;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&text);
+        let _ = out.flush();
+        let code = c.process.wait().await?;
+        Ok(i32::try_from(code).unwrap_or(1))
+    })
+}
+
+/// A running worker process: plain, or (Windows) in its AppContainer and
+/// job. Either way it is killed when this is dropped.
+enum WorkerProcess {
+    Plain(#[allow(dead_code)] tokio::process::Child),
+    #[cfg(windows)]
+    Contained(#[allow(dead_code)] feroshell_appcontainer::Process),
+}
+
+/// Start a worker, sandboxed unless `--no-sandbox`; its pipe.
+async fn start_worker() -> Result<(Mux, mpsc::UnboundedReceiver<Inbound>, WorkerProcess)> {
+    let no_sandbox = NO_SANDBOX.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    if !no_sandbox {
+        let c = feroshell_appcontainer::spawn(&worker_path(), &[])
+            .await
+            .map_err(|e| Error::Worker(format!("could not start it: {e}")))?;
+        let (mux, inbound) = Mux::start(Side::Window, c.stdout, c.stdin);
+        return Ok((mux, inbound, WorkerProcess::Contained(c.process)));
+    }
+    let mut cmd = tokio::process::Command::new(worker_path());
+    if no_sandbox {
+        cmd.arg("--no-sandbox");
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        // No console window for the worker.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Worker(format!("could not start {}: {e}", worker_path().display())))?;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err(Error::Worker("no pipe to the worker".into()));
+    };
+    let (mux, inbound) = Mux::start(Side::Window, stdout, stdin);
+    Ok((mux, inbound, WorkerProcess::Plain(child)))
 }
 
 /// Where the worker binary is: next to this program, or
@@ -258,7 +360,7 @@ pub struct Remote {
     /// How the worker is confined.
     sandbox: Sandbox,
     /// Killed when this is dropped.
-    _child: tokio::process::Child,
+    _child: WorkerProcess,
     /// The previous hop, kept open while this connection runs through it.
     via: Option<Arc<Remote>>,
     next_id: std::sync::atomic::AtomicU32,
@@ -570,27 +672,7 @@ impl Remote {
         known_hosts: &Path,
         host_keys: Arc<dyn HostKeyPolicy>,
     ) -> Result<Remote> {
-        let mut cmd = tokio::process::Command::new(worker_path());
-        if NO_SANDBOX.load(std::sync::atomic::Ordering::Relaxed) {
-            cmd.arg("--no-sandbox");
-        }
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            // No console window for the worker.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = cmd.spawn().map_err(|e| {
-            Error::Worker(format!("could not start {}: {e}", worker_path().display()))
-        })?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(Error::Worker("no pipe to the worker".into()));
-        };
-        let (mux, mut inbound) = Mux::start(Side::Window, stdout, stdin);
+        let (mux, mut inbound, child) = start_worker().await?;
         // Until the connection is made, any way out closes the pipe, so the
         // worker ends even if it outlives `child` (started through a
         // wrapper, say).

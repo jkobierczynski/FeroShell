@@ -44,10 +44,14 @@ use zeroize::Zeroizing;
 pub fn main() -> std::process::ExitCode {
     let mut no_sandbox = false;
     let mut check_sandbox = false;
-    for arg in std::env::args().skip(1) {
+    let mut targets = sandbox::Targets::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--no-sandbox" => no_sandbox = true,
             "--check-sandbox" => check_sandbox = true,
+            "--probe-dir" => targets.dir = args.next().map(Into::into),
+            "--probe-port" => targets.port = args.next().and_then(|p| p.parse().ok()),
             a => {
                 eprintln!("feroshell-worker: unknown option {a} (it is started by FeroShell)");
                 return std::process::ExitCode::from(2);
@@ -65,7 +69,7 @@ pub fn main() -> std::process::ExitCode {
         }
     };
     if check_sandbox {
-        return sandbox::check(&rt);
+        return sandbox::check(&rt, targets);
     }
     // The runtime made its event loop; from here on the worker only uses
     // what it already has.

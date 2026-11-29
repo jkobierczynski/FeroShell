@@ -25,5 +25,9 @@ libc = "0.2"
 # sandbox_init (phase 13c); no outside dependencies.
 feroshell-seatbelt.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# AppContainer check (phase 13d); windows-sys only.
+feroshell-appcontainer.workspace = true
+
 [lints]
 workspace = true
