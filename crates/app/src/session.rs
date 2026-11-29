@@ -38,16 +38,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fero_core::config::{AuthPreference, Profile};
 use fero_core::forward::Forward;
-use fero_core::hostkeys::{HostKeyPolicy, KnownHostsStore, UnknownHostKey};
-use fero_core::sftp::Sftp;
+use fero_core::hostkeys::{HostKeyPolicy, UnknownHostKey};
 use fero_core::ssh::{
-    AuthMethod, AuthResult, ChannelEvent, KbdInteractivePrompter, KbdRequest, PtyRequest, Session,
+    AuthMethod, AuthResult, ChannelEvent, KbdInteractivePrompter, KbdRequest, PtyRequest,
     SessionEnd, decode_private_key, inspect_private_key,
 };
 use fero_core::term::{Terminal, TerminalEvent, TerminalSettings};
 use fero_core::tmux::{self, Controller, Demux, Layout, PaneId, Segment, Split, WindowId};
 use fero_core::traits::{BoxFuture, SecretId, Secrets};
-use feroshell_platform::{FileStorage, SystemAgent, TcpConnector};
+use feroshell_ipc::ErrorInfo;
+use feroshell_platform::SystemAgent;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
@@ -55,6 +55,7 @@ use zeroize::Zeroizing;
 use crate::cast::Recording;
 use crate::forwards::{ForwardInfo, Forwarder, FwdCmd};
 use crate::logging::LogSink;
+use crate::remote::{Error as RemoteError, Remote as Session, RemoteSftp as Sftp, Transport};
 
 /// Everything a session needs to start.
 #[derive(Debug, Clone)]
@@ -982,7 +983,7 @@ impl KbdInteractivePrompter for UiKbd {
 
 /// Short words for the common network errors ("connection refused"
 /// rather than "I/O error: Connection refused (os error 111)").
-fn unreachable_text(e: &fero_core::Error) -> String {
+fn unreachable_text(e: &RemoteError) -> String {
     use std::io::ErrorKind as K;
     match e.io_kind() {
         Some(K::ConnectionRefused) => "connection refused".into(),
@@ -1069,10 +1070,10 @@ async fn run(
         None => session.open_shell(&pty).await,
     }
     .map_err(other)?;
-    let summary = session
-        .negotiated()
-        .map(|n| format!("{} · {} · {}", n.kex, n.host_key, n.cipher))
-        .unwrap_or_default();
+    let summary = {
+        let n = session.negotiated();
+        format!("{} · {} · {}", n.kex, n.host_key, n.cipher)
+    };
     shared.set_status(Status::Connected(summary));
     let mut forwarder = Forwarder::new(
         session.clone(),
@@ -1578,45 +1579,49 @@ async fn connect_one(
     shared: &Arc<Shared>,
 ) -> Result<Session, Failure> {
     let options = profile.connect_options();
-    let known_hosts = KnownHostsStore::new(Arc::new(FileStorage::new(&cfg.known_hosts)));
     let policy = Arc::new(UiHostKeys(shared.clone()));
-    let (connected, via_name) = match via {
-        None => (
-            Session::connect(&options, &TcpConnector, known_hosts, policy).await,
-            None,
-        ),
-        Some((via, name)) => (
-            Session::connect_via(&options, via, known_hosts, policy).await,
-            Some(name),
-        ),
+    // Each connection (each hop) runs in its own worker process; a hop
+    // after the first gets its transport through the one before.
+    let (transport, via_name) = match via {
+        None => (Transport::Tcp, None),
+        Some((via, name)) => (Transport::Via(via), Some(name)),
     };
-    let mut session = connected.map_err(|e| match e {
+    let connected = Session::connect(&options, transport, &cfg.known_hosts, policy).await;
+    let session = connected.map_err(|e| match e {
         // The previous jump host could not reach this one.
-        e @ fero_core::Error::TunnelRefused { .. } => match &via_name {
+        e @ RemoteError::Remote(ErrorInfo::TunnelRefused { .. }) => match &via_name {
             Some(name) => Failure::Unreachable(format!("jump host {name}: {e}")),
             None => Failure::Unreachable(e.to_string()),
         },
-        fero_core::Error::HostKeyChanged {
+        RemoteError::Remote(ErrorInfo::HostKeyChanged {
             host,
             presented,
             expected,
-        } => Failure::HostKeyChanged {
-            host,
-            presented,
-            expected,
+        }) => Failure::HostKeyChanged {
+            host: fero_core::sanitize::single_line(&host),
+            presented: fero_core::sanitize::single_line(&presented),
+            expected: expected
+                .iter()
+                .map(|e| fero_core::sanitize::single_line(e))
+                .collect(),
             known_hosts: cfg.known_hosts.clone(),
             jump_host: None,
         },
-        fero_core::Error::HostKeyRevoked { host, fingerprint } => Failure::HostKeyRevoked {
-            host,
-            fingerprint,
-            jump_host: None,
-        },
+        RemoteError::Remote(ErrorInfo::HostKeyRevoked { host, fingerprint }) => {
+            Failure::HostKeyRevoked {
+                host: fero_core::sanitize::single_line(&host),
+                fingerprint: fero_core::sanitize::single_line(&fingerprint),
+                jump_host: None,
+            }
+        }
         e if e.is_transient() => Failure::Unreachable(unreachable_text(&e)),
         e => other(e),
     })?;
+    for note in session.take_notes() {
+        shared.notice(note);
+    }
     shared.set_status(Status::Authenticating);
-    authenticate(&mut session, profile, cfg.offer_keychain, secrets, shared).await?;
+    authenticate(&session, profile, cfg.offer_keychain, secrets, shared).await?;
     Ok(session)
 }
 
@@ -1630,7 +1635,7 @@ fn remaining(r: &AuthResult) -> &[AuthMethod] {
 }
 
 async fn authenticate(
-    session: &mut Session,
+    session: &Session,
     profile: &Profile,
     offer_keychain: bool,
     secrets: &Arc<dyn Secrets>,
@@ -1639,7 +1644,7 @@ async fn authenticate(
     let mut notes = Vec::new();
     let pref = &profile.auth;
     let mut result = match pref {
-        AuthPreference::Agent => match session.authenticate_agent(&SystemAgent).await {
+        AuthPreference::Agent => match session.authenticate_agent(Arc::new(SystemAgent)).await {
             Ok(r) => r,
             Err(e) => {
                 notes.push(format!("SSH agent: {e}"));
@@ -1685,7 +1690,7 @@ async fn authenticate(
 }
 
 async fn password(
-    session: &mut Session,
+    session: &Session,
     profile: &Profile,
     shared: &Arc<Shared>,
 ) -> Result<AuthResult, Failure> {
@@ -1708,13 +1713,16 @@ async fn password(
     Ok(last)
 }
 
-async fn keyboard(session: &mut Session, shared: &Arc<Shared>) -> Result<AuthResult, Failure> {
-    let prompter = UiKbd(shared.clone());
+async fn keyboard(session: &Session, shared: &Arc<Shared>) -> Result<AuthResult, Failure> {
+    let prompter: Arc<dyn KbdInteractivePrompter> = Arc::new(UiKbd(shared.clone()));
     let mut last = None;
     for _ in 0..ATTEMPTS {
-        let r = match session.authenticate_keyboard_interactive(&prompter).await {
+        let r = match session
+            .authenticate_keyboard_interactive(prompter.clone())
+            .await
+        {
             Ok(r) => r,
-            Err(fero_core::Error::AuthCancelled) => return Err(cancelled()),
+            Err(RemoteError::Remote(ErrorInfo::AuthCancelled)) => return Err(cancelled()),
             Err(e) => return Err(other(e)),
         };
         let done = r.is_success() || !remaining(&r).contains(&AuthMethod::KeyboardInteractive);
@@ -1737,7 +1745,7 @@ async fn keychain<T: Send + 'static>(
 }
 
 async fn key_file(
-    session: &mut Session,
+    session: &Session,
     path: &str,
     offer_keychain: bool,
     secrets: &Arc<dyn Secrets>,

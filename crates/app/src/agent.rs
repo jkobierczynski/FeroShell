@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! The SSH agent the window serves to an SSH worker while it
+//! authenticates.
+//!
+//! The worker never holds a private key. To log in with a key it talks
+//! the agent protocol to the window, which answers from the key file it
+//! decoded or passes the request on to the system agent. Before anything
+//! is signed the window checks that the data is exactly a public key login
+//! request (RFC 4252 §7) for the user of this connection, with the key
+//! that was offered and an algorithm the profile allows. So a worker taken
+//! over by a hostile server can make the window sign one thing only: a
+//! login of this user, which it could have asked for anyway. Every other
+//! agent request is refused.
+
+use std::sync::Arc;
+
+use fero_core::ssh::PrivateKey;
+use fero_core::traits::AgentConnector;
+use russh::keys::signature::Signer as _;
+use russh::keys::ssh_encoding::Encode as _;
+use russh::keys::ssh_key::private::KeypairData;
+use russh::keys::ssh_key::{HashAlg, Signature};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Largest agent message accepted (the agent protocol allows 256 KiB).
+const MAX_MESSAGE: usize = 256 * 1024;
+
+/// Signatures one authentication may ask for.
+const MAX_SIGNATURES: usize = 16;
+
+const FAILURE: u8 = 5;
+const REQUEST_IDENTITIES: u8 = 11;
+const IDENTITIES_ANSWER: u8 = 12;
+const SIGN_REQUEST: u8 = 13;
+const SIGN_RESPONSE: u8 = 14;
+#[cfg(test)]
+use feroshell_ipc::userauth::USERAUTH_REQUEST;
+use feroshell_ipc::userauth::{RSA_SHA2_256, RSA_SHA2_512};
+
+/// What signs.
+#[derive(Clone)]
+pub enum KeySource {
+    /// A key the window decoded from a file.
+    Key(Arc<PrivateKey>),
+    /// The system agent (`SSH_AUTH_SOCK`, the Windows OpenSSH pipe).
+    System(Arc<dyn AgentConnector>),
+}
+
+impl std::fmt::Debug for KeySource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeySource::Key(_) => f.write_str("Key(…)"),
+            KeySource::System(_) => f.write_str("System"),
+        }
+    }
+}
+
+/// The rules for one authentication.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub source: KeySource,
+    /// The user of this connection.
+    pub user: String,
+    /// RSA keys allowed (with SHA-2 signatures only).
+    pub allow_rsa_sha2: bool,
+}
+
+/// Read one SSH string (`u32` big-endian length, bytes).
+fn string<'a>(r: &mut &'a [u8]) -> Option<&'a [u8]> {
+    if r.len() < 4 {
+        return None;
+    }
+    let n = usize::try_from(u32::from_be_bytes([r[0], r[1], r[2], r[3]])).ok()?;
+    let rest = &r[4..];
+    if rest.len() < n {
+        return None;
+    }
+    let (s, tail) = rest.split_at(n);
+    *r = tail;
+    Some(s)
+}
+
+fn put_string(out: &mut Vec<u8>, s: &[u8]) {
+    out.extend_from_slice(&u32::try_from(s.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(s);
+}
+
+use feroshell_ipc::userauth::check_sign_request;
+
+/// Sign `data` with `key` (SSH signature blob).
+fn sign(key: &PrivateKey, data: &[u8], flags: u32) -> Option<Vec<u8>> {
+    let sig: Signature = match key.key_data() {
+        KeypairData::Rsa(kp) => {
+            let hash = match flags {
+                RSA_SHA2_256 => HashAlg::Sha256,
+                RSA_SHA2_512 => HashAlg::Sha512,
+                _ => return None,
+            };
+            (kp, Some(hash)).try_sign(data).ok()?
+        }
+        _ => key.try_sign(data).ok()?,
+    };
+    sig.encode_vec().ok()
+}
+
+async fn read_message<S: AsyncRead + Unpin>(s: &mut S) -> Option<Vec<u8>> {
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len).await.ok()?;
+    let n = usize::try_from(u32::from_be_bytes(len)).ok()?;
+    if n == 0 || n > MAX_MESSAGE {
+        return None;
+    }
+    let mut body = vec![0u8; n];
+    s.read_exact(&mut body).await.ok()?;
+    Some(body)
+}
+
+async fn write_message<S: AsyncWrite + Unpin>(s: &mut S, body: &[u8]) -> Option<()> {
+    let mut out = Vec::with_capacity(body.len() + 4);
+    put_string(&mut out, body);
+    s.write_all(&out).await.ok()?;
+    s.flush().await.ok()
+}
+
+/// Serve the agent protocol on `stream` until it closes.
+pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, policy: Policy) {
+    let mut system = None;
+    let mut signed = 0;
+    while let Some(msg) = read_message(&mut stream).await {
+        let reply = match msg[0] {
+            REQUEST_IDENTITIES => identities(&policy, &mut system, &msg).await,
+            SIGN_REQUEST if signed < MAX_SIGNATURES => {
+                signed += 1;
+                sign_request(&policy, &mut system, &msg).await
+            }
+            _ => None,
+        };
+        let reply = reply.unwrap_or_else(|| vec![FAILURE]);
+        if write_message(&mut stream, &reply).await.is_none() {
+            return;
+        }
+    }
+}
+
+type Upstream = Option<fero_core::traits::BoxedStream>;
+
+/// Pass `msg` to the system agent and return its answer.
+async fn ask_system(policy: &Policy, system: &mut Upstream, msg: &[u8]) -> Option<Vec<u8>> {
+    let KeySource::System(agent) = &policy.source else {
+        return None;
+    };
+    if system.is_none() {
+        *system = Some(agent.connect().await.ok()?);
+    }
+    let s = system.as_mut()?;
+    write_message(s, msg).await?;
+    read_message(s).await
+}
+
+async fn identities(policy: &Policy, system: &mut Upstream, msg: &[u8]) -> Option<Vec<u8>> {
+    match &policy.source {
+        KeySource::Key(key) => {
+            let blob = key.public_key().to_bytes().ok()?;
+            let mut out = vec![IDENTITIES_ANSWER];
+            out.extend_from_slice(&1u32.to_be_bytes());
+            put_string(&mut out, &blob);
+            put_string(&mut out, b"");
+            Some(out)
+        }
+        KeySource::System(_) => ask_system(policy, system, msg).await,
+    }
+}
+
+async fn sign_request(policy: &Policy, system: &mut Upstream, msg: &[u8]) -> Option<Vec<u8>> {
+    let mut r = &msg[1..];
+    let blob = string(&mut r)?;
+    let data = string(&mut r)?;
+    if r.len() != 4 {
+        return None;
+    }
+    let flags = u32::from_be_bytes([r[0], r[1], r[2], r[3]]);
+    check_sign_request(blob, data, flags, &policy.user, policy.allow_rsa_sha2).ok()?;
+    match &policy.source {
+        KeySource::Key(key) => {
+            if key.public_key().to_bytes().ok()?.as_slice() != blob {
+                return None;
+            }
+            let sig = sign(key, data, flags)?;
+            let mut out = vec![SIGN_RESPONSE];
+            put_string(&mut out, &sig);
+            Some(out)
+        }
+        KeySource::System(_) => ask_system(policy, system, msg).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use russh::keys::ssh_encoding::Decode as _;
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+
+    fn key() -> PrivateKey {
+        PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))
+    }
+
+    /// A login request as an SSH client builds it.
+    fn login(sid_len: usize, user: &str, alg: &[u8], blob: &[u8]) -> Vec<u8> {
+        let mut d = Vec::new();
+        put_string(&mut d, &vec![9; sid_len]);
+        d.push(USERAUTH_REQUEST);
+        put_string(&mut d, user.as_bytes());
+        put_string(&mut d, b"ssh-connection");
+        put_string(&mut d, b"publickey");
+        d.push(1);
+        put_string(&mut d, alg);
+        put_string(&mut d, blob);
+        d
+    }
+
+    #[test]
+    fn only_logins_for_this_user_and_key_are_signed() {
+        let blob = key().public_key().to_bytes().unwrap();
+        let ok = login(32, "me", b"ssh-ed25519", &blob);
+        assert_eq!(check_sign_request(&blob, &ok, 0, "me", false), Ok(()));
+        // Another user, another key, another algorithm, flags.
+        assert!(check_sign_request(&blob, &ok, 0, "root", false).is_err());
+        let other = PrivateKey::from(Ed25519Keypair::from_seed(&[8; 32]));
+        let other_blob = other.public_key().to_bytes().unwrap();
+        assert!(check_sign_request(&other_blob, &ok, 0, "me", false).is_err());
+        let wrong_alg = login(32, "me", b"rsa-sha2-256", &blob);
+        assert!(check_sign_request(&blob, &wrong_alg, 0, "me", false).is_err());
+        assert!(check_sign_request(&blob, &ok, RSA_SHA2_256, "me", false).is_err());
+        // Odd session ids, extra bytes, a cut-off request.
+        for len in [0, 20, 33, 65] {
+            let d = login(len, "me", b"ssh-ed25519", &blob);
+            assert!(
+                check_sign_request(&blob, &d, 0, "me", false).is_err(),
+                "{len}"
+            );
+        }
+        let mut longer = ok.clone();
+        longer.push(0);
+        assert!(check_sign_request(&blob, &longer, 0, "me", false).is_err());
+        for cut in 0..ok.len() {
+            assert!(check_sign_request(&blob, &ok[..cut], 0, "me", false).is_err());
+        }
+        // Not a login at all (for example a git commit signature).
+        assert!(check_sign_request(&blob, b"tree 1234\nauthor x", 0, "me", false).is_err());
+    }
+
+    #[test]
+    fn rsa_needs_permission_and_sha2() {
+        let mut blob = Vec::new();
+        put_string(&mut blob, b"ssh-rsa");
+        put_string(&mut blob, &[1, 0, 1]);
+        put_string(&mut blob, &[0xc0; 64]);
+        let d256 = login(32, "me", b"rsa-sha2-256", &blob);
+        let d512 = login(64, "me", b"rsa-sha2-512", &blob);
+        let sha1 = login(32, "me", b"ssh-rsa", &blob);
+        assert!(check_sign_request(&blob, &d256, RSA_SHA2_256, "me", false).is_err());
+        assert_eq!(
+            check_sign_request(&blob, &d256, RSA_SHA2_256, "me", true),
+            Ok(())
+        );
+        assert_eq!(
+            check_sign_request(&blob, &d512, RSA_SHA2_512, "me", true),
+            Ok(())
+        );
+        assert!(check_sign_request(&blob, &d256, RSA_SHA2_512, "me", true).is_err());
+        assert!(check_sign_request(&blob, &sha1, 0, "me", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_agent_answers_and_refuses() {
+        let k = Arc::new(key());
+        let blob = k.public_key().to_bytes().unwrap();
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve(
+            server,
+            Policy {
+                source: KeySource::Key(k.clone()),
+                user: "me".into(),
+                allow_rsa_sha2: false,
+            },
+        ));
+        // Identities: just this key.
+        write_message(&mut client, &[REQUEST_IDENTITIES])
+            .await
+            .unwrap();
+        let ids = read_message(&mut client).await.unwrap();
+        assert_eq!(ids[0], IDENTITIES_ANSWER);
+        let mut r = &ids[5..];
+        assert_eq!(string(&mut r).unwrap(), blob.as_slice());
+        // A good login is signed, and the signature verifies.
+        let data = login(32, "me", b"ssh-ed25519", &blob);
+        let mut req = vec![SIGN_REQUEST];
+        put_string(&mut req, &blob);
+        put_string(&mut req, &data);
+        req.extend_from_slice(&0u32.to_be_bytes());
+        write_message(&mut client, &req).await.unwrap();
+        let resp = read_message(&mut client).await.unwrap();
+        assert_eq!(resp[0], SIGN_RESPONSE);
+        let mut r = &resp[1..];
+        let mut sig_blob = string(&mut r).unwrap();
+        let sig = Signature::decode(&mut sig_blob).unwrap();
+        russh::keys::signature::Verifier::verify(k.public_key(), &data, &sig).unwrap();
+        // Anything else is refused, and adding keys is not possible.
+        let mut bad = vec![SIGN_REQUEST];
+        put_string(&mut bad, &blob);
+        put_string(&mut bad, b"hello");
+        bad.extend_from_slice(&0u32.to_be_bytes());
+        write_message(&mut client, &bad).await.unwrap();
+        assert_eq!(read_message(&mut client).await.unwrap(), vec![FAILURE]);
+        write_message(&mut client, &[17, 0, 0, 0, 0]).await.unwrap();
+        assert_eq!(read_message(&mut client).await.unwrap(), vec![FAILURE]);
+    }
+}

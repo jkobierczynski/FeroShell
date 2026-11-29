@@ -267,25 +267,49 @@ S about a day, M a few days, L a week or more.
 
 **Phase 13: process separation (decided 2026-11-29: yes)**
 
-The network side moves out of the UI process into a sandboxed worker
-process per connection, as FeroSSH does with AppContainer, on all three
-platforms:
-- A `feroshell-worker` binary (same release archive) that runs fero-core's SSH connection; the UI process never speaks SSH and never parses what a server sends beyond the terminal stream.
-- Private keys stay in the UI process or the agent: the worker asks the UI to sign, and the UI checks that a sign request is a well-formed login for that user and key before signing.
-- A small, length-limited IPC protocol over a pipe or socket pair, with a fuzz-tested parser on both sides.
-- Sandboxing per OS, network access only:
-  - Linux: seccomp-bpf filter plus Landlock (no file access), new user/network namespaces where allowed; falls back to seccomp only on older kernels.
-  - macOS: `sandbox_init` profile (network client only, no file reads outside the binary).
-  - Windows: AppContainer with only the network capability, a job object (killed with the window, no child processes, memory cap) and process mitigation policies.
-- Jump hosts get a worker per hop; forwards, SFTP and agent forwarding cross the IPC as streams.
-- A `--check-sandbox` option reports what the system allows; `--no-sandbox` for hosts the sandbox cannot reach (for example localhost on Windows).
-- fero-core stays as it is (no process spawning): the worker is in the feroshell repo, and fero-core's traits (connector, secrets, signer) are what the IPC implements.
+The network side moves out of the UI process into a worker process per
+connection, as FeroSSH does with AppContainer, on all three platforms.
+Split into four PRs (Jurgen, 2026-11-29):
 
-Size L. It comes right after phase 12, before more features cross the
-connection boundary (agent forwarding, proxies, scripts), because each
-of those is cheaper to build once on top of the worker than to move later.
-New dependencies for the sandbox (seccomp/landlock crates, Windows API
-bindings already in the tree) will be listed in the PR for approval.
+- **13a, the worker (built, `hermes/phase13-worker`).** Every connection,
+  and every hop of a jump chain, runs in its own `feroshell-worker`
+  process (same release archive) that speaks SSH, SFTP and forwarded
+  channels with fero-core. The window keeps everything else:
+  - the transport: the window opens the TCP connection (or the tunnel
+    through the previous hop's worker) and hands the worker a stream, only
+    to that connection's host and port. So the worker needs no network
+    access at all, a stricter sandbox than "network only", and it avoids
+    the AppContainer loopback problem on Windows;
+  - private keys: the worker logs in through an SSH agent the window
+    serves, which signs only a well-formed login request for this user,
+    this key and an allowed algorithm, at most 16 per authentication (and
+    passes checked requests on to the system agent for agent logins);
+  - `known_hosts`: the worker gets only the lines for its host (plus
+    `@revoked`); a new key is written by the window, after checking the
+    proposed line is for this host and has the fingerprint the user
+    accepted;
+  - the local ends of forwards, SFTP transfers and prompts.
+  The pipe protocol (`crates/ipc`): length-prefixed frames with a version,
+  every length capped, streams with per-direction credit windows, each
+  side refusing what only the other may send. Fuzzed with cargo-fuzz in a
+  CI job (`fuzz/`: message decoding, framing, the signing check).
+- **13b, Linux sandbox:** seccomp-bpf (seccompiler) and Landlock (landlock
+  crate): no file access, no new sockets, no new processes; falls back to
+  seccomp only on older kernels.
+- **13c, macOS sandbox:** `sandbox_init` with a deny-all profile (no files
+  outside the binary, no network).
+- **13d, Windows sandbox:** AppContainer with no capabilities, a job
+  object (killed with the window, no child processes, memory cap) and
+  process mitigation policies.
+- In 13b to 13d: `--check-sandbox` reports what the system allows;
+  `--no-sandbox` turns it off.
+- fero-core is unchanged (no process spawning): the worker is in the
+  feroshell repo, and fero-core's traits (connector, storage, agent,
+  host key policy, prompts) are what the pipe implements.
+
+Approved dependencies (2026-11-29): landlock 0.4 and seccompiler 0.5 for
+Linux, more features of windows-sys (already in the tree) for Windows,
+none for macOS; cargo-fuzz (libFuzzer, needs C++) only in its CI job.
 
 **Phase 14: terminal comfort**
 - Colour themes (decided 2026-11-29: port FeroSSH's palette values): its 42 built-in themes (dark, light, classics), each a few dozen bytes of published palette colours (MIT, Tokyo Night Apache-2.0, credited in NOTICE), 4.5:1 contrast checked by a test; Production and Staging warning themes; custom theme files; theme per saved session and rules by host pattern or tag, with an optional tint. M

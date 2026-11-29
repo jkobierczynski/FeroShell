@@ -75,3 +75,47 @@ jobs:
 
       - name: deny
         run: cargo deny --locked check
+
+  # What one FeroShell process accepts from another (window <-> SSH
+  # worker), under libFuzzer. Needs nightly Rust and a C++ compiler, so it
+  # runs here only; the fuzz crate is outside the workspace and never part
+  # of a build or release.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: nightly
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-fuzz
+
+      - name: fuzz (2 minutes per target)
+        working-directory: fuzz
+        run: |
+          # cargo fuzz has no --locked; fail here if Cargo.lock is stale.
+          # Errors also go to an annotation (readable without a login).
+          if ! out=$(cargo +nightly metadata --locked --format-version 1 2>&1 >/dev/null); then
+            echo "::error title=cargo metadata::$(echo "$out" | tr '\n' ' ')"
+            exit 1
+          fi
+          if ! targets=$(cargo +nightly fuzz list 2>&1); then
+            echo "::error title=cargo fuzz list::$(echo "$targets" | tr '\n' ' ')"
+            exit 1
+          fi
+          # The prebuilt cargo-fuzz is a musl build and would default to musl.
+          for t in $targets; do
+            echo "::group::$t"
+            if ! cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=120 2> >(tee fuzz.err >&2); then
+              echo "::error title=fuzz $t::$(tail -c 1500 fuzz.err | tr '\n' ' ')"
+              exit 1
+            fi
+            echo "::endgroup::"
+          done

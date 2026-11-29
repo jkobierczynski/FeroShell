@@ -22,10 +22,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
-use fero_core::sftp::{DirEntry, EntryKind, Sftp, join, parent};
+use fero_core::sftp::{EntryKind, join, parent};
 use tokio::io::AsyncSeekExt;
 use tokio::sync::oneshot;
 
+use crate::remote::{DirEntry, RemoteSftp as Sftp};
 use crate::session::{SessionHandle, SftpResult};
 
 const PART_SUFFIX: &str = ".feroshell-part";
@@ -406,7 +407,7 @@ impl Browser {
         f: impl FnOnce(
             Arc<Sftp>,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = fero_core::Result<()>> + Send>,
+            Box<dyn std::future::Future<Output = crate::remote::Result<()>> + Send>,
         >,
     ) {
         let Some(sftp) = self.sftp() else { return };

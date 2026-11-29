@@ -3,7 +3,7 @@
 # Installable release builds for all three platforms, uploaded as artifacts:
 #   linux-x86_64    tar.gz with install.sh (per-user install, menu entry)
 #   macos-universal FeroShell.app (arm64 + x86_64), zipped, ad-hoc signed
-#   windows-x86_64  zip with feroshell.exe
+#   windows-x86_64  zip with feroshell.exe and feroshell-worker.exe
 # Runs on every push to main (artifacts only), by hand, and on v* tags. A
 # tag also publishes a GitHub Release with the packages and SHA256SUMS; the
 # tag must match the version in Cargo.toml (v0.1.0 for 0.1.0).
@@ -48,7 +48,8 @@ jobs:
           V=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print([p for p in json.load(sys.stdin)['packages'] if p['name']=='feroshell'][0]['version'])")
           D=feroshell-$V-linux-x86_64
           mkdir -p "dist/$D"
-          cp target/release/feroshell packaging/linux/feroshell.desktop packaging/linux/install.sh \
+          cp target/release/feroshell target/release/feroshell-worker \
+             packaging/linux/feroshell.desktop packaging/linux/install.sh \
              LICENSE NOTICE docs/install.md "dist/$D/"
           cp assets/icon-512.png "dist/$D/feroshell.png"
           tar -C dist -czf "dist/$D.tar.gz" "$D"
@@ -84,6 +85,9 @@ jobs:
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           lipo -create -output "$APP/Contents/MacOS/feroshell" \
             target/aarch64-apple-darwin/release/feroshell target/x86_64-apple-darwin/release/feroshell
+          # The SSH worker runs next to the app binary (one per connection).
+          lipo -create -output "$APP/Contents/MacOS/feroshell-worker" \
+            target/aarch64-apple-darwin/release/feroshell-worker target/x86_64-apple-darwin/release/feroshell-worker
           sed "s/@VERSION@/$V/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
           ICONSET=$(mktemp -d)/feroshell.iconset
           mkdir "$ICONSET"
@@ -97,6 +101,7 @@ jobs:
           codesign --force --deep --sign - "$APP"
           codesign --verify --verbose "$APP"
           lipo -archs "$APP/Contents/MacOS/feroshell"
+          lipo -archs "$APP/Contents/MacOS/feroshell-worker"
           # One folder in the zip: the app plus licence and install notes.
           D=dist/feroshell-$V-macos-universal
           mkdir "$D"
@@ -132,7 +137,7 @@ jobs:
           $v = ($meta.packages | Where-Object name -eq 'feroshell').version
           $d = "dist/feroshell-$v-windows-x86_64"
           New-Item -ItemType Directory -Force $d | Out-Null
-          Copy-Item target/release/feroshell.exe, LICENSE, NOTICE, docs/install.md $d
+          Copy-Item target/release/feroshell.exe, target/release/feroshell-worker.exe, LICENSE, NOTICE, docs/install.md $d
           Compress-Archive -Path "$d/*" -DestinationPath "$d.zip"
           Remove-Item -Recurse $d
           Get-ChildItem dist

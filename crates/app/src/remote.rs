@@ -1,0 +1,1367 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
+//! An SSH connection run by a worker process (`feroshell-worker`).
+//!
+//! [`Remote`] has the same shape as fero-core's `Session` (connect,
+//! authenticate, shells, tunnels, remote forwards, SFTP), but the SSH
+//! protocol runs in a child process, one per connection (one per hop of a
+//! jump chain). This side:
+//! - opens the transport: a TCP connection, or a tunnel through the
+//!   previous hop's worker, only to the host and port of this connection;
+//! - asks the user about unknown host keys and writes `known_hosts`
+//!   itself, after checking the line the worker proposes;
+//! - serves the SSH agent the worker logs in with, checking every
+//!   signature ([`crate::agent`]);
+//! - asks keyboard-interactive questions;
+//! - holds the local ends of forwards and file transfers.
+//!
+//! Text from the worker is sanitised again here: a worker is only as
+//! trustworthy as the server it talks to.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use fero_core::hostkeys::{HostKeyPolicy, KnownHosts, UnknownHostKey};
+use fero_core::sanitize::{multi_line, single_line};
+use fero_core::sftp::EntryKind;
+use fero_core::ssh::{
+    AuthMethod, AuthResult, ChannelEvent, ConnectOptions, KbdInteractivePrompter, KbdPrompt,
+    KbdRequest, PrivateKey, PtyRequest, PublicKey, SessionEnd,
+};
+use fero_core::traits::{AgentConnector, Connector, Storage, StorageKey};
+use feroshell_ipc::mux::{Inbound, Mux, MuxStream, StreamEvent, StreamSender};
+use feroshell_ipc::{ErrorInfo, IoKind, Message, Pty, Reply, Secret, SftpOp, Side};
+use feroshell_platform::{FileStorage, TcpConnector};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+use crate::agent::{self, KeySource};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Where the worker binary is: next to this program, or
+/// `FEROSHELL_WORKER`.
+#[must_use]
+pub fn worker_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("FEROSHELL_WORKER") {
+        return PathBuf::from(p);
+    }
+    let name = format!("feroshell-worker{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(&name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+// ------------------------------------------------------------------ errors
+
+/// A failed request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The worker process failed or broke the protocol.
+    Worker(String),
+    /// What the worker (fero-core) reported.
+    Remote(ErrorInfo),
+}
+
+impl Error {
+    /// The network went away (worth reconnecting).
+    #[must_use]
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Error::Remote(
+                ErrorInfo::Transient { .. }
+                    | ErrorInfo::Timeout { .. }
+                    | ErrorInfo::TunnelRefused { .. }
+            )
+        )
+    }
+
+    /// The I/O error kind behind a network failure.
+    #[must_use]
+    pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        use std::io::ErrorKind as K;
+        match self {
+            Error::Remote(ErrorInfo::Transient { io_kind, .. }) => Some(match io_kind {
+                IoKind::ConnectionRefused => K::ConnectionRefused,
+                IoKind::TimedOut => K::TimedOut,
+                IoKind::HostUnreachable => K::HostUnreachable,
+                IoKind::NetworkUnreachable => K::NetworkUnreachable,
+                IoKind::ConnectionReset => K::ConnectionReset,
+                IoKind::UnexpectedEof => K::UnexpectedEof,
+                IoKind::Other => K::Other,
+            }),
+            _ => None,
+        }
+    }
+
+    fn unexpected() -> Self {
+        Error::Worker("the SSH worker gave an unexpected answer".into())
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = single_line;
+        match self {
+            Error::Worker(m) => write!(f, "SSH worker: {}", s(m)),
+            Error::Remote(e) => match e {
+                ErrorInfo::Transient { message, .. } | ErrorInfo::Other(message) => {
+                    f.write_str(&s(message))
+                }
+                ErrorInfo::Timeout { host, seconds } => {
+                    write!(f, "{} did not answer within {seconds} seconds", s(host))
+                }
+                ErrorInfo::TunnelRefused {
+                    server,
+                    destination,
+                    reason,
+                } => write!(
+                    f,
+                    "{} could not open a connection to {}: {}",
+                    s(server),
+                    s(destination),
+                    s(reason)
+                ),
+                ErrorInfo::ForwardRefused { server, listen } => write!(
+                    f,
+                    "{} refused to listen on {} (remote forwarding may be disabled, or the port is in use)",
+                    s(server),
+                    s(listen)
+                ),
+                ErrorInfo::HostKeyChanged {
+                    host,
+                    presented,
+                    expected,
+                } => write!(
+                    f,
+                    "HOST KEY FOR {} HAS CHANGED. Presented {}, expected one of: {}. \
+                     This could be a man-in-the-middle attack. The connection was blocked.",
+                    s(host),
+                    s(presented),
+                    s(&expected.join(", "))
+                ),
+                ErrorInfo::HostKeyRevoked { host, fingerprint } => {
+                    write!(f, "host key {} for {} is revoked", s(fingerprint), s(host))
+                }
+                ErrorInfo::HostKeyNotAccepted { host, fingerprint } => write!(
+                    f,
+                    "unknown host key for {} ({}) was not accepted",
+                    s(host),
+                    s(fingerprint)
+                ),
+                ErrorInfo::AuthCancelled => f.write_str("authentication cancelled"),
+                ErrorInfo::Cancelled => f.write_str("cancelled"),
+                ErrorInfo::Sftp { message, .. } => write!(f, "SFTP: {}", s(message)),
+            },
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The result of a request.
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn gone(e: &feroshell_ipc::mux::Gone) -> Error {
+    Error::Worker(e.to_string())
+}
+
+fn remote_err(reply: Reply) -> Error {
+    match reply {
+        Reply::Error(e) => Error::Remote(e),
+        _ => Error::unexpected(),
+    }
+}
+
+fn done(r: std::result::Result<Reply, feroshell_ipc::mux::Gone>) -> Result<()> {
+    match r.map_err(|e| gone(&e))? {
+        Reply::Done => Ok(()),
+        other => Err(remote_err(other)),
+    }
+}
+
+// --------------------------------------------------------------- transport
+
+/// What the worker's transport is.
+#[derive(Clone)]
+pub enum Transport {
+    /// A TCP connection from this process.
+    Tcp,
+    /// A tunnel through the previous hop.
+    Via(Arc<Remote>),
+}
+
+// ------------------------------------------------------------------ state
+
+struct State {
+    host: String,
+    port: u16,
+    known_hosts: PathBuf,
+    /// The `known_hosts` lines given to the worker.
+    served: Vec<u8>,
+    host_keys: Arc<dyn HostKeyPolicy>,
+    transport: Mutex<Option<Transport>>,
+    /// Fingerprints the user accepted, not yet written.
+    approved: Mutex<Vec<String>>,
+    /// While an agent login runs: what signs.
+    agent: Mutex<Option<agent::Policy>>,
+    /// While keyboard-interactive runs: who answers.
+    kbd: Mutex<Option<Arc<dyn KbdInteractivePrompter>>>,
+    forwards: Mutex<HashMap<u32, mpsc::UnboundedSender<Forwarded>>>,
+    ended: Mutex<Option<SessionEnd>>,
+    notes: Mutex<Vec<String>>,
+}
+
+/// One SSH connection in a worker process.
+pub struct Remote {
+    mux: Mux,
+    state: Arc<State>,
+    user: String,
+    allow_rsa_sha2: bool,
+    negotiated: feroshell_ipc::Negotiated,
+    /// Killed when this is dropped.
+    _child: tokio::process::Child,
+    /// The previous hop, kept open while this connection runs through it.
+    via: Option<Arc<Remote>>,
+    next_id: std::sync::atomic::AtomicU32,
+}
+
+impl fmt::Debug for Remote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Remote")
+            .field("host", &self.state.host)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The lines of `known_hosts` that concern `host:port`, and every
+/// `@revoked` line: all the worker needs to check a host key.
+#[must_use]
+pub fn known_hosts_for(data: &[u8], host: &str, port: u16) -> Vec<u8> {
+    let text = String::from_utf8_lossy(data);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        let keep = t.starts_with("@revoked")
+            || (!t.starts_with('#')
+                && !t.is_empty()
+                && !KnownHosts::parse(t.as_bytes())
+                    .known_algorithms(host, port)
+                    .is_empty());
+        if keep {
+            out.extend_from_slice(t.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// The line the worker wants to add to `known_hosts`, if it is one line
+/// for `host:port` with a key whose fingerprint is in `approved` (which
+/// loses that fingerprint).
+fn check_new_line(
+    served: &[u8],
+    data: &[u8],
+    host: &str,
+    port: u16,
+    approved: &mut Vec<String>,
+) -> Option<String> {
+    let mut base = served.to_vec();
+    if !base.is_empty() && !base.ends_with(b"\n") {
+        base.push(b'\n');
+    }
+    let added = data.strip_prefix(base.as_slice())?;
+    let line = std::str::from_utf8(added).ok()?.strip_suffix('\n')?;
+    if line.contains(['\n', '\r']) || line.len() > 16 * 1024 {
+        return None;
+    }
+    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+    let [hosts, key_type, key] = fields.as_slice() else {
+        return None;
+    };
+    if hosts.starts_with('@') || hosts.contains('*') || hosts.contains('?') || hosts.contains('!') {
+        return None;
+    }
+    let public = PublicKey::from_openssh(&format!("{key_type} {key}")).ok()?;
+    let fp = public
+        .fingerprint(fero_core::ssh::HashAlg::Sha256)
+        .to_string();
+    let i = approved.iter().position(|a| *a == fp)?;
+    if KnownHosts::parse(line.as_bytes())
+        .known_algorithms(host, port)
+        .is_empty()
+    {
+        return None;
+    }
+    approved.remove(i);
+    Some(line.to_owned())
+}
+
+fn append_known_host(path: &Path, line: &str) -> std::io::Result<()> {
+    let store = FileStorage::new(path);
+    let mut data = store.read(&StorageKey::KnownHosts)?.unwrap_or_default();
+    if !data.is_empty() && !data.ends_with(b"\n") {
+        data.push(b'\n');
+    }
+    data.extend_from_slice(line.as_bytes());
+    data.push(b'\n');
+    store.write(&StorageKey::KnownHosts, &data)
+}
+
+fn transient(e: &std::io::Error) -> ErrorInfo {
+    use std::io::ErrorKind as K;
+    ErrorInfo::Transient {
+        io_kind: match e.kind() {
+            K::ConnectionRefused => IoKind::ConnectionRefused,
+            K::TimedOut => IoKind::TimedOut,
+            K::HostUnreachable => IoKind::HostUnreachable,
+            K::NetworkUnreachable | K::NetworkDown => IoKind::NetworkUnreachable,
+            K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => IoKind::ConnectionReset,
+            K::UnexpectedEof => IoKind::UnexpectedEof,
+            _ => IoKind::Other,
+        },
+        message: e.to_string(),
+    }
+}
+
+fn error_info(e: Error) -> ErrorInfo {
+    match e {
+        Error::Remote(i) => i,
+        Error::Worker(m) => ErrorInfo::Other(m),
+    }
+}
+
+/// Handle what the worker asks, until it goes.
+async fn dispatch(mux: Mux, state: Arc<State>, mut inbound: mpsc::UnboundedReceiver<Inbound>) {
+    while let Some(Inbound { msg, stream }) = inbound.recv().await {
+        let mux = mux.clone();
+        let st = state.clone();
+        match msg {
+            Message::OpenTransport {
+                req, host, port, ..
+            } => {
+                let Some(stream) = stream else { continue };
+                tokio::spawn(
+                    async move { open_transport(&mux, &st, req, &host, port, stream).await },
+                );
+            }
+            Message::HostKeyUnknown {
+                req,
+                host,
+                port,
+                algorithm,
+                fingerprint,
+            } => {
+                tokio::spawn(async move {
+                    let accept = host == st.host && port == st.port && {
+                        let key = UnknownHostKey {
+                            host: single_line(&host),
+                            port,
+                            algorithm: single_line(&algorithm),
+                            fingerprint: single_line(&fingerprint),
+                        };
+                        st.host_keys.confirm_unknown(&key).await
+                    };
+                    if accept {
+                        lock(&st.approved).push(fingerprint);
+                    }
+                    let _ = mux.reply(req, Reply::Accept(accept));
+                });
+            }
+            Message::KnownHostsWrite { data } => {
+                let line = {
+                    let mut approved = lock(&st.approved);
+                    check_new_line(&st.served, &data, &st.host, st.port, &mut approved)
+                };
+                match line {
+                    Some(line) => {
+                        if let Err(e) = append_known_host(&st.known_hosts, &line) {
+                            lock(&st.notes).push(format!("could not save the host key: {e}"));
+                        }
+                    }
+                    None => lock(&st.notes).push(
+                        "the SSH worker proposed a known_hosts change that was refused".into(),
+                    ),
+                }
+            }
+            Message::KbdPrompt {
+                req,
+                name,
+                instructions,
+                prompts,
+            } => {
+                let who = lock(&st.kbd).clone();
+                tokio::spawn(async move {
+                    let answers = match who {
+                        None => None,
+                        Some(p) => {
+                            let request = KbdRequest {
+                                name: single_line(&name),
+                                instructions: multi_line(&instructions),
+                                prompts: prompts
+                                    .iter()
+                                    .map(|q| KbdPrompt {
+                                        prompt: single_line(&q.prompt),
+                                        echo: q.echo,
+                                    })
+                                    .collect(),
+                            };
+                            p.respond(&request)
+                                .await
+                                .map(|a| a.iter().map(|s| Secret::new(s)).collect::<Vec<_>>())
+                        }
+                    };
+                    let _ = mux.reply(req, Reply::Answers(answers));
+                });
+            }
+            Message::OpenAgent { .. } => {
+                let policy = lock(&st.agent).clone();
+                if let (Some(policy), Some(stream)) = (policy, stream) {
+                    tokio::spawn(agent::serve(stream.into_io(), policy));
+                }
+                // Otherwise the stream closes at once: no agent now.
+            }
+            Message::Incoming { fwd, .. } => {
+                let tx = lock(&st.forwards).get(&fwd).cloned();
+                if let (Some(tx), Some(stream)) = (tx, stream) {
+                    let _ = tx.send(Forwarded {
+                        stream: stream.into_io(),
+                    });
+                }
+            }
+            Message::Ended { end } => {
+                let end = match end {
+                    feroshell_ipc::SessionEnd::Lost(m) => SessionEnd::Lost(single_line(&m)),
+                    feroshell_ipc::SessionEnd::ServerDisconnected { reason, message } => {
+                        SessionEnd::ServerDisconnected {
+                            reason: single_line(&reason),
+                            message: single_line(&message),
+                        }
+                    }
+                };
+                lock(&st.ended).get_or_insert(end);
+            }
+            _ => {}
+        }
+    }
+    lock(&state.ended).get_or_insert_with(|| SessionEnd::Lost("the SSH worker stopped".into()));
+    lock(&state.forwards).clear();
+}
+
+async fn open_transport(mux: &Mux, st: &State, req: u32, host: &str, port: u16, stream: MuxStream) {
+    // Only this connection's host, only once.
+    let transport = if host == st.host && port == st.port {
+        lock(&st.transport).take()
+    } else {
+        None
+    };
+    let conn: std::result::Result<Box<dyn AsyncStream>, ErrorInfo> = match transport {
+        None => Err(ErrorInfo::Other("transport refused".into())),
+        Some(Transport::Tcp) => TcpConnector
+            .connect(host, port)
+            .await
+            .map(|s| Box::new(s) as Box<dyn AsyncStream>)
+            .map_err(|e| transient(&e)),
+        Some(Transport::Via(via)) => via
+            .open_tunnel_from(host, port, "127.0.0.1", 0)
+            .await
+            .map(|s| Box::new(s) as Box<dyn AsyncStream>)
+            .map_err(error_info),
+    };
+    match conn {
+        Ok(mut c) => {
+            if mux.reply(req, Reply::Done).is_ok() {
+                let mut io = stream.into_io();
+                let _ = tokio::io::copy_bidirectional(&mut io, &mut c).await;
+            }
+        }
+        Err(e) => {
+            let _ = mux.reply(req, Reply::Error(e));
+        }
+    }
+}
+
+trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + ?Sized> AsyncStream for T {}
+
+fn auth_result(r: Reply) -> Result<AuthResult> {
+    match r {
+        Reply::Auth(feroshell_ipc::AuthResult::Success) => Ok(AuthResult::Success),
+        Reply::Auth(feroshell_ipc::AuthResult::Failure {
+            remaining,
+            partial_success,
+        }) => Ok(AuthResult::Failure {
+            remaining_methods: remaining
+                .iter()
+                .map(|m| match m {
+                    feroshell_ipc::AuthMethod::None => AuthMethod::None,
+                    feroshell_ipc::AuthMethod::Password => AuthMethod::Password,
+                    feroshell_ipc::AuthMethod::PublicKey => AuthMethod::PublicKey,
+                    feroshell_ipc::AuthMethod::HostBased => AuthMethod::HostBased,
+                    feroshell_ipc::AuthMethod::KeyboardInteractive => {
+                        AuthMethod::KeyboardInteractive
+                    }
+                    feroshell_ipc::AuthMethod::GssapiWithMic => AuthMethod::GssapiWithMic,
+                })
+                .collect(),
+            partial_success,
+        }),
+        other => Err(remote_err(other)),
+    }
+}
+
+fn pty(p: &PtyRequest) -> Pty {
+    Pty {
+        cols: p.cols,
+        rows: p.rows,
+        pixel_width: p.pixel_width,
+        pixel_height: p.pixel_height,
+    }
+}
+
+impl Remote {
+    /// Start a worker and connect it: transport, key exchange, host key
+    /// check (unknown keys go to `host_keys`).
+    ///
+    /// # Errors
+    /// The worker could not start, or the connection failed.
+    pub async fn connect(
+        options: &ConnectOptions,
+        transport: Transport,
+        known_hosts: &Path,
+        host_keys: Arc<dyn HostKeyPolicy>,
+    ) -> Result<Remote> {
+        let mut cmd = tokio::process::Command::new(worker_path());
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            // No console window for the worker.
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            Error::Worker(format!("could not start {}: {e}", worker_path().display()))
+        })?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(Error::Worker("no pipe to the worker".into()));
+        };
+        let (mux, inbound) = Mux::start(Side::Window, stdout, stdin);
+        let via = match &transport {
+            Transport::Via(v) => Some(v.clone()),
+            Transport::Tcp => None,
+        };
+        let all = std::fs::read(known_hosts).unwrap_or_default();
+        let served = known_hosts_for(&all, &options.host, options.port);
+        let state = Arc::new(State {
+            host: options.host.clone(),
+            port: options.port,
+            known_hosts: known_hosts.to_owned(),
+            served: served.clone(),
+            host_keys,
+            transport: Mutex::new(Some(transport)),
+            approved: Mutex::new(Vec::new()),
+            agent: Mutex::new(None),
+            kbd: Mutex::new(None),
+            forwards: Mutex::new(HashMap::new()),
+            ended: Mutex::new(None),
+            notes: Mutex::new(Vec::new()),
+        });
+        tokio::spawn(dispatch(mux.clone(), state.clone(), inbound));
+        let secs = |d: Option<std::time::Duration>| {
+            d.map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX).max(1))
+        };
+        let connect = feroshell_ipc::Connect {
+            host: options.host.clone(),
+            port: options.port,
+            user: options.user.clone(),
+            allow_rsa_sha2: options.algorithms.allow_rsa_sha2,
+            keepalive_secs: secs(options.keepalive_interval),
+            keepalive_max: u32::try_from(options.keepalive_max).unwrap_or(3),
+            timeout_secs: secs(options.connect_timeout),
+            known_hosts: served,
+        };
+        let reply = mux
+            .request(|req| Message::Connect { req, connect })
+            .await
+            .map_err(|e| gone(&e))?;
+        let negotiated = match reply {
+            Reply::Connected(n) => feroshell_ipc::Negotiated {
+                kex: single_line(&n.kex),
+                host_key: single_line(&n.host_key),
+                cipher: single_line(&n.cipher),
+            },
+            other => return Err(remote_err(other)),
+        };
+        Ok(Remote {
+            mux,
+            state,
+            user: options.user.clone(),
+            allow_rsa_sha2: options.algorithms.allow_rsa_sha2,
+            negotiated,
+            _child: child,
+            via,
+            next_id: std::sync::atomic::AtomicU32::new(1),
+        })
+    }
+
+    fn id(&self) -> u32 {
+        self.next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The algorithms the key exchange picked.
+    #[must_use]
+    pub fn negotiated(&self) -> &feroshell_ipc::Negotiated {
+        &self.negotiated
+    }
+
+    /// Why the connection ended, once it has.
+    #[must_use]
+    pub fn end_reason(&self) -> Option<SessionEnd> {
+        let own = lock(&self.state.ended).clone();
+        own.or_else(|| self.via.as_ref().and_then(|v| v.end_reason()))
+    }
+
+    /// Things to tell the user (a refused `known_hosts` change).
+    #[must_use]
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.state.notes))
+    }
+
+    /// Which methods the server accepts.
+    ///
+    /// # Errors
+    /// The worker failed.
+    pub async fn auth_methods(&self) -> Result<AuthResult> {
+        let r = self
+            .mux
+            .request(|req| Message::AuthNone { req })
+            .await
+            .map_err(|e| gone(&e))?;
+        auth_result(r)
+    }
+
+    /// Password authentication.
+    ///
+    /// # Errors
+    /// The worker failed.
+    pub async fn authenticate_password(&self, password: &Zeroizing<String>) -> Result<AuthResult> {
+        let password = Secret::new(password);
+        let r = self
+            .mux
+            .request(|req| Message::AuthPassword { req, password })
+            .await
+            .map_err(|e| gone(&e))?;
+        auth_result(r)
+    }
+
+    /// Keyboard-interactive authentication; `prompter` answers.
+    ///
+    /// # Errors
+    /// The worker failed, or the user cancelled (`AuthCancelled`).
+    pub async fn authenticate_keyboard_interactive(
+        &self,
+        prompter: Arc<dyn KbdInteractivePrompter>,
+    ) -> Result<AuthResult> {
+        *lock(&self.state.kbd) = Some(prompter);
+        let r = self.mux.request(|req| Message::AuthKbd { req }).await;
+        *lock(&self.state.kbd) = None;
+        auth_result(r.map_err(|e| gone(&e))?)
+    }
+
+    async fn authenticate_with(&self, source: KeySource) -> Result<AuthResult> {
+        *lock(&self.state.agent) = Some(agent::Policy {
+            source,
+            user: self.user.clone(),
+            allow_rsa_sha2: self.allow_rsa_sha2,
+        });
+        let r = self.mux.request(|req| Message::AuthAgent { req }).await;
+        *lock(&self.state.agent) = None;
+        auth_result(r.map_err(|e| gone(&e))?)
+    }
+
+    /// Public key authentication with a key this process holds; the
+    /// worker never sees it.
+    ///
+    /// # Errors
+    /// The worker failed.
+    pub async fn authenticate_key(&self, key: Arc<PrivateKey>) -> Result<AuthResult> {
+        self.authenticate_with(KeySource::Key(key)).await
+    }
+
+    /// Public key authentication with the identities of `agent`.
+    ///
+    /// # Errors
+    /// The worker failed.
+    pub async fn authenticate_agent(&self, agent: Arc<dyn AgentConnector>) -> Result<AuthResult> {
+        self.authenticate_with(KeySource::System(agent)).await
+    }
+
+    /// A shell with a terminal.
+    ///
+    /// # Errors
+    /// The server refused, or the worker failed.
+    pub async fn open_shell(&self, p: &PtyRequest) -> Result<Channel> {
+        self.open(None, Some(p)).await
+    }
+
+    /// A command, with a terminal if `p` is given.
+    ///
+    /// # Errors
+    /// The server refused, or the worker failed.
+    pub async fn open_exec(&self, command: &str, p: Option<&PtyRequest>) -> Result<Channel> {
+        self.open(Some(command.to_owned()), p).await
+    }
+
+    async fn open(&self, command: Option<String>, p: Option<&PtyRequest>) -> Result<Channel> {
+        let stream = self.mux.open_stream();
+        let chan = stream.id();
+        let pty = p.map(pty);
+        let r = self
+            .mux
+            .request(|req| Message::OpenShell {
+                req,
+                chan,
+                command,
+                pty,
+            })
+            .await
+            .map_err(|e| gone(&e))?;
+        match r {
+            Reply::Done => Ok(Channel { stream }),
+            other => Err(remote_err(other)),
+        }
+    }
+
+    /// A TCP connection from the server to `host:port`.
+    ///
+    /// # Errors
+    /// The server refused (`TunnelRefused`), or the worker failed.
+    pub async fn open_tunnel_from(
+        &self,
+        host: &str,
+        port: u16,
+        originator: &str,
+        originator_port: u16,
+    ) -> Result<DuplexStream> {
+        let stream = self.mux.open_stream();
+        let chan = stream.id();
+        let r = self
+            .mux
+            .request(|req| Message::OpenTunnel {
+                req,
+                chan,
+                host: host.to_owned(),
+                port,
+                originator: originator.to_owned(),
+                originator_port,
+            })
+            .await
+            .map_err(|e| gone(&e))?;
+        match r {
+            Reply::Done => Ok(stream.into_io()),
+            other => Err(remote_err(other)),
+        }
+    }
+
+    /// Have the server listen on `address:port` (0: any port).
+    ///
+    /// # Errors
+    /// The server refused (`ForwardRefused`), or the worker failed.
+    pub async fn request_remote_forward(&self, address: &str, port: u16) -> Result<RemoteForward> {
+        let fwd = self.id();
+        let (tx, rx) = mpsc::unbounded_channel();
+        lock(&self.state.forwards).insert(fwd, tx);
+        let r = self
+            .mux
+            .request(|req| Message::RemoteForward {
+                req,
+                fwd,
+                address: address.to_owned(),
+                port,
+            })
+            .await;
+        match r {
+            Ok(Reply::Port(port)) => Ok(RemoteForward {
+                fwd,
+                port,
+                incoming: rx,
+            }),
+            Ok(other) => {
+                lock(&self.state.forwards).remove(&fwd);
+                Err(remote_err(other))
+            }
+            Err(e) => {
+                lock(&self.state.forwards).remove(&fwd);
+                Err(gone(&e))
+            }
+        }
+    }
+
+    /// Stop a remote forward.
+    ///
+    /// # Errors
+    /// The worker failed.
+    pub async fn cancel_remote_forward(&self, forward: RemoteForward) -> Result<()> {
+        lock(&self.state.forwards).remove(&forward.fwd);
+        let fwd = forward.fwd;
+        done(
+            self.mux
+                .request(|req| Message::CancelRemoteForward { req, fwd })
+                .await,
+        )
+    }
+
+    /// Start SFTP on this connection.
+    ///
+    /// # Errors
+    /// The server refused the subsystem, or the worker failed.
+    pub async fn open_sftp(&self) -> Result<RemoteSftp> {
+        let sftp = self.id();
+        done(
+            self.mux
+                .request(|req| Message::OpenSftp { req, sftp })
+                .await,
+        )?;
+        Ok(RemoteSftp {
+            mux: self.mux.clone(),
+            sftp,
+        })
+    }
+
+    /// End the connection.
+    ///
+    /// # Errors
+    /// The worker failed.
+    pub async fn disconnect(&self) -> Result<()> {
+        done(self.mux.request(|req| Message::Disconnect { req }).await)
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        // The worker ends its SSH connection when the pipe closes; the
+        // process is killed in any case when `_child` is dropped.
+        self.mux.close();
+    }
+}
+
+// --------------------------------------------------------------- channels
+
+/// A shell or command.
+#[derive(Debug)]
+pub struct Channel {
+    stream: MuxStream,
+}
+
+impl Channel {
+    /// Reading and writing halves.
+    #[must_use]
+    pub fn split(self) -> (ChannelReader, ChannelWriter) {
+        let sender = self.stream.sender();
+        (
+            ChannelReader {
+                stream: self.stream,
+            },
+            ChannelWriter { sender },
+        )
+    }
+}
+
+/// What the server sends on a channel.
+#[derive(Debug)]
+pub struct ChannelReader {
+    stream: MuxStream,
+}
+
+impl ChannelReader {
+    /// The next event; `None` when the channel closed.
+    pub async fn next_event(&mut self) -> Option<ChannelEvent> {
+        Some(match self.stream.next().await? {
+            StreamEvent::Data(d) => ChannelEvent::Data(d),
+            StreamEvent::Ext(ext, data) => ChannelEvent::ExtendedData { data, ext },
+            StreamEvent::Eof => ChannelEvent::Eof,
+            StreamEvent::Exit(s) => ChannelEvent::ExitStatus(s),
+        })
+    }
+}
+
+/// Input for a channel.
+#[derive(Debug, Clone)]
+pub struct ChannelWriter {
+    sender: StreamSender,
+}
+
+impl ChannelWriter {
+    /// Send input.
+    ///
+    /// # Errors
+    /// The channel or the worker went.
+    pub async fn write(&self, data: &[u8]) -> Result<()> {
+        self.sender
+            .data(data)
+            .await
+            .map_err(|e| Error::Worker(e.to_string()))
+    }
+
+    /// Change the terminal size.
+    ///
+    /// # Errors
+    /// Never (a resize is sent without waiting); kept for the same shape
+    /// as fero-core.
+    #[allow(clippy::unused_async)]
+    pub async fn resize(&self, cols: u32, rows: u32, pw: u32, ph: u32) -> Result<()> {
+        self.sender.resize(Pty {
+            cols,
+            rows,
+            pixel_width: pw,
+            pixel_height: ph,
+        });
+        Ok(())
+    }
+
+    /// Close the channel.
+    ///
+    /// # Errors
+    /// Never; see [`ChannelWriter::resize`].
+    #[allow(clippy::unused_async)]
+    pub async fn close(&self) -> Result<()> {
+        self.sender.close();
+        Ok(())
+    }
+}
+
+// --------------------------------------------------------- remote forwards
+
+/// A connection to a remote forward.
+#[derive(Debug)]
+pub struct Forwarded {
+    pub stream: DuplexStream,
+}
+
+/// A port the server listens on for us.
+#[derive(Debug)]
+pub struct RemoteForward {
+    fwd: u32,
+    port: u16,
+    incoming: mpsc::UnboundedReceiver<Forwarded>,
+}
+
+impl RemoteForward {
+    /// The port the server listens on.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The next connection; `None` once the connection ended.
+    pub async fn accept(&mut self) -> Option<Forwarded> {
+        self.incoming.recv().await
+    }
+}
+
+// ------------------------------------------------------------------- SFTP
+
+/// One file or directory on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    /// The name exactly as the server sent it (only for building paths).
+    pub name: String,
+    /// The name, sanitised for display.
+    pub display_name: String,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+    pub modified: Option<u64>,
+    pub permissions: Option<u32>,
+}
+
+impl DirEntry {
+    /// `true` for directories.
+    #[must_use]
+    pub fn is_dir(&self) -> bool {
+        self.kind == EntryKind::Dir
+    }
+}
+
+fn dir_entry(e: feroshell_ipc::Entry) -> DirEntry {
+    DirEntry {
+        display_name: single_line(&e.name),
+        kind: match e.kind {
+            feroshell_ipc::EntryKind::File => EntryKind::File,
+            feroshell_ipc::EntryKind::Dir => EntryKind::Dir,
+            feroshell_ipc::EntryKind::Symlink => EntryKind::Symlink,
+            feroshell_ipc::EntryKind::Other => EntryKind::Other,
+        },
+        name: e.name,
+        size: e.size,
+        modified: e.modified,
+        permissions: e.permissions,
+    }
+}
+
+/// An SFTP session in the worker.
+#[derive(Debug, Clone)]
+pub struct RemoteSftp {
+    mux: Mux,
+    sftp: u32,
+}
+
+impl RemoteSftp {
+    async fn op(&self, op: SftpOp) -> Result<Reply> {
+        let sftp = self.sftp;
+        let r = self
+            .mux
+            .request(|req| Message::Sftp { req, sftp, op })
+            .await
+            .map_err(|e| gone(&e))?;
+        match r {
+            Reply::Error(e) => Err(Error::Remote(e)),
+            r => Ok(r),
+        }
+    }
+
+    async fn unit(&self, op: SftpOp) -> Result<()> {
+        match self.op(op).await? {
+            Reply::Done => Ok(()),
+            _ => Err(Error::unexpected()),
+        }
+    }
+
+    /// The absolute form of `path`.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn canonicalize(&self, path: &str) -> Result<String> {
+        match self.op(SftpOp::Canonicalize(path.to_owned())).await? {
+            Reply::Path(p) => Ok(p),
+            _ => Err(Error::unexpected()),
+        }
+    }
+
+    /// The entries of `dir`.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn list(&self, dir: &str) -> Result<Vec<DirEntry>> {
+        let sftp = self.sftp;
+        let mut req_id = 0;
+        let mut rx = self
+            .mux
+            .request_many(|req| {
+                req_id = req;
+                Message::Sftp {
+                    req,
+                    sftp,
+                    op: SftpOp::List(dir.to_owned()),
+                }
+            })
+            .map_err(|e| gone(&e))?;
+        let mut out = Vec::new();
+        let result = loop {
+            let Some(r) = rx.recv().await else {
+                break Err(Error::Worker("the SSH worker stopped".into()));
+            };
+            match r {
+                Reply::Entries { entries, more } => {
+                    out.extend(entries.into_iter().map(dir_entry));
+                    // A listing of millions of names is not plausible.
+                    if out.len() > 1_000_000 {
+                        break Err(Error::Worker("the directory listing is too long".into()));
+                    }
+                    if !more {
+                        break Ok(());
+                    }
+                }
+                other => break Err(remote_err(other)),
+            }
+        };
+        self.mux.finish(req_id);
+        result.map(|()| out)
+    }
+
+    /// One entry.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn stat(&self, path: &str) -> Result<DirEntry> {
+        match self.op(SftpOp::Stat(path.to_owned())).await? {
+            Reply::Entry(e) => Ok(dir_entry(e)),
+            _ => Err(Error::unexpected()),
+        }
+    }
+
+    /// Create a directory.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn mkdir(&self, path: &str) -> Result<()> {
+        self.unit(SftpOp::Mkdir(path.to_owned())).await
+    }
+
+    /// Delete a file.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn remove_file(&self, path: &str) -> Result<()> {
+        self.unit(SftpOp::RemoveFile(path.to_owned())).await
+    }
+
+    /// Delete an empty directory.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn remove_dir(&self, path: &str) -> Result<()> {
+        self.unit(SftpOp::RemoveDir(path.to_owned())).await
+    }
+
+    /// Rename or move.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.unit(SftpOp::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        })
+        .await
+    }
+
+    /// Copy the remote file at `path`, from byte `offset`, to `local`.
+    /// `progress` gets the bytes so far; `false` cancels.
+    ///
+    /// # Errors
+    /// SFTP or local I/O errors, or `Cancelled`.
+    pub async fn download<W>(
+        &self,
+        path: &str,
+        offset: u64,
+        local: &mut W,
+        progress: &mut (dyn FnMut(u64) -> bool + Send),
+    ) -> Result<u64>
+    where
+        W: AsyncWrite + Unpin + Send + ?Sized,
+    {
+        let mut stream = self.mux.open_stream();
+        let chan = stream.id();
+        let sftp = self.sftp;
+        let mut req_id = 0;
+        let mut rx = self
+            .mux
+            .request_many(|req| {
+                req_id = req;
+                Message::Sftp {
+                    req,
+                    sftp,
+                    op: SftpOp::Download {
+                        path: path.to_owned(),
+                        offset,
+                        chan,
+                    },
+                }
+            })
+            .map_err(|e| gone(&e))?;
+        let mut copied = 0u64;
+        let mut failed = None;
+        while let Some(ev) = stream.next().await {
+            match ev {
+                StreamEvent::Data(d) => {
+                    if let Err(e) = local.write_all(&d).await {
+                        failed = Some(Error::Remote(ErrorInfo::Other(format!(
+                            "could not write the local file: {e}"
+                        ))));
+                        break;
+                    }
+                    copied += d.len() as u64;
+                    if !progress(copied) {
+                        failed = Some(Error::Remote(ErrorInfo::Cancelled));
+                        break;
+                    }
+                }
+                StreamEvent::Eof => break,
+                _ => {}
+            }
+        }
+        // Closing the stream stops the worker if it is still sending.
+        drop(stream);
+        let reply = rx.recv().await;
+        self.mux.finish(req_id);
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        local
+            .flush()
+            .await
+            .map_err(|e| Error::Remote(ErrorInfo::Other(e.to_string())))?;
+        match reply {
+            Some(Reply::Count(_)) => Ok(copied),
+            Some(other) => Err(remote_err(other)),
+            None => Err(Error::Worker("the SSH worker stopped".into())),
+        }
+    }
+
+    /// Copy `local` to the remote file at `path`, writing from `offset`
+    /// (0: create or truncate). `progress` as in [`RemoteSftp::download`].
+    ///
+    /// # Errors
+    /// SFTP or local I/O errors, or `Cancelled`.
+    pub async fn upload<R>(
+        &self,
+        local: &mut R,
+        path: &str,
+        offset: u64,
+        progress: &mut (dyn FnMut(u64) -> bool + Send),
+    ) -> Result<u64>
+    where
+        R: AsyncRead + Unpin + Send + ?Sized,
+    {
+        let stream = self.mux.open_stream();
+        let chan = stream.id();
+        let tx = stream.sender();
+        let sftp = self.sftp;
+        let mut req_id = 0;
+        let mut rx = self
+            .mux
+            .request_many(|req| {
+                req_id = req;
+                Message::Sftp {
+                    req,
+                    sftp,
+                    op: SftpOp::Upload {
+                        path: path.to_owned(),
+                        offset,
+                        chan,
+                    },
+                }
+            })
+            .map_err(|e| gone(&e))?;
+        let mut buf = vec![0u8; feroshell_ipc::MAX_DATA];
+        let mut sent = 0u64;
+        let mut failed = None;
+        loop {
+            let n = match local.read(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    failed = Some(Error::Remote(ErrorInfo::Other(format!(
+                        "could not read the local file: {e}"
+                    ))));
+                    break;
+                }
+            };
+            if n == 0 {
+                tx.eof();
+                break;
+            }
+            if let Err(e) = tx.data(&buf[..n]).await {
+                failed = Some(Error::Worker(e.to_string()));
+                break;
+            }
+            sent += n as u64;
+            if !progress(sent) {
+                failed = Some(Error::Remote(ErrorInfo::Cancelled));
+                break;
+            }
+        }
+        if failed.is_some() {
+            // The worker sees the stream close and stops writing.
+            drop(stream);
+        }
+        let reply = rx.recv().await;
+        self.mux.finish(req_id);
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        match reply {
+            Some(Reply::Count(n)) if n == sent => Ok(sent),
+            Some(Reply::Count(_)) => Err(Error::Remote(ErrorInfo::Other(
+                "the server did not take the whole file".into(),
+            ))),
+            Some(other) => Err(remote_err(other)),
+            None => Err(Error::Worker("the SSH worker stopped".into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIY7X8pBajSYlWnKp+YLHfZYUiROD3G8/34+3CMq0HC8";
+
+    fn fp() -> String {
+        PublicKey::from_openssh(KEY)
+            .unwrap()
+            .fingerprint(fero_core::ssh::HashAlg::Sha256)
+            .to_string()
+    }
+
+    #[test]
+    fn the_worker_sees_only_this_hosts_lines() {
+        let file = format!(
+            "# comment\nother.example {KEY}\nexample.org {KEY}\n[example.org]:2222 {KEY}\n@revoked * {KEY}\n"
+        );
+        let served =
+            String::from_utf8(known_hosts_for(file.as_bytes(), "example.org", 22)).unwrap();
+        assert_eq!(served, format!("example.org {KEY}\n@revoked * {KEY}\n"));
+        let served =
+            String::from_utf8(known_hosts_for(file.as_bytes(), "example.org", 2222)).unwrap();
+        assert_eq!(
+            served,
+            format!("[example.org]:2222 {KEY}\n@revoked * {KEY}\n")
+        );
+    }
+
+    #[test]
+    fn only_the_accepted_key_is_written() {
+        let served = b"example.org ssh-ed25519 AAAA\n".to_vec();
+        let line = format!("example.org {KEY}");
+        let data = [served.clone(), format!("{line}\n").into_bytes()].concat();
+        // Not accepted: refused.
+        let mut approved = vec![];
+        assert_eq!(
+            check_new_line(&served, &data, "example.org", 22, &mut approved),
+            None
+        );
+        // Accepted: written once.
+        let mut approved = vec![fp()];
+        assert_eq!(
+            check_new_line(&served, &data, "example.org", 22, &mut approved),
+            Some(line.clone())
+        );
+        assert!(approved.is_empty());
+        // Another host, a wildcard, two lines, a changed start: refused.
+        let mut approved = vec![fp()];
+        assert_eq!(
+            check_new_line(&served, &data, "other.org", 22, &mut approved),
+            None
+        );
+        let wild = [served.clone(), format!("* {KEY}\n").into_bytes()].concat();
+        assert_eq!(
+            check_new_line(&served, &wild, "example.org", 22, &mut approved),
+            None
+        );
+        let two = [data.clone(), format!("{line}\n").into_bytes()].concat();
+        assert_eq!(
+            check_new_line(&served, &two, "example.org", 22, &mut approved),
+            None
+        );
+        let rewritten = format!("{line}\n").into_bytes();
+        assert_eq!(
+            check_new_line(&served, &rewritten, "example.org", 22, &mut approved),
+            None
+        );
+        assert_eq!(approved, vec![fp()]);
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "feroshell-ipc"
+description = "FeroShell: messages and streams between the window and its SSH workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tokio = { workspace = true, features = ["sync", "io-util", "rt", "macros"] }
+zeroize = "1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["sync", "io-util", "rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

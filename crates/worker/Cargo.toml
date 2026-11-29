@@ -1,0 +1,18 @@
+[package]
+name = "feroshell-worker"
+description = "FeroShell: the SSH worker process (one per connection)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+fero-core.workspace = true
+feroshell-ipc.workspace = true
+tokio = { workspace = true, features = ["rt", "io-std", "io-util", "sync", "time", "macros"] }
+zeroize = "1"
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@
 // No console window for the GUI build on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent;
 mod app;
 mod broadcast;
 mod cast;
@@ -27,6 +28,7 @@ mod palette;
 mod profiles;
 mod rail;
 mod reconnect;
+mod remote;
 mod render;
 mod seal;
 mod selection;
