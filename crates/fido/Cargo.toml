@@ -25,6 +25,10 @@ signature = "3"
 ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["std", "alloc", "ecdsa", "ed25519", "p256"] }
 zeroize = "1"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Already in the tree (winit, through core-foundation); same version.
+core-foundation-sys = "0.8"
+
 [target.'cfg(windows)'.dependencies]
 # Already in the tree (appcontainer, tokio); two more features.
 windows-sys = { version = "0.61", features = [
