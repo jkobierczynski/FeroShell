@@ -498,6 +498,29 @@ can rewrite a log, its chain and the index together. Copy
 
 ## Split panes and broadcast input
 
+### Naming, hiding and the session list
+
+- **Session › Rename terminal…** (also *Rename…* in the terminal's and
+  the tab's right-click menu) gives a terminal a name of your own. It is
+  shown in the tab and in the session list instead of the title the
+  server sets; clear the name to get that back. Names are not kept after
+  the terminal closes (workspaces, coming next, will keep them).
+- **Session › Hide terminal** (Ctrl+Shift+H, ⇧⌘H on macOS; *Hide* in the
+  right-click menus) takes a terminal out of view; it keeps running,
+  output and all. In a split, the other panes take its room; hiding a
+  tab's only terminal (or *Hide* on the tab) hides the tab. The tab bar
+  then shows *N hidden*.
+- **Session › Open sessions…** (Ctrl+Shift+S, ⇧⌘S on macOS, or the *N
+  hidden* button) lists every terminal, shown or hidden: its name and
+  destination, where it is (tab number, split, hidden), its state
+  (connected, logging in, dropped, ended…) and what runs in it (shared
+  connection, port forwards, logging, recording, tmux). *Go to* or a
+  double-click shows it; a hidden terminal comes back beside the panes it
+  was hidden from, or in a tab of its own if that tab is gone.
+- A hidden terminal is not reconnected automatically after a drop; show
+  it and use Reconnect. Quitting counts hidden terminals among those
+  still connected.
+
 ### One login per host
 
 A new tab, split or *Duplicate tab* on a host that is already connected

@@ -82,14 +82,18 @@ struct Tab {
     playback: Option<std::path::PathBuf>,
     /// The find bar, while open.
     find: Option<FindBar>,
+    /// A name the user gave it (Rename terminal); over what the server
+    /// sets.
+    name: Option<String>,
 }
 
 impl Tab {
     fn title(&self) -> String {
-        let t = self
-            .session
-            .title()
-            .unwrap_or_else(|| self.profile.name.clone());
+        let t = self.name.clone().unwrap_or_else(|| {
+            self.session
+                .title()
+                .unwrap_or_else(|| self.profile.name.clone())
+        });
         let mut s: String = t.chars().take(32).collect();
         if t.chars().count() > 32 {
             s.push('…');
@@ -278,6 +282,8 @@ const PANE_SMALLER: u32 = 3;
 const PANE_DEFAULT_FONT: u32 = 4;
 const PANE_RECEIVE: u32 = 5;
 const PANE_CLOSE: u32 = 6;
+const PANE_RENAME: u32 = 9;
+const PANE_HIDE: u32 = 10;
 const VIEW_MENU_BAR: u32 = 7;
 const VIEW_FULL_SCREEN: u32 = 8;
 /// "Move to tab" entries: this plus the index in `pane_menu_targets`.
@@ -319,6 +325,15 @@ enum ShellCmd {
 
 enum Action {
     Shell(ShellCmd),
+    /// Ask for a new name for terminal `id`.
+    Rename(u64),
+    /// Name terminal `id` (`None`: back to what the server or profile says).
+    SetName(u64, Option<String>),
+    /// Take terminal `id` out of view; it keeps running.
+    Hide(u64),
+    /// Show terminal `id` (bringing it back if hidden).
+    Show(u64),
+    ShowSessions,
     ToggleFullScreen,
     ToggleMenuBar,
     /// Open the test pattern page in a new tab.
@@ -454,6 +469,13 @@ pub struct App {
     editor: Option<Editor>,
     quick: Option<QuickConnect>,
     modal: Option<Modal>,
+    /// Terminals hidden from view (Session › Hide terminal), still running.
+    hidden: Vec<Tab>,
+    /// Session › Open sessions is open.
+    sessions_open: bool,
+    /// Rename terminal: its id, the name being typed, and whether the
+    /// dialog has just opened (then the name is selected).
+    rename: Option<(u64, String, bool)>,
     toasts: Vec<Toast>,
     font_family: String,
     window_title: String,
@@ -557,6 +579,9 @@ impl App {
             editor: None,
             quick: None,
             modal: None,
+            hidden: Vec::new(),
+            sessions_open: false,
+            rename: None,
             toasts: Vec::new(),
             font_family,
             window_title: String::new(),
@@ -751,6 +776,7 @@ impl App {
             theme: None,
             playback: Some(path.unwrap_or_default()),
             find: None,
+            name: None,
         };
         self.layouts.insert(tab.group, Layout::single(tab.id));
         self.tabs.push(tab);
@@ -1058,6 +1084,7 @@ impl App {
             theme: None,
             playback: None,
             find: None,
+            name: None,
         }
     }
 
@@ -1146,6 +1173,150 @@ impl App {
         if let Some(i) = self.tab_index(id) {
             self.active = i;
         }
+    }
+
+    /// Terminal `id`, shown or hidden.
+    fn any_tab(&self, id: u64) -> Option<&Tab> {
+        self.tabs.iter().chain(&self.hidden).find(|t| t.id == id)
+    }
+
+    fn any_tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs
+            .iter_mut()
+            .chain(&mut self.hidden)
+            .find(|t| t.id == id)
+    }
+
+    /// Take terminal `id` out of the tab list and its tab's layout (the
+    /// tab goes with its last pane), keeping the active tab sensible.
+    fn detach(&mut self, id: u64) -> Option<Tab> {
+        let i = self.tab_index(id)?;
+        let was_active = i == self.active;
+        let tab = self.tabs.remove(i);
+        let next = match self.layouts.get_mut(&tab.group) {
+            Some(l) if l.contains(id) && l.len() > 1 => {
+                l.remove(id);
+                Some(l.focused)
+            }
+            _ => {
+                self.layouts.remove(&tab.group);
+                None
+            }
+        };
+        if was_active && let Some(n) = next.and_then(|n| self.tab_index(n)) {
+            self.active = n;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        } else if i < self.active {
+            self.active -= 1;
+        }
+        Some(tab)
+    }
+
+    /// Show terminal `id`; a hidden one goes back beside the panes it was
+    /// hidden from, or into a tab of its own when that tab is gone (or
+    /// full).
+    fn show_terminal(&mut self, id: u64) {
+        if let Some(i) = self.hidden.iter().position(|t| t.id == id) {
+            let mut tab = self.hidden.remove(i);
+            let group = tab.group;
+            match self.layouts.get_mut(&group) {
+                Some(l) if l.len() < MAX_PANES => {
+                    let target = l.focused;
+                    l.insert(target, &Layout::single(id), Side::Right);
+                    self.tabs.push(tab);
+                    self.relocate(id, group);
+                }
+                _ => {
+                    let group = self.next_tab_id;
+                    self.next_tab_id += 1;
+                    tab.group = group;
+                    self.layouts.insert(group, Layout::single(id));
+                    self.tabs.push(tab);
+                }
+            }
+        }
+        self.focus(id);
+    }
+
+    /// The rows of Session › Open sessions.
+    fn session_rows(&self) -> Vec<crate::sessions::Row> {
+        use crate::sessions::{Health, Place, Row};
+        let mut order: Vec<u64> = Vec::new();
+        for t in &self.tabs {
+            if !order.contains(&t.group) {
+                order.push(t.group);
+            }
+        }
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        let row = |t: &Tab, place: Place| {
+            let (state, health) = if t.playback.is_some() {
+                ("Recording".to_owned(), Health::Off)
+            } else if t.retry.is_some() {
+                ("Reconnecting".to_owned(), Health::Busy)
+            } else {
+                match t.session.status() {
+                    Status::Connecting => ("Connecting".to_owned(), Health::Busy),
+                    Status::Authenticating => ("Logging in".to_owned(), Health::Busy),
+                    Status::Connected(_) => ("Connected".to_owned(), Health::Up),
+                    Status::Closed(_) => ("Ended".to_owned(), Health::Off),
+                    Status::Failed(_) => ("Failed".to_owned(), Health::Down),
+                    Status::Lost(_) => ("Dropped".to_owned(), Health::Down),
+                }
+            };
+            let mut notes = Vec::new();
+            if let Status::Connected(s) = t.session.status()
+                && s.contains("shared connection")
+            {
+                notes.push("shared connection".to_owned());
+            }
+            let fwd = t.session.forwards().len();
+            if fwd > 0 {
+                notes.push(format!("{fwd} forward(s)"));
+            }
+            if t.session.log_path().is_some() {
+                notes.push("logging".to_owned());
+            }
+            if t.session.file_path(LogSlot::Recording).is_some() {
+                notes.push("recording".to_owned());
+            }
+            if let Some(v) = t.session.tmux() {
+                notes.push(format!("tmux \"{}\"", v.session));
+            }
+            if t.no_broadcast {
+                notes.push("no broadcast".to_owned());
+            }
+            Row {
+                id: t.id,
+                title: t.title(),
+                named: t.name.is_some(),
+                destination: if t.playback.is_some() {
+                    "played back".to_owned()
+                } else {
+                    t.profile.destination()
+                },
+                place,
+                state,
+                health,
+                notes,
+                active: Some(t.id) == active,
+            }
+        };
+        let mut rows = Vec::new();
+        for (n, g) in order.iter().enumerate() {
+            let panes = self.layouts.get(g).map_or(1, Layout::len);
+            let ids = self
+                .layouts
+                .get(g)
+                .map_or_else(|| self.group_of(*g), Layout::ids);
+            for id in ids {
+                if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
+                    rows.push(row(t, Place::Tab { n: n + 1, panes }));
+                }
+            }
+        }
+        rows.extend(self.hidden.iter().map(|t| row(t, Place::Hidden)));
+        rows
     }
 
     /// Put tab `id` after the last pane of `group` in the list (panes of
@@ -1513,6 +1684,9 @@ impl App {
             Command::QuickConnect => Action::QuickConnect,
             Command::NewProfile => Action::NewProfile,
             Command::Reconnect => Action::Reconnect(id?),
+            Command::RenameTerminal => Action::Rename(id?),
+            Command::HideTerminal => Action::Hide(id?),
+            Command::Sessions => Action::ShowSessions,
             Command::Close => {
                 let t = tab?;
                 // In a tmux window: the focused tmux pane; in a split tab:
@@ -1709,6 +1883,31 @@ impl App {
                     k(Command::Reconnect),
                     has_tab,
                     Action::Reconnect(active.unwrap_or(0)),
+                );
+                act(
+                    ui,
+                    "Rename terminal…",
+                    k(Command::RenameTerminal),
+                    has_tab,
+                    Action::Rename(active.unwrap_or(0)),
+                );
+                act(
+                    ui,
+                    "Hide terminal",
+                    k(Command::HideTerminal),
+                    has_tab,
+                    Action::Hide(active.unwrap_or(0)),
+                );
+                act(
+                    ui,
+                    &if self.hidden.is_empty() {
+                        "Open sessions…".to_owned()
+                    } else {
+                        format!("Open sessions… ({} hidden)", self.hidden.len())
+                    },
+                    k(Command::Sessions),
+                    true,
+                    Action::ShowSessions,
                 );
                 act(
                     ui,
@@ -2318,6 +2517,17 @@ impl App {
                                 ui.close();
                             }
                             ui.separator();
+                            if ui.button("Rename…").clicked() {
+                                self.actions.push(Action::Rename(id));
+                                ui.close();
+                            }
+                            if ui.button("Hide").clicked() {
+                                for p in members.clone() {
+                                    self.actions.push(Action::Hide(p));
+                                }
+                                ui.close();
+                            }
+                            ui.separator();
                             if ui.button("Close tab").clicked() {
                                 self.actions.push(Action::CloseTab(id));
                                 ui.close();
@@ -2377,6 +2587,20 @@ impl App {
                 .clicked()
             {
                 self.actions.push(Action::QuickConnect);
+            }
+            if !self.hidden.is_empty()
+                && ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{} hidden", self.hidden.len())).weak(),
+                        )
+                        .frame(false)
+                        .min_size(Vec2::new(0.0, TAB_HEIGHT - 4.0)),
+                    )
+                    .on_hover_text("Terminals hidden from view, still running: show them here")
+                    .clicked()
+            {
+                self.actions.push(Action::ShowSessions);
             }
         });
         // The line the tabs stand on; the active one is open towards it.
@@ -2475,7 +2699,16 @@ impl App {
                     outlines.push((rect, BROADCAST));
                 }
             } else {
-                self.tabs[i].view.menu = self.window_menu();
+                let mut menu = vec![
+                    MenuItem::Button("Rename…".into(), PANE_RENAME),
+                    MenuItem::Button("Hide".into(), PANE_HIDE),
+                ];
+                let window = self.window_menu();
+                if !window.is_empty() {
+                    menu.push(MenuItem::Separator);
+                    menu.extend(window);
+                }
+                self.tabs[i].view.menu = menu;
             }
             let fan: &[Box<dyn TermIo>] = if focused { &targets } else { &[] };
             // In a split every pane keeps a margin for the outline, so the
@@ -2578,6 +2811,8 @@ impl App {
             ));
         }
         items.push(MenuItem::Separator);
+        items.push(MenuItem::Button("Rename…".into(), PANE_RENAME));
+        items.push(MenuItem::Button("Hide pane".into(), PANE_HIDE));
         items.push(MenuItem::Button("Close pane".into(), PANE_CLOSE));
         let window = self.window_menu();
         if !window.is_empty() {
@@ -2619,6 +2854,8 @@ impl App {
             }
             PANE_RECEIVE => actions.push(Action::ToggleReceive(id)),
             PANE_CLOSE => actions.push(Action::ClosePane(id)),
+            PANE_RENAME => actions.push(Action::Rename(id)),
+            PANE_HIDE => actions.push(Action::Hide(id)),
             VIEW_MENU_BAR => actions.push(Action::ToggleMenuBar),
             VIEW_FULL_SCREEN => actions.push(Action::ToggleFullScreen),
             n if n >= PANE_INTO_TAB => {
@@ -3097,6 +3334,80 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.sessions_open {
+            let rows = self.session_rows();
+            let mut open = true;
+            let pick = crate::sessions::show(ctx, &mut open, &rows);
+            self.sessions_open = open;
+            match pick {
+                Some(crate::sessions::Pick::Go(id)) => {
+                    // Gone to: out of the way.
+                    self.sessions_open = false;
+                    self.actions.push(Action::Show(id));
+                }
+                Some(crate::sessions::Pick::Rename(id)) => self.actions.push(Action::Rename(id)),
+                Some(crate::sessions::Pick::Hide(id)) => self.actions.push(Action::Hide(id)),
+                Some(crate::sessions::Pick::Close(id)) => {
+                    // A hidden one comes back first, so it is clear what
+                    // is being closed (and the usual question is asked).
+                    self.actions.push(Action::Show(id));
+                    self.actions.push(Action::ClosePane(id));
+                }
+                None => {}
+            }
+        }
+        if let Some((id, name, first)) = &mut self.rename {
+            let id = *id;
+            let opening = std::mem::take(first);
+            let mut done = None;
+            let modal = egui::Modal::new(egui::Id::unique("rename")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading("Rename terminal");
+                ui.weak("Shown in the tab and the session list. Empty: the name the server or the saved session gives.");
+                let out = egui::TextEdit::singleline(name)
+                    .desired_width(f32::INFINITY)
+                    .show(ui);
+                let r = &out.response;
+                if opening {
+                    // Focused with the old name selected: typing replaces it.
+                    r.request_focus();
+                    let mut state = out.state.clone();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(name.chars().count()),
+                    )));
+                    state.store(ui.ctx(), r.id);
+                }
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Rename").clicked() || enter {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+            if modal.should_close() && done.is_none() {
+                done = Some(false);
+            }
+            match done {
+                Some(true) => {
+                    let n: String = name
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(80)
+                        .collect();
+                    self.actions
+                        .push(Action::SetName(id, (!n.is_empty()).then_some(n)));
+                    self.rename = None;
+                }
+                Some(false) => self.rename = None,
+                None => {}
+            }
+        }
         if let Some(p) = &mut self.palette {
             match p.show(ctx, &self.settings.settings.palette_recent) {
                 Some(Some(target)) => {
@@ -3175,7 +3486,12 @@ impl App {
                 ui.weak("Edit → Key bindings… changes them.");
             }),
             Modal::ConfirmQuit => {
-                let n = self.tabs.iter().filter(|t| t.connected()).count();
+                let n = self
+                    .tabs
+                    .iter()
+                    .chain(&self.hidden)
+                    .filter(|t| t.connected())
+                    .count();
                 match dialogs::confirm(
                     ctx,
                     "quit",
@@ -3421,30 +3737,34 @@ impl App {
                 }
                 Action::ForceCloseTab(id) => {
                     self.files.forget_tab(id);
-                    if let Some(i) = self.tab_index(id) {
-                        let was_active = i == self.active;
-                        let tab = self.tabs.remove(i);
-                        // Out of its tab's layout; the tab goes with its
-                        // last pane.
-                        let next = match self.layouts.get_mut(&tab.group) {
-                            Some(l) if l.contains(id) && l.len() > 1 => {
-                                l.remove(id);
-                                Some(l.focused)
-                            }
-                            _ => {
-                                self.layouts.remove(&tab.group);
-                                None
-                            }
-                        };
-                        if was_active && let Some(n) = next.and_then(|n| self.tab_index(n)) {
-                            self.active = n;
-                        } else if self.active >= self.tabs.len() {
-                            self.active = self.tabs.len().saturating_sub(1);
-                        } else if i < self.active {
-                            self.active -= 1;
+                    if self.detach(id).is_none() {
+                        self.hidden.retain(|t| t.id != id);
+                    }
+                }
+                Action::Rename(id) => {
+                    if let Some(t) = self.any_tab(id) {
+                        let now = t.name.clone().unwrap_or_else(|| t.title());
+                        self.rename = Some((id, now, true));
+                    }
+                }
+                Action::SetName(id, name) => {
+                    if let Some(t) = self.any_tab_mut(id) {
+                        t.name = name;
+                    }
+                }
+                Action::Hide(id) => {
+                    if let Some(tab) = self.detach(id) {
+                        self.hidden.push(tab);
+                        if self.hidden.len() == 1 {
+                            self.toast(
+                                "Hidden, still running: Session › Open sessions (or the \
+                                 \"hidden\" button in the tab bar) shows it again",
+                            );
                         }
                     }
                 }
+                Action::Show(id) => self.show_terminal(id),
+                Action::ShowSessions => self.sessions_open = true,
                 Action::ConnectSplit(p) => {
                     self.split(ctx, p, Dir::Right, None);
                 }
@@ -4208,7 +4528,11 @@ impl eframe::App for App {
         // pane, so it starts at their right edge, above the terminals only.
         let show_tabs = match self.settings.settings.tab_bar {
             TabBar::Always => true,
-            TabBar::Auto => self.tabs.len() > 1 || self.tabs.iter().any(|t| t.tmux.active),
+            TabBar::Auto => {
+                self.tabs.len() > 1
+                    || self.tabs.iter().any(|t| t.tmux.active)
+                    || !self.hidden.is_empty()
+            }
         };
         if show_tabs {
             egui::Panel::top("tabs")
@@ -4241,7 +4565,7 @@ impl eframe::App for App {
         }
         // Logs and recordings end with their last seal and index entry
         // before the process does.
-        for t in &self.tabs {
+        for t in self.tabs.iter().chain(&self.hidden) {
             for which in [LogSlot::Log, LogSlot::Recording] {
                 t.session.set_file(which, None);
             }

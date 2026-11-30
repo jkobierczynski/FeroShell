@@ -20,6 +20,9 @@ pub enum Command {
     QuickConnect,
     NewProfile,
     Reconnect,
+    RenameTerminal,
+    HideTerminal,
+    Sessions,
     Close,
     ToggleLog,
     ToggleRecording,
@@ -85,6 +88,9 @@ impl Command {
         Command::QuickConnect,
         Command::NewProfile,
         Command::Reconnect,
+        Command::RenameTerminal,
+        Command::HideTerminal,
+        Command::Sessions,
         Command::Close,
         Command::ToggleLog,
         Command::ToggleRecording,
@@ -141,6 +147,9 @@ impl Command {
             Command::QuickConnect => ("quick-connect", "Quick connect…", "Session"),
             Command::NewProfile => ("new-session", "New saved session…", "Session"),
             Command::Reconnect => ("reconnect", "Reconnect", "Session"),
+            Command::RenameTerminal => ("rename", "Rename terminal…", "Session"),
+            Command::HideTerminal => ("hide", "Hide terminal", "Session"),
+            Command::Sessions => ("sessions", "Open sessions…", "Session"),
             Command::Close => ("close", "Close pane or tab", "Session"),
             Command::ToggleLog => ("toggle-log", "Start or stop logging", "Session"),
             Command::ToggleRecording => (
@@ -231,6 +240,28 @@ impl Command {
             Command::QuickConnect => vec![app(Key::T)],
             Command::NewProfile => vec![app(Key::N)],
             Command::Reconnect => vec![app(Key::R)],
+            // No default: F2 belongs to programs (mc, htop).
+            Command::RenameTerminal => vec![],
+            // ⌘H and ⌘S are taken on macOS: with ⇧ there.
+            Command::HideTerminal | Command::Sessions => {
+                let key = if self == Command::HideTerminal {
+                    Key::H
+                } else {
+                    Key::S
+                };
+                vec![if mac {
+                    Chord::new(
+                        Mods {
+                            cmd: true,
+                            shift: true,
+                            ..Mods::NONE
+                        },
+                        key,
+                    )
+                } else {
+                    app(key)
+                }]
+            }
             Command::Close => vec![app(Key::W)],
             Command::ToggleLog => vec![app(Key::L)],
             Command::DuplicateTab => vec![app(Key::D)],
