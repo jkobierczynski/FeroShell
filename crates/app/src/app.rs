@@ -5500,7 +5500,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Keyword rules changed in the settings: use them from now on.
         let s = &self.settings.settings;
@@ -5547,6 +5547,16 @@ impl eframe::App for App {
                 .show(ui, |ui| self.menu_bar(ui));
         }
         self.drag_and_drop(&ctx);
+        // The Remote selection dragged out of the window: the system's
+        // drag (Windows: until it is let go; macOS: it runs on).
+        if let Some(out) = self.files.take_drag_out() {
+            use raw_window_handle::HasWindowHandle;
+            let r = match frame.window_handle() {
+                Ok(h) => feroshell_dragout::drag(h.as_raw(), out.items, out.fetch),
+                Err(e) => Err(format!("Could not drag the files out: {e}")),
+            };
+            self.files.drag_out_ended(r);
+        }
         // A log that could not be written (disk full, folder gone) stops.
         let failed: Vec<(usize, (LogSlot, String))> = self
             .tabs
