@@ -97,6 +97,8 @@ pub struct Connect {
     pub user: String,
     /// RSA keys with SHA-2 signatures allowed (never SHA-1).
     pub allow_rsa_sha2: bool,
+    /// Older algorithms offered too (fero-core's legacy set).
+    pub legacy: bool,
     /// Keepalive interval in seconds; 0 for none.
     pub keepalive_secs: u32,
     pub keepalive_max: u32,
@@ -209,6 +211,8 @@ pub struct Negotiated {
     pub kex: String,
     pub host_key: String,
     pub cipher: String,
+    /// `none` with an AEAD cipher.
+    pub mac: String,
 }
 
 /// Why a connection ended.
@@ -893,6 +897,7 @@ fn w_reply(w: &mut W, reply: &Reply) {
             w.str(&n.kex);
             w.str(&n.host_key);
             w.str(&n.cipher);
+            w.str(&n.mac);
         }
         Reply::Auth(a) => {
             w.u8(3);
@@ -948,6 +953,7 @@ fn r_reply(r: &mut R<'_>) -> Res<Reply> {
             kex: r.str()?,
             host_key: r.str()?,
             cipher: r.str()?,
+            mac: r.str()?,
         }),
         3 => Reply::Auth(match r.u8()? {
             0 => AuthResult::Success,
@@ -1085,6 +1091,7 @@ impl Message {
                 w.u16(c.port);
                 w.str(&c.user);
                 w.bool(c.allow_rsa_sha2);
+                w.bool(c.legacy);
                 w.u32(c.keepalive_secs);
                 w.u32(c.keepalive_max);
                 w.u32(c.timeout_secs);
@@ -1319,6 +1326,7 @@ impl Message {
                     port: r.u16()?,
                     user: r.str()?,
                     allow_rsa_sha2: r.bool()?,
+                    legacy: r.bool()?,
                     keepalive_secs: r.u32()?,
                     keepalive_max: r.u32()?,
                     timeout_secs: r.u32()?,

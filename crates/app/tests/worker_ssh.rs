@@ -211,6 +211,7 @@ async fn a_whole_connection_through_the_sandboxed_worker() {
         port,
         user,
         allow_rsa_sha2: false,
+        legacy: false,
         keepalive_secs: 30,
         keepalive_max: 3,
         timeout_secs: 20,

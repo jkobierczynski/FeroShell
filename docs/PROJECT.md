@@ -489,7 +489,7 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
   - Lives in the UI process (never the sandboxed worker): the worker asks to sign, the UI touches the key.
   - fero-core: a signer for `sk-` keys through the existing secrets/signer traits (additive).
   - Making new `sk-` keys (like `ssh-keygen -t ed25519-sk`) comes with it.
-- Per-session older algorithms ("legacy" switch with no SHA-1, CBC or DSA). S
+- **16e done (branch `hermes/phase16e-legacy-algorithms`, stacked on 16d; fero-core `hermes/legacy-algorithms`, stacked on `hermes/agent-forwarding`):** per-session older algorithms, as FeroSSH's `LegacyAlgorithms`: ECDH-NIST, DH 14/16/18 (SHA-2), AES-CTR, plain HMAC-SHA2, after the modern set; never SHA-1, CBC, DSA or `ssh-rsa`. `Profile.legacy_algorithms` (also from older names in ssh_config `KexAlgorithms`/`Ciphers`/`MACs`), a status bar warning when used, a hint when a negotiation fails for want of it.
 
 **Phase 17: files**
 - Two-pane Local/Remote browser, sort, filter, bookmarks, sync browsing. M

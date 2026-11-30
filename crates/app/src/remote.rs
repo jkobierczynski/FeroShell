@@ -832,6 +832,7 @@ impl Remote {
             port: options.port,
             user: options.user.clone(),
             allow_rsa_sha2: options.algorithms.allow_rsa_sha2,
+            legacy: options.algorithms.legacy,
             keepalive_secs: secs(options.keepalive_interval),
             keepalive_max: u32::try_from(options.keepalive_max).unwrap_or(3),
             timeout_secs: secs(options.connect_timeout),
@@ -846,6 +847,7 @@ impl Remote {
                 kex: single_line(&n.kex),
                 host_key: single_line(&n.host_key),
                 cipher: single_line(&n.cipher),
+                mac: single_line(&n.mac),
             },
             other => return Err(remote_err(other)),
         };

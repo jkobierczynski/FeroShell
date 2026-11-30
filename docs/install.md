@@ -872,6 +872,28 @@ listen on the server's localhost; anything else is up to the server's
 `GatewayPorts` setting. The server must allow forwarding
 (`AllowTcpForwarding`, on by default in OpenSSH).
 
+## Older algorithms
+
+FeroShell offers only modern algorithms: ML-KEM and Curve25519 key
+exchange, ChaCha20-Poly1305 and AES-GCM. Some switches, appliances and old
+servers have none of these. For them, *Allow older algorithms* (session
+editor, Advanced) also offers, after the modern ones:
+
+- key exchange: ECDH over the NIST curves (P-256, P-384, P-521),
+  Diffie-Hellman groups 16, 18 and 14 with SHA-2;
+- ciphers: AES-256-CTR and AES-128-CTR;
+- MACs: HMAC-SHA2-512 and -256 (encrypt-and-MAC).
+
+SHA-1, CBC, DSA and `ssh-rsa` stay off, with or without the switch. When a
+connection uses one of these algorithms, the status bar says so (⚠ older
+algorithms: …). When a server offers nothing else, the error says which
+switch would help.
+
+A host from `~/.ssh/config` gets the switch when its `KexAlgorithms`,
+`Ciphers` or `MACs` (the first of each, as OpenSSH reads them) names one of
+these algorithms, for example `KexAlgorithms +ecdh-sha2-nistp256`. Other
+algorithms named there are not used.
+
 ## Agent forwarding
 
 *Forward the SSH agent* (session editor, Advanced; or `ForwardAgent yes` in
