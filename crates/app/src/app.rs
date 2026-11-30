@@ -374,6 +374,10 @@ enum Action {
     DuplicateProfile(String),
     DeleteProfile(String),
     Connect(Profile),
+    /// File › Recent connections: connect to this name or destination.
+    ConnectRecent(String),
+    /// File › Recent connections › Clear this list.
+    ClearRecent,
     CloseTab(u64),
     ForceCloseTab(u64),
     Reconnect(u64),
@@ -521,6 +525,8 @@ pub struct App {
     dragging: Option<(u64, Divider)>,
     /// A pane or tab being dragged somewhere else.
     pane_drag: Option<DragSrc>,
+    /// A tab being dragged from the tab strip.
+    strip_drag: Option<StripDrag>,
     /// Ctrl+Shift pressed on this pane: a drag of it may start (the
     /// terminal must not select meanwhile).
     pane_press: Option<u64>,
@@ -543,13 +549,28 @@ pub struct App {
     key_editor: Option<KeyEditor>,
 }
 
+/// A tab dragged from the tab strip, as FeroSSH's: along the strip it
+/// moves there; below it, the window shows another tab (`home`), and
+/// dropping it on one of that tab's panes joins the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StripDrag {
+    /// The dragged tab.
+    group: u64,
+    /// Its terminal, when it has only one (it then moves as that pane).
+    single: Option<u64>,
+    /// Below the strip: `home` is shown to drop into.
+    out: bool,
+    /// The tab shown below the strip: the one shown before the drag, a
+    /// neighbour, or another tab the pointer rested over.
+    home: Option<u64>,
+}
+
 /// What is being dragged to a new place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragSrc {
-    /// One pane (by terminal id).
+    /// One pane (by terminal id). Tabs dragged from the strip are
+    /// [`StripDrag`].
     Pane(u64),
-    /// A whole tab of several panes (by group).
-    Tab(u64),
 }
 
 /// Where a dragged pane or tab goes.
@@ -628,6 +649,7 @@ impl App {
             broadcast: Scope::Off,
             dragging: None,
             pane_drag: None,
+            strip_drag: None,
             pane_press: None,
             drag_hover: None,
             pane_rects: Vec::new(),
@@ -1265,6 +1287,25 @@ impl App {
             .map_or(crate::stats::Shown::NoServer, crate::stats::Feed::shown)
     }
 
+    /// Put a connection first in File › Recent connections, under the name
+    /// it is found by again: its own (a saved connection, a
+    /// `~/.ssh/config` host) when that leads back to the same place, else
+    /// its `user@host:port`.
+    fn note_recent(&mut self, p: &Profile) {
+        let dest = p.destination();
+        let by_name = !p.name.trim().is_empty()
+            && resolve_destination(
+                &p.name,
+                &self.profiles,
+                &self.ssh_config,
+                &self.default_user,
+            )
+            .destination()
+                == dest;
+        let label = if by_name { p.name.clone() } else { dest };
+        self.settings.settings.note_recent(&label);
+    }
+
     /// The tab strip's and rail's colours.
     fn palette(&self) -> crate::ui_colours::Palette {
         self.ui_colours.map_or_else(
@@ -1486,14 +1527,31 @@ impl App {
         let Some(active) = self.tabs.get(self.active).map(|t| (t.id, t.group)) else {
             return;
         };
-        let mut order = self.tab_groups();
+        let order = self.tab_groups();
         let Some(i) = order.iter().position(|g| *g == active.1) else {
             return;
         };
         let Some(j) = i.checked_add_signed(d).filter(|j| *j < order.len()) else {
             return;
         };
-        order.swap(i, j);
+        self.move_group_to(order[i], j);
+        self.focus(active.0);
+    }
+
+    /// Put tab `group` at place `to` in the tab bar (its panes stay
+    /// together); the active terminal stays active.
+    fn move_group_to(&mut self, group: u64, to: usize) {
+        let mut order = self.tab_groups();
+        let Some(i) = order.iter().position(|g| *g == group) else {
+            return;
+        };
+        let to = to.min(order.len() - 1);
+        if i == to {
+            return;
+        }
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        order.remove(i);
+        order.insert(to, group);
         let mut tabs = std::mem::take(&mut self.tabs);
         for g in order {
             let (mine, rest): (Vec<Tab>, Vec<Tab>) = tabs.into_iter().partition(|t| t.group == g);
@@ -1501,7 +1559,143 @@ impl App {
             tabs = rest;
         }
         self.tabs.extend(tabs);
-        self.focus(active.0);
+        if let Some(i) = active.and_then(|id| self.tab_index(id)) {
+            self.active = i;
+        }
+    }
+
+    /// Show tab `group` (its focused pane).
+    fn show_group(&mut self, group: u64) {
+        let id = self
+            .layouts
+            .get(&group)
+            .map(|l| l.focused)
+            .or_else(|| self.tabs.iter().find(|t| t.group == group).map(|t| t.id));
+        if let Some(id) = id {
+            self.focus(id);
+        }
+    }
+
+    /// While a tab is dragged from the strip (FeroSSH's behaviour): along
+    /// the strip it moves to where the pointer is; below the strip the
+    /// window shows the tab it was on before (or a neighbour, or another
+    /// tab the pointer went over in the strip on the way), and dropping
+    /// it on a pane joins it there, on the side nearest the pointer.
+    /// Dropped elsewhere, or Escape: back to the dragged tab.
+    fn strip_drag_frame(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.strip_drag else { return };
+        let (pos, down, escape) = ctx.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_down(),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if escape {
+            self.strip_drag = None;
+            self.show_group(d.group);
+            return;
+        }
+        if let Some(pos) = pos {
+            let in_strip = pos.y < self.tab_bar_rect.bottom();
+            let over = self
+                .tab_rects
+                .iter()
+                .find(|(g, r)| *g != d.group && r.contains(pos))
+                .map(|(g, r)| (*g, *r));
+            if in_strip {
+                if d.out {
+                    // Back over the strip: another tab shows that tab to
+                    // drop into; elsewhere it goes back to moving along.
+                    if let Some((g, _)) = over {
+                        if d.home != Some(g) {
+                            d.home = Some(g);
+                            self.show_group(g);
+                        }
+                    } else {
+                        d.out = false;
+                        self.show_group(d.group);
+                    }
+                } else if let Some((g, r)) = over {
+                    let order = self.tab_groups();
+                    let i = order.iter().position(|x| *x == d.group);
+                    let j = order.iter().position(|x| *x == g);
+                    if let (Some(i), Some(j)) = (i, j) {
+                        // Past the other tab's middle, so tabs of
+                        // different widths do not swap back and forth.
+                        let past = if j > i {
+                            pos.x > r.center().x
+                        } else {
+                            pos.x < r.center().x
+                        };
+                        if past {
+                            self.move_group_to(d.group, j);
+                        }
+                    }
+                }
+            } else if !d.out
+                && let Some(home) = d.home
+            {
+                d.out = true;
+                self.show_group(home);
+            }
+        }
+        // Where it would join.
+        let target = pos.filter(|_| d.out).and_then(|p| {
+            let (id, rect) = self.pane_rects.iter().find(|(_, r)| r.contains(p))?;
+            let group = self.tabs.iter().find(|t| t.id == *id)?.group;
+            (group != d.group).then(|| {
+                let side = drop_side(*rect, p).unwrap_or(if p.x < rect.center().x {
+                    Side::Left
+                } else {
+                    Side::Right
+                });
+                (*id, side, drop_preview(*rect, Some(side)))
+            })
+        });
+        ctx.set_cursor_icon(match (d.out, target.is_some()) {
+            (false, _) => egui::CursorIcon::Grabbing,
+            (true, true) => egui::CursorIcon::Grabbing,
+            (true, false) => egui::CursorIcon::NoDrop,
+        });
+        if let (Some((_, _, rect)), Some(p)) = (target, pos) {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("strip-drop"),
+            ));
+            let accent = ctx.global_style().visuals.selection.stroke.color;
+            painter.rect_filled(rect, 4.0, accent.gamma_multiply(0.25));
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                p + Vec2::new(14.0, 14.0),
+                egui::Align2::LEFT_TOP,
+                "Join the tab here",
+                FontId::proportional(13.0),
+                ctx.global_style().visuals.text_color(),
+            );
+        }
+        if down {
+            self.strip_drag = Some(d);
+            ctx.request_repaint();
+            return;
+        }
+        self.strip_drag = None;
+        match target {
+            Some((id, side, _)) => {
+                let drop = Drop::Beside(id, side);
+                self.actions.push(match d.single {
+                    Some(t) => Action::MovePane(t, drop),
+                    None => Action::MoveTab(d.group, drop),
+                });
+            }
+            None if d.out => self.show_group(d.group),
+            None => {}
+        }
     }
 
     /// Terminal `id`, shown or hidden.
@@ -1829,33 +2023,23 @@ impl App {
     /// What dropping the dragged pane or tab at `pos` would do, and the
     /// area to highlight for it.
     fn drop_target(&self, src: DragSrc, pos: egui::Pos2) -> Option<(Drop, Rect)> {
-        let src_group = match src {
-            DragSrc::Pane(id) => self.tabs.iter().find(|t| t.id == id)?.group,
-            DragSrc::Tab(g) => g,
-        };
+        let DragSrc::Pane(src_id) = src;
+        let src_group = self.tabs.iter().find(|t| t.id == src_id)?.group;
         let src_panes = self.layouts.get(&src_group).map_or(1, Layout::len);
         if let Some((g, rect)) = self.tab_rects.iter().find(|(_, r)| r.contains(pos)) {
             return (*g != src_group).then_some((Drop::IntoTab(*g), *rect));
         }
         if self.tab_bar_rect.contains(pos) {
-            let ok = matches!(src, DragSrc::Pane(_)) && src_panes > 1;
-            return ok.then_some((Drop::NewTab, self.tab_bar_rect));
+            return (src_panes > 1).then_some((Drop::NewTab, self.tab_bar_rect));
         }
         let (target, rect) = self.pane_rects.iter().find(|(_, r)| r.contains(pos))?;
-        let target_group = self.tabs.iter().find(|t| t.id == *target)?.group;
         let side = drop_side(*rect, pos);
-        match src {
-            DragSrc::Pane(id) if id == *target => None,
-            DragSrc::Pane(_) => Some((
+        (src_id != *target).then(|| {
+            (
                 side.map_or(Drop::Swap(*target), |s| Drop::Beside(*target, s)),
                 drop_preview(*rect, side),
-            )),
-            DragSrc::Tab(_) if target_group == src_group => None,
-            DragSrc::Tab(_) => {
-                let side = side.unwrap_or(Side::Right);
-                Some((Drop::Beside(*target, side), drop_preview(*rect, Some(side))))
-            }
-        }
+            )
+        })
     }
 
     /// While a pane or tab is dragged: show where it would go; on
@@ -1879,19 +2063,17 @@ impl App {
         // beside one of that tab's panes.
         let now = ctx.input(|i| i.time);
         match target {
-            Some((Drop::IntoTab(g), _)) if matches!(src, DragSrc::Pane(_)) => {
-                match self.drag_hover {
-                    Some((h, since)) if h == g => {
-                        if now - since > TAB_HOVER_SHOW {
-                            if let Some(id) = self.layouts.get(&g).map(|l| l.focused) {
-                                self.actions.push(Action::Focus(id));
-                            }
-                            self.drag_hover = Some((g, f64::INFINITY));
+            Some((Drop::IntoTab(g), _)) => match self.drag_hover {
+                Some((h, since)) if h == g => {
+                    if now - since > TAB_HOVER_SHOW {
+                        if let Some(id) = self.layouts.get(&g).map(|l| l.focused) {
+                            self.actions.push(Action::Focus(id));
                         }
+                        self.drag_hover = Some((g, f64::INFINITY));
                     }
-                    _ => self.drag_hover = Some((g, now)),
                 }
-            }
+                _ => self.drag_hover = Some((g, now)),
+            },
             _ => self.drag_hover = None,
         }
         ctx.set_cursor_icon(if target.is_some() {
@@ -1938,10 +2120,8 @@ impl App {
             self.pane_press = None;
             self.drag_hover = None;
             if let Some((drop, _)) = target {
-                self.actions.push(match src {
-                    DragSrc::Pane(id) => Action::MovePane(id, drop),
-                    DragSrc::Tab(g) => Action::MoveTab(g, drop),
-                });
+                let DragSrc::Pane(id) = src;
+                self.actions.push(Action::MovePane(id, drop));
             }
         } else {
             ctx.request_repaint();
@@ -2226,6 +2406,7 @@ impl App {
             window_colours: st.window_colours,
         };
         let workspaces = crate::workspace::list(&self.workspaces_dir());
+        let recent = self.settings.settings.recent.clone();
         let tab_count = self.tab_groups().len();
         // Actions the menus add themselves (not through `act`).
         let mut pushed: Vec<Action> = Vec::new();
@@ -2265,6 +2446,26 @@ impl App {
                     has_tab,
                     Action::Reconnect(id),
                 );
+                // FeroSSH's: the last eight, numbered, newest first.
+                ui.menu_button("Recent connections", |ui| {
+                    if recent.is_empty() {
+                        ui.add_enabled(false, egui::Button::new("(none yet)"));
+                    }
+                    for (n, dest) in recent.iter().enumerate() {
+                        if ui.button(format!("{} {dest}", n + 1)).clicked() {
+                            pushed.push(Action::ConnectRecent(dest.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(!recent.is_empty(), egui::Button::new("Clear this list"))
+                        .clicked()
+                    {
+                        pushed.push(Action::ClearRecent);
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 act(
                     ui,
@@ -2920,6 +3121,7 @@ impl App {
         let active_group = self.tabs.get(self.active).map(|t| t.group);
         let mut shown = HashSet::new();
         let all_tabs = self.other_tabs(u64::MAX);
+        let tab_order = self.tab_groups();
         self.tab_bar_rect = ui.max_rect();
         self.tab_rects.clear();
         // Tabs share the row: each gets an equal part (at most
@@ -3042,12 +3244,28 @@ impl App {
                             self.actions.push(Action::CloseTab(t.id));
                         }
                         if r.drag_started() {
-                            // A tab of one pane moves as that pane.
-                            self.pane_drag = Some(if panes == 1 {
-                                DragSrc::Pane(t.id)
+                            // The tab shown below the strip while it is
+                            // dragged out: the one shown before, else a
+                            // neighbour (FeroSSH's choice).
+                            let order = &tab_order;
+                            let i = order.iter().position(|g| *g == t.group);
+                            let home = if active_group != Some(t.group) {
+                                active_group
                             } else {
-                                DragSrc::Tab(t.group)
+                                i.and_then(|i| {
+                                    i.checked_sub(1)
+                                        .and_then(|j| order.get(j))
+                                        .or_else(|| order.get(i + 1))
+                                        .copied()
+                                })
+                            };
+                            self.strip_drag = Some(StripDrag {
+                                group: t.group,
+                                single: (panes == 1).then_some(t.id),
+                                out: false,
+                                home,
                             });
+                            self.actions.push(Action::Focus(t.id));
                         }
                         let hover: Vec<String> = members
                             .iter()
@@ -3056,7 +3274,7 @@ impl App {
                             .collect();
                         let (id, group) = (t.id, t.group);
                         r.on_hover_text(format!(
-                            "{}\nDrag onto another tab or pane to move it there",
+                            "{}\nDrag along the tabs to move it, or down onto a pane of another tab to join it there",
                             hover.join("\n")
                         ))
                         .context_menu(|ui| {
@@ -4267,7 +4485,18 @@ impl App {
                     }
                 }
                 Action::DeleteProfile(id) => self.modal = Some(Modal::ConfirmDelete(id)),
+                Action::ConnectRecent(dest) => {
+                    let p = resolve_destination(
+                        &dest,
+                        &self.profiles,
+                        &self.ssh_config,
+                        &self.default_user,
+                    );
+                    self.actions.push(Action::Connect(p));
+                }
+                Action::ClearRecent => self.settings.settings.recent.clear(),
                 Action::Connect(p) => {
+                    self.note_recent(&p);
                     self.open_tab(ctx, p);
                     if !self.settings.settings.tools_pinned {
                         self.side_pane_open = false;
@@ -4342,12 +4571,14 @@ impl App {
                     self.side_pane_open = true;
                 }
                 Action::ConnectSplit(p) => {
+                    self.note_recent(&p);
                     self.split(ctx, p, Dir::Right, None);
                 }
                 Action::ConnectGroup(list) => {
                     let mut group = None;
                     let mut ids = Vec::new();
                     for p in list.into_iter().take(MAX_PANES) {
+                        self.note_recent(&p);
                         let t = self.new_terminal(ctx, p, group, None);
                         group = Some(t.group);
                         ids.push(t.id);
@@ -4668,15 +4899,25 @@ impl App {
                 Action::JoinTab => {
                     let groups = self.tab_groups();
                     let group = self.tabs.get(self.active).map(|t| t.group);
-                    match groups.iter().position(|g| Some(*g) == group) {
-                        Some(i) if i > 0 => {
-                            if let Some(g) = group {
-                                self.actions
-                                    .push(Action::MoveTab(g, Drop::IntoTab(groups[i - 1])));
-                                ctx.request_repaint();
+                    // Into the tab before it; the first tab joins the
+                    // next one (as in FeroSSH).
+                    let into = groups
+                        .iter()
+                        .position(|g| Some(*g) == group)
+                        .and_then(|i| {
+                            if i > 0 {
+                                groups.get(i - 1)
+                            } else {
+                                groups.get(1)
                             }
+                        })
+                        .copied();
+                    match (group, into) {
+                        (Some(g), Some(into)) => {
+                            self.actions.push(Action::MoveTab(g, Drop::IntoTab(into)));
+                            ctx.request_repaint();
                         }
-                        _ => self.toast("There is no tab before this one to join"),
+                        _ => self.toast("There is no other tab to join"),
                     }
                 }
                 Action::OpenLogFolder => {
@@ -5273,6 +5514,7 @@ impl eframe::App for App {
         self.tab_events(&ctx);
         self.dialogs(&ctx);
         self.pane_drag_frame(&ctx);
+        self.strip_drag_frame(&ctx);
         self.apply_actions(&ctx);
         self.housekeeping(&ctx);
     }

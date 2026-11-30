@@ -89,6 +89,10 @@ pub struct Settings {
     pub key_bindings: crate::keys::KeyOverrides,
     /// The last picks in the command palette, newest first.
     pub palette_recent: Vec<String>,
+    /// File › Recent connections, newest first, at most [`MAX_RECENT`]:
+    /// a saved connection's or `~/.ssh/config` host's name, or a typed
+    /// `[user@]host[:port]` (as FeroSSH keeps them).
+    pub recent: Vec<String>,
     /// The find bar's regular expression option.
     pub find_regex: bool,
     /// The colour theme of terminals with no other theme.
@@ -135,6 +139,7 @@ impl Default for Settings {
             log_timestamps: false,
             key_bindings: crate::keys::KeyOverrides::new(),
             palette_recent: Vec::new(),
+            recent: Vec::new(),
             find_regex: false,
             theme: crate::theme::DEFAULT.into(),
             theme_rules: crate::theme::ThemeRule::defaults(),
@@ -191,10 +196,31 @@ impl Settings {
         }
     }
 
+    /// Puts `destination` first in the recent connections (once, newest
+    /// first), keeping at most [`MAX_RECENT`]. FeroSSH's `note_recent`.
+    pub fn note_recent(&mut self, destination: &str) {
+        let destination = destination.trim();
+        if !recent_ok(destination) {
+            return;
+        }
+        // Exact: a user name may differ only in case.
+        self.recent.retain(|r| r != destination);
+        self.recent.insert(0, destination.to_owned());
+        self.recent.truncate(MAX_RECENT);
+    }
+
     /// Clamp values a hand-edited file could get wrong.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         let d = Self::default();
+        let mut recent = Vec::new();
+        for r in std::mem::take(&mut self.recent) {
+            let r = r.trim().to_owned();
+            if recent_ok(&r) && !recent.contains(&r) && recent.len() < MAX_RECENT {
+                recent.push(r);
+            }
+        }
+        self.recent = recent;
         if !self.font_size.is_finite() {
             self.font_size = d.font_size;
         }
@@ -214,6 +240,18 @@ impl Settings {
         }
         self
     }
+}
+
+/// How many recent connections File › Recent connections keeps (FeroSSH's
+/// number).
+pub const MAX_RECENT: usize = 8;
+
+/// A recent connection worth keeping: not empty, one line, not absurdly
+/// long (it is shown in a menu).
+fn recent_ok(destination: &str) -> bool {
+    !destination.is_empty()
+        && destination.len() <= 255
+        && !destination.chars().any(char::is_control)
 }
 
 /// Settings plus the file they live in.
@@ -285,6 +323,37 @@ impl SettingsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_connections() {
+        let mut s = Settings::default();
+        for i in 0..10 {
+            s.note_recent(&format!("host{i}"));
+        }
+        s.note_recent(" host5 ");
+        assert_eq!(s.recent.len(), MAX_RECENT);
+        assert_eq!(s.recent[0], "host5");
+        assert_eq!(s.recent[1], "host9");
+        assert_eq!(s.recent.iter().filter(|r| *r == "host5").count(), 1);
+        s.note_recent("  ");
+        s.note_recent("evil\nline");
+        assert_eq!(s.recent[0], "host5");
+        // Case can matter in a user name.
+        s.note_recent("Admin@h");
+        s.note_recent("admin@h");
+        assert_eq!(&s.recent[..2], ["admin@h", "Admin@h"]);
+        // A hand-edited file is cleaned up.
+        let back: Settings = toml::from_str(
+            "recent = [\" a \", \"a\", \"\", \"b\\u0007\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", \"i\"]",
+        )
+        .unwrap();
+        let back = back.sanitized();
+        assert_eq!(back.recent, ["a", "c", "d", "e", "f", "g", "h", "i"]);
+        // And kept as written.
+        let text = toml::to_string(&s).unwrap();
+        let again: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(again.recent, s.recent);
+    }
 
     #[test]
     fn defaults_are_secure() {
