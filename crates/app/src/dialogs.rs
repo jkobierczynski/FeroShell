@@ -716,6 +716,15 @@ impl Editor {
                          or DSA.",
                     );
                     ui.checkbox(
+                        &mut self.profile.forward_x11,
+                        "Forward X11 (X programs there show on this display)",
+                    )
+                    .on_hover_text(
+                        "Like ssh -Y: X programs started on this host open windows here, and can \
+                         see and type into other windows of this display. Needs a local X server \
+                         (DISPLAY) and X11Forwarding on the server.",
+                    );
+                    ui.checkbox(
                         &mut self.profile.forward_agent,
                         "Forward the SSH agent (asks before every signature)",
                     )

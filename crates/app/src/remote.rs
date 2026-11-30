@@ -424,6 +424,8 @@ struct State {
     /// Agent forwarding, once a terminal asked for it: what answers the
     /// server's agent channels. Without it they close at once.
     forwarding: Mutex<Option<Arc<crate::agent_fwd::Forwarding>>>,
+    /// X11 forwarding, once a terminal asked for it.
+    x11: Mutex<Option<Arc<crate::x11::X11Forwarding>>>,
     /// While keyboard-interactive runs: who answers.
     kbd: Mutex<Option<Arc<dyn KbdInteractivePrompter>>>,
     forwards: Mutex<HashMap<u32, mpsc::UnboundedSender<Forwarded>>>,
@@ -649,6 +651,12 @@ async fn dispatch(mux: Mux, state: Arc<State>, mut inbound: mpsc::UnboundedRecei
                     tokio::spawn(crate::agent_fwd::serve(stream.into_io(), f));
                 }
             }
+            Message::X11Channel { .. } => {
+                let x = lock(&st.x11).clone();
+                if let (Some(x), Some(stream)) = (x, stream) {
+                    tokio::spawn(crate::x11::serve(stream.into_io(), x));
+                }
+            }
             Message::Incoming { fwd, .. } => {
                 let tx = lock(&st.forwards).get(&fwd).cloned();
                 if let (Some(tx), Some(stream)) = (tx, stream) {
@@ -818,6 +826,7 @@ impl Remote {
             approved: Mutex::new(Vec::new()),
             agent: Mutex::new(None),
             forwarding: Mutex::new(None),
+            x11: Mutex::new(None),
             kbd: Mutex::new(None),
             forwards: Mutex::new(HashMap::new()),
             ended: Mutex::new(None),
@@ -975,9 +984,29 @@ impl Remote {
             .clone()
     }
 
+    /// The X11 forwarding of this connection, made by the first terminal
+    /// that forwards X11 (with `make`); later ones share it (and its
+    /// made-up cookie, as sshd keeps one display per connection).
+    ///
+    /// # Errors
+    /// What `make` returns.
+    pub fn x11_forwarding(
+        &self,
+        make: impl FnOnce() -> std::result::Result<crate::x11::X11Forwarding, crate::x11::X11Error>,
+    ) -> std::result::Result<Arc<crate::x11::X11Forwarding>, crate::x11::X11Error> {
+        let mut g = lock(&self.state.x11);
+        if let Some(x) = g.as_ref() {
+            return Ok(x.clone());
+        }
+        let x = Arc::new(make()?);
+        *g = Some(x.clone());
+        Ok(x)
+    }
+
     /// A shell (or `command`) with a terminal, asking the server to forward
-    /// the agent when `agent` is set. Set up [`Remote::agent_forwarding`]
-    /// first: the server's agent channels are refused without it.
+    /// the agent when `agent` is set, and X11 with `x11`. Set up
+    /// [`Remote::agent_forwarding`] and [`Remote::x11_forwarding`] first:
+    /// the server's channels are refused without them.
     ///
     /// # Errors
     /// The server refused, or the worker failed.
@@ -986,8 +1015,14 @@ impl Remote {
         command: Option<&str>,
         p: &PtyRequest,
         agent: bool,
+        x11: Option<&crate::x11::X11Forwarding>,
     ) -> Result<Channel> {
-        self.open(command.map(str::to_owned), Some(p), agent).await
+        let x11 = x11.map(|x| {
+            let (cookie, screen) = x.request();
+            feroshell_ipc::X11Auth { cookie, screen }
+        });
+        self.open_full(command.map(str::to_owned), Some(p), agent, x11)
+            .await
     }
 
     /// A command, with a terminal if `p` is given.
@@ -1004,6 +1039,16 @@ impl Remote {
         p: Option<&PtyRequest>,
         agent: bool,
     ) -> Result<Channel> {
+        self.open_full(command, p, agent, None).await
+    }
+
+    async fn open_full(
+        &self,
+        command: Option<String>,
+        p: Option<&PtyRequest>,
+        agent: bool,
+        x11: Option<feroshell_ipc::X11Auth>,
+    ) -> Result<Channel> {
         let stream = self.mux.open_stream();
         let chan = stream.id();
         let pty = p.map(pty);
@@ -1015,6 +1060,7 @@ impl Remote {
                 command,
                 pty,
                 agent,
+                x11,
             })
             .await
             .map_err(|e| gone(&e))?;

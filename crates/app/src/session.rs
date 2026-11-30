@@ -1385,13 +1385,26 @@ async fn run(
         let asker: Arc<dyn crate::agent_fwd::Asker> = shared.clone();
         f.add_asker(&asker);
     }
-    let channel = match (&tmux_profile, &start) {
-        (Some(command), _) | (None, Some(command)) => {
-            session.open_with_agent(Some(command), &pty, agent).await
+    let x11 = if cfg.profile.forward_x11 {
+        let s = shared.clone();
+        match session
+            .x11_forwarding(|| crate::x11::X11Forwarding::from_env(Box::new(move |m| s.notice(m))))
+        {
+            Ok(x) => Some(x),
+            Err(e) => {
+                // The shell still starts, without X11.
+                shared.notice(e.to_string());
+                None
+            }
         }
-        (None, None) => session.open_with_agent(None, &pty, agent).await,
-    }
-    .map_err(other)?;
+    } else {
+        None
+    };
+    let command = tmux_profile.as_deref().or(start.as_deref());
+    let channel = session
+        .open_with_agent(command, &pty, agent, x11.as_deref())
+        .await
+        .map_err(other)?;
     let summary = {
         let n = session.negotiated();
         let sandbox = match session.sandbox() {
