@@ -45,6 +45,10 @@ pub(crate) fn samples() -> Vec<Message> {
                 pixel_height: 0,
             }),
             agent: true,
+            x11: Some(X11Auth {
+                cookie: vec![7; 16],
+                screen: 0,
+            }),
         },
         Message::OpenShell {
             req: 6,
@@ -52,6 +56,7 @@ pub(crate) fn samples() -> Vec<Message> {
             command: Some("tmux -CC new".into()),
             pty: None,
             agent: false,
+            x11: None,
         },
         Message::OpenTunnel {
             req: 9,

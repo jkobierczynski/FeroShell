@@ -341,6 +341,7 @@ async fn agent_shell_tunnel(
             command: Some("echo sandboxed-$((6*7))".into()),
             pty: None,
             agent: false,
+            x11: None,
         })
         .await
         .unwrap();
@@ -392,6 +393,7 @@ async fn agent_shell_tunnel(
             command: Some("ssh-add -l; echo rc=$?".into()),
             pty: None,
             agent: true,
+            x11: None,
         })
         .await
     });
