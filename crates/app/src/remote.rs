@@ -397,7 +397,14 @@ pub enum Transport {
     Tcp,
     /// A tunnel through the previous hop.
     Via(Arc<Remote>),
+    /// A connection already made (through a proxy), with any server bytes
+    /// that came with the proxy's reply; taken once.
+    Ready(ReadyStream),
 }
+
+/// A connection made through a proxy and the server bytes that came with
+/// the proxy's reply, handed to the worker once.
+pub type ReadyStream = Arc<Mutex<Option<(tokio::net::TcpStream, Vec<u8>)>>>;
 
 // ------------------------------------------------------------------ state
 
@@ -666,6 +673,8 @@ async fn open_transport(mux: &Mux, st: &State, req: u32, host: &str, port: u16, 
     } else {
         None
     };
+    // Server bytes that came with a proxy's reply, for the worker first.
+    let mut rest = Vec::new();
     let conn: std::result::Result<Box<dyn AsyncStream>, ErrorInfo> = match transport {
         None => Err(ErrorInfo::Other("transport refused".into())),
         Some(Transport::Tcp) => TcpConnector
@@ -678,11 +687,21 @@ async fn open_transport(mux: &Mux, st: &State, req: u32, host: &str, port: u16, 
             .await
             .map(|s| Box::new(s) as Box<dyn AsyncStream>)
             .map_err(error_info),
+        Some(Transport::Ready(ready)) => match lock(&ready).take() {
+            Some((s, early)) => {
+                rest = early;
+                Ok(Box::new(s) as Box<dyn AsyncStream>)
+            }
+            None => Err(ErrorInfo::Other("transport refused".into())),
+        },
     };
     match conn {
         Ok(mut c) => {
             if mux.reply(req, Reply::Done).is_ok() {
                 let mut io = stream.into_io();
+                if !rest.is_empty() && io.write_all(&rest).await.is_err() {
+                    return;
+                }
                 let _ = tokio::io::copy_bidirectional(&mut io, &mut c).await;
             }
         }
@@ -766,7 +785,7 @@ impl Remote {
         }
         let via = match &transport {
             Transport::Via(v) => Some(v.clone()),
-            Transport::Tcp => None,
+            Transport::Tcp | Transport::Ready(_) => None,
         };
         let all = std::fs::read(known_hosts).unwrap_or_default();
         let served = known_hosts_for(&all, &options.host, options.port);

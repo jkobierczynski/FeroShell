@@ -68,7 +68,8 @@ transfers, forwards) and gets nothing it does not need:
   request for that connection's user with the chosen key (or passes such a
   request on to your SSH agent) and refuses anything else.
 - **No network of its own.** The window opens the connection to the
-  server (or the tunnel through the jump host) and hands it over.
+  server (or the tunnel through the jump host, or the connection through
+  the proxy) and hands it over.
 - **No files.** `known_hosts` lines for that server come from the window,
   and a newly accepted host key is written by the window, only for that
   server and only with the fingerprint you accepted. Downloads and uploads
@@ -747,12 +748,13 @@ Used: `Host`, `Match` (`all`, `host`, `originalhost`, `user`, `localuser`,
 `tagged`, `canonical`, `final`), `Include`, `HostName` (with `%h`),
 `User`, `Port`, the first `IdentityFile` (otherwise the SSH agent),
 `ServerAliveInterval`, `ProxyJump` (each jump host is looked up in the
-config too), `LocalForward`, `RemoteForward`, `DynamicForward`,
+config too), `ProxyCommand` when it only runs a proxy tool (see
+[Proxies](#proxies)), `LocalForward`, `RemoteForward`, `DynamicForward`,
 `GatewayPorts` and `ClearAllForwardings`. `Match exec` never matches, so
 reading the config runs nothing.
 
-Not supported yet: `ProxyCommand` (such hosts are marked and do not
-connect, rather than connecting around the proxy), and keywords such as
+Not supported yet: any other `ProxyCommand` (such hosts are marked and do
+not connect, rather than connecting around the proxy), and keywords such as
 `RemoteCommand`, `ForwardAgent`, `CertificateFile` or
 `StrictHostKeyChecking`; hovering a host lists the ones it sets that
 FeroShell does not use. Host keys are always checked against
@@ -776,6 +778,44 @@ they are about. The session list shows the route (`via bastion`).
 The jump hosts must allow TCP forwarding (OpenSSH: `AllowTcpForwarding`, on by
 default). Up to 8 jump hosts can be chained; a route that visits the same host
 twice is refused.
+
+## Proxies
+
+To reach a server through a SOCKS 5 or HTTP proxy, edit the saved session
+and fill in Advanced › Proxy:
+
+- `socks5://[user@]host[:port]` (port 1080 if left out). The proxy looks the
+  server's name up, so names only the proxy's network knows work.
+  `socks5h://` and `socks://` mean the same.
+- `http://[user@]host[:port]` (port 8080 if left out): HTTP `CONNECT`, with
+  Basic login when a user is given. Not `https://` to the proxy itself.
+
+A URL never holds a password, and one with `user:password@` is refused. With a
+user name, the proxy's password is asked for at the first connection through
+that proxy and kept in memory until FeroShell closes, so other tabs and
+reconnects do not ask again; it is never written anywhere. A refused password
+is asked again. The proxy only sees encrypted SSH; the server's host key is
+checked as always, under the server's own name.
+
+A session has a proxy or jump hosts, not both. To reach jump hosts through a
+proxy, give the proxy to the first jump host's saved session; a proxy on a
+later jump host is refused, as it would not be used.
+
+From `~/.ssh/config`, a `ProxyCommand` that only runs a proxy tool is read
+as such a proxy, and no program runs (so it also works where the tool is not
+installed):
+
+```
+ProxyCommand nc -X 5 -x proxy:1080 %h %p          # SOCKS 5 (also without -X)
+ProxyCommand nc -X connect -x proxy:3128 %h %p    # HTTP
+ProxyCommand ncat --proxy proxy:3128 --proxy-type http %h %p
+ProxyCommand connect -S proxy:1080 %h %p          # -H for HTTP
+```
+
+`nc -P user` and `connect -S user@proxy:1080` give the proxy user. Without a
+port, `nc` and `ncat` use 1080 for SOCKS and 3128 for HTTP. Any other
+`ProxyCommand` (one that runs a shell, another tool, or uses tokens such as
+`%r`) is still not supported. SOCKS 4 is not supported.
 
 ## Port forwarding
 

@@ -316,6 +316,13 @@ pub enum Prompt {
     },
     /// Keyboard-interactive challenge (text already sanitised by fero-core).
     KeyboardInteractive(KbdRequest),
+    /// The password of a proxy's user (kept in memory, never stored).
+    ProxyPassword {
+        /// The proxy, as its URL.
+        proxy: String,
+        /// The proxy refused the previous one.
+        retry: bool,
+    },
 }
 
 /// The user's answer to a [`Prompt`].
@@ -1735,7 +1742,10 @@ async fn connect_one(
     // Each connection (each hop) runs in its own worker process; a hop
     // after the first gets its transport through the one before.
     let (transport, via_name) = match via {
-        None => (Transport::Tcp, None),
+        None => match &profile.proxy {
+            None => (Transport::Tcp, None),
+            Some(server) => (through_proxy(profile, server, shared).await?, None),
+        },
         Some((via, name)) => (Transport::Via(via), Some(name)),
     };
     let connected = Session::connect(&options, transport, &cfg.known_hosts, policy).await;
@@ -1839,6 +1849,82 @@ async fn authenticate(
         msg.push_str(&format!("; the server accepts: {}", offered.join(", ")));
     }
     Err(Failure::Other(msg))
+}
+
+/// Proxy passwords typed this run, by proxy URL: asked once, kept in
+/// memory (zeroed when dropped), never written anywhere.
+static PROXY_PASSWORDS: std::sync::LazyLock<Mutex<HashMap<String, Zeroizing<String>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+/// A connection to `profile`'s host through `server`, with the proxy's
+/// handshake done here (outside the worker), so a refused password can
+/// be asked again.
+async fn through_proxy(
+    profile: &Profile,
+    server: &fero_core::proxy::ProxyServer,
+    shared: &Arc<Shared>,
+) -> Result<Transport, Failure> {
+    use fero_core::proxy::{ProxyError, handshake};
+    let url = server.to_string();
+    let mut retry = false;
+    for _ in 0..ATTEMPTS {
+        let password = match &server.user {
+            None => None,
+            Some(_) => {
+                let saved = (!retry)
+                    .then(|| lock(&PROXY_PASSWORDS).get(&url).cloned())
+                    .flatten();
+                match saved {
+                    Some(p) => Some(p),
+                    None => {
+                        let answer = shared
+                            .ask(Prompt::ProxyPassword {
+                                proxy: url.clone(),
+                                retry,
+                            })
+                            .await;
+                        let Answer::Secret { value, .. } = answer else {
+                            return Err(cancelled());
+                        };
+                        Some(value)
+                    }
+                }
+            }
+        };
+        let client = server
+            .client(
+                &profile.host,
+                profile.port,
+                password.as_deref().map(String::as_str),
+            )
+            .ok_or_else(|| Failure::Other(format!("{} cannot be sent to a proxy", profile.host)))?;
+        let mut tcp = tokio::net::TcpStream::connect((server.host.as_str(), server.port))
+            .await
+            .map_err(|e| Failure::Unreachable(format!("proxy {url}: {e}")))?;
+        let _ = tcp.set_nodelay(true);
+        match handshake(&mut tcp, client).await {
+            Ok(rest) => {
+                if let Some(p) = password {
+                    lock(&PROXY_PASSWORDS).insert(url, p);
+                }
+                return Ok(Transport::Ready(Arc::new(Mutex::new(Some((tcp, rest))))));
+            }
+            Err(ProxyError::Auth(m)) if server.user.is_some() => {
+                lock(&PROXY_PASSWORDS).remove(&url);
+                retry = true;
+                shared.notice(fero_core::sanitize::single_line(&m));
+            }
+            Err(ProxyError::Auth(m)) => {
+                return Err(Failure::Other(format!(
+                    "{m} Add the user name to the session's proxy (socks5://user@...)."
+                )));
+            }
+            Err(e) => return Err(Failure::Unreachable(format!("proxy {url}: {e}"))),
+        }
+    }
+    Err(Failure::Other(format!(
+        "the proxy {url} refused the password"
+    )))
 }
 
 async fn password(
