@@ -42,6 +42,7 @@ mod shell;
 mod sidepane;
 mod splits;
 mod ssh_hosts;
+mod stats;
 mod testpattern;
 mod theme;
 mod tmux_ui;

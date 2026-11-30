@@ -456,6 +456,7 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
   pin; Settings leaves the rail (it is a menu in FeroSSH). Key bindings
   as a table (Action · Shortcut · Default; Change, Add key, No shortcut,
   Reset). M
+- **L6+L7 done (branch `hermes/look-status-font`, stacked on `hermes/look-tools`):** `stats.rs`: FeroSSH's sampler and command (`worker/src/stats.rs`) and the bar's wording (`statusbar.rs`), ported with their tests; the sampling command runs on an exec channel of the focused terminal's own connection (`SessionHandle::open_exec`, no fero-core change), one at a time, closed when the focus moves or the bar is turned off; Settings › Server status bar (off by default, as FeroSSH). Figures are parsed in the app (FeroShell's worker relays channel data; the parser caps lines and checks every number). `fonts.rs`: the system UI font through fontique's `system-ui` (Segoe UI, the macOS system font, fontconfig's `system-ui`), never bundled, egui's font behind it; text 12 pt, headings 16 pt. Headings are not semi-bold as FeroSSH's: only the regular face is loaded.
 - **L6 Server status bar** at the bottom: host, CPU, memory, disk,
   network rates (read over an exec channel), Settings › Server status
   bar. M

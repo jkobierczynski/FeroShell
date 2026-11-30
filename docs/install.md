@@ -242,6 +242,12 @@ as in FeroSSH, the Connection manager (saved sessions), the Session manager
 top, the command palette and the pin at the bottom. Settings is a menu, as
 in FeroSSH (Settings › All settings… opens the settings page).
 
+The menus, dialogs and tools use the system's UI font, as FeroSSH does:
+Segoe UI on Windows, the system font on macOS, and whatever fontconfig
+calls `system-ui` on Linux (often DejaVu Sans or Cantarell). It is read
+from the system, never bundled. Where the system has none, egui's own
+font is used. Text is 12 points and headings 16, FeroSSH's sizes.
+
 Every tool looks like FeroSSH's: a heading with a count at the right, a
 search line, the list as a table with column titles, and the buttons
 along the bottom (the Connection manager: *Connect*, *New…*, *Edit…*,
@@ -774,6 +780,29 @@ warns when a forward is reachable from other machines. Remote forwards
 listen on the server's localhost; anything else is up to the server's
 `GatewayPorts` setting. The server must allow forwarding
 (`AllowTcpForwarding`, on by default in OpenSSH).
+
+## Server status bar
+
+Settings › Server status bar (off by default, as in FeroSSH) puts one row
+under the terminals with the load of the server the focused terminal is
+logged in to:
+
+```text
+ web01   CPU 12%   Memory 3.1 / 7.8 GB   Disk 41% of 40 GB   ↓ 1.2 MB/s  ↑ 8.0 KB/s
+```
+
+CPU, memory or disk at 90% or more shows in amber. The figures come from
+a read-only command FeroShell runs on a second channel of the terminal's
+own connection (no second login), every 2 seconds: it reads `/proc` and
+`df -kP /`. Only that one channel is open at a time; it moves when the
+focus moves to another terminal and closes when the bar is turned off.
+
+Limits:
+- Linux servers show everything. macOS and the BSDs have no `/proc`, so
+  only the disk shows.
+- A server without `sh` (Windows, a restricted shell) or one that refuses
+  a second channel shows *This server does not report its load*.
+- Recordings being played back show *No server statistics for this pane*.
 
 ## tmux
 
