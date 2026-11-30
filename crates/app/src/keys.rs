@@ -149,7 +149,7 @@ impl Command {
             Command::Reconnect => ("reconnect", "Reconnect", "Session"),
             Command::RenameTerminal => ("rename", "Rename terminal…", "Session"),
             Command::HideTerminal => ("hide", "Hide terminal", "Session"),
-            Command::Sessions => ("sessions", "Open sessions…", "Session"),
+            Command::Sessions => ("sessions", "Session manager", "Session"),
             Command::Close => ("close", "Close pane or tab", "Session"),
             Command::ToggleLog => ("toggle-log", "Start or stop logging", "Session"),
             Command::ToggleRecording => (

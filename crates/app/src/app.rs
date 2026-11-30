@@ -471,11 +471,8 @@ pub struct App {
     modal: Option<Modal>,
     /// Terminals hidden from view (Session › Hide terminal), still running.
     hidden: Vec<Tab>,
-    /// Session › Open sessions is open.
-    sessions_open: bool,
-    /// Rename terminal: its id, the name being typed, and whether the
-    /// dialog has just opened (then the name is selected).
-    rename: Option<(u64, String, bool)>,
+    /// The session manager tool's state.
+    session_mgr: crate::sessions::Manager,
     toasts: Vec<Toast>,
     font_family: String,
     window_title: String,
@@ -580,8 +577,7 @@ impl App {
             quick: None,
             modal: None,
             hidden: Vec::new(),
-            sessions_open: false,
-            rename: None,
+            session_mgr: crate::sessions::Manager::default(),
             toasts: Vec::new(),
             font_family,
             window_title: String::new(),
@@ -1239,7 +1235,7 @@ impl App {
         self.focus(id);
     }
 
-    /// The rows of Session › Open sessions.
+    /// The rows of the session manager.
     fn session_rows(&self) -> Vec<crate::sessions::Row> {
         use crate::sessions::{Health, Place, Row};
         let mut order: Vec<u64> = Vec::new();
@@ -1290,6 +1286,13 @@ impl App {
                 id: t.id,
                 title: t.title(),
                 named: t.name.is_some(),
+                kind: if t.playback.is_some() {
+                    "recording"
+                } else if t.session.tmux().is_some() {
+                    "tmux"
+                } else {
+                    "SSH"
+                },
                 destination: if t.playback.is_some() {
                     "played back".to_owned()
                 } else {
@@ -1901,9 +1904,9 @@ impl App {
                 act(
                     ui,
                     &if self.hidden.is_empty() {
-                        "Open sessions…".to_owned()
+                        "Session manager".to_owned()
                     } else {
-                        format!("Open sessions… ({} hidden)", self.hidden.len())
+                        format!("Session manager ({} hidden)", self.hidden.len())
                     },
                     k(Command::Sessions),
                     true,
@@ -3334,80 +3337,6 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if self.sessions_open {
-            let rows = self.session_rows();
-            let mut open = true;
-            let pick = crate::sessions::show(ctx, &mut open, &rows);
-            self.sessions_open = open;
-            match pick {
-                Some(crate::sessions::Pick::Go(id)) => {
-                    // Gone to: out of the way.
-                    self.sessions_open = false;
-                    self.actions.push(Action::Show(id));
-                }
-                Some(crate::sessions::Pick::Rename(id)) => self.actions.push(Action::Rename(id)),
-                Some(crate::sessions::Pick::Hide(id)) => self.actions.push(Action::Hide(id)),
-                Some(crate::sessions::Pick::Close(id)) => {
-                    // A hidden one comes back first, so it is clear what
-                    // is being closed (and the usual question is asked).
-                    self.actions.push(Action::Show(id));
-                    self.actions.push(Action::ClosePane(id));
-                }
-                None => {}
-            }
-        }
-        if let Some((id, name, first)) = &mut self.rename {
-            let id = *id;
-            let opening = std::mem::take(first);
-            let mut done = None;
-            let modal = egui::Modal::new(egui::Id::unique("rename")).show(ctx, |ui| {
-                ui.set_width(360.0);
-                ui.heading("Rename terminal");
-                ui.weak("Shown in the tab and the session list. Empty: the name the server or the saved session gives.");
-                let out = egui::TextEdit::singleline(name)
-                    .desired_width(f32::INFINITY)
-                    .show(ui);
-                let r = &out.response;
-                if opening {
-                    // Focused with the old name selected: typing replaces it.
-                    r.request_focus();
-                    let mut state = out.state.clone();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(name.chars().count()),
-                    )));
-                    state.store(ui.ctx(), r.id);
-                }
-                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Rename").clicked() || enter {
-                        done = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        done = Some(false);
-                    }
-                });
-            });
-            if modal.should_close() && done.is_none() {
-                done = Some(false);
-            }
-            match done {
-                Some(true) => {
-                    let n: String = name
-                        .trim()
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(80)
-                        .collect();
-                    self.actions
-                        .push(Action::SetName(id, (!n.is_empty()).then_some(n)));
-                    self.rename = None;
-                }
-                Some(false) => self.rename = None,
-                None => {}
-            }
-        }
         if let Some(p) = &mut self.palette {
             match p.show(ctx, &self.settings.settings.palette_recent) {
                 Some(Some(target)) => {
@@ -3744,7 +3673,9 @@ impl App {
                 Action::Rename(id) => {
                     if let Some(t) = self.any_tab(id) {
                         let now = t.name.clone().unwrap_or_else(|| t.title());
-                        self.rename = Some((id, now, true));
+                        self.session_mgr.rename(id, &now);
+                        self.side_pane.page = Page::Live;
+                        self.side_pane_open = true;
                     }
                 }
                 Action::SetName(id, name) => {
@@ -3757,14 +3688,22 @@ impl App {
                         self.hidden.push(tab);
                         if self.hidden.len() == 1 {
                             self.toast(
-                                "Hidden, still running: Session › Open sessions (or the \
+                                "Hidden, still running: the session manager (or the \
                                  \"hidden\" button in the tab bar) shows it again",
                             );
                         }
                     }
                 }
                 Action::Show(id) => self.show_terminal(id),
-                Action::ShowSessions => self.sessions_open = true,
+                Action::ShowSessions => {
+                    // Opening it: on the terminal in use.
+                    if !(self.side_pane_open && self.side_pane.page == Page::Live) {
+                        let active = self.tabs.get(self.active).map(|t| t.id);
+                        self.session_mgr.select(active);
+                    }
+                    self.side_pane.page = Page::Live;
+                    self.side_pane_open = true;
+                }
                 Action::ConnectSplit(p) => {
                     self.split(ctx, p, Dir::Right, None);
                 }
@@ -4418,6 +4357,11 @@ impl eframe::App for App {
                 log_folder: &log_folder,
                 custom_themes: &custom_themes,
             };
+            let session_rows = if self.side_pane.page == Page::Live {
+                self.session_rows()
+            } else {
+                Vec::new()
+            };
             let r = egui::Panel::left("side")
                 .resizable(true)
                 .default_size(self.settings.settings.side_pane_width)
@@ -4430,6 +4374,23 @@ impl eframe::App for App {
                         &mut self.settings.settings,
                         &files,
                     );
+                    if self.side_pane.page == Page::Live
+                        && let Some(pick) = self.session_mgr.show(ui, &session_rows)
+                    {
+                        use crate::sessions::Pick;
+                        match pick {
+                            Pick::Show(id) => self.actions.push(Action::Show(id)),
+                            Pick::Name(id, name) => self.actions.push(Action::SetName(id, name)),
+                            Pick::Hide(id) => self.actions.push(Action::Hide(id)),
+                            Pick::Close(id) => {
+                                // A hidden one comes back first, so it is
+                                // clear what is being closed (and the usual
+                                // question is asked).
+                                self.actions.push(Action::Show(id));
+                                self.actions.push(Action::ClosePane(id));
+                            }
+                        }
+                    }
                     if self.side_pane.page == Page::Files {
                         let tab = self.tabs.get(self.active).map(|t| ActiveTab {
                             id: t.id,

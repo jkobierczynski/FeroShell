@@ -218,8 +218,9 @@ split-right = []        # no key
 ## Tools rail
 
 A strip of icons along the window's left edge opens the side pane's tools:
-Sessions, Files (SFTP) and Port forwards from the top, Settings and the pin
-at the bottom. Hover an icon for its name and shortcut; a click opens that
+as in FeroSSH, the Connection manager (saved sessions), the Session manager
+(what is open now), File transfer (SFTP), Port forwards and Logs from the
+top, Settings and the pin at the bottom. Hover an icon for its name and shortcut; a click opens that
 tool, and a click on the open tool's icon closes it again. With the pin
 off (Settings › Keep tools open), an opened tool is a peek: a click in a
 terminal or connecting somewhere closes it again. Settings › Tools rail
@@ -498,25 +499,31 @@ can rewrite a log, its chain and the index together. Copy
 
 ## Split panes and broadcast input
 
-### Naming, hiding and the session list
+### Session manager: naming, hiding, finding
 
-- **Session › Rename terminal…** (also *Rename…* in the terminal's and
-  the tab's right-click menu) gives a terminal a name of your own. It is
-  shown in the tab and in the session list instead of the title the
-  server sets; clear the name to get that back. Names are not kept after
+- **The Session manager** (the terminal-window icon, second on the tools
+  rail; Session › Session manager, Ctrl+Shift+S, ⇧⌘S on macOS, or the
+  *N hidden* button in the tab bar) lists every terminal open now, shown
+  or hidden: its name, kind (SSH, tmux, recording), where it is (tab
+  number, panes, hidden), its state (connected, logging in, dropped,
+  ended…) and what runs in it (shared connection, port forwards,
+  logging, recording, tmux). *Search sessions* filters as you type; in
+  the search line ↑/↓ move, Enter shows the selected one and F2 renames
+  it. A double-click or *Show* shows it; *Rename*, *Hide* and *Close* act
+  on the selected one (also in its right-click menu).
+- **Rename** (Session › Rename terminal…, *Rename…* in the terminal's
+  and the tab's right-click menu) edits the name in place, in the
+  session manager's list: Enter keeps it, Escape cancels. The name is
+  shown in the tab instead of the title the server sets; clear it to get
+  that back. Names are not kept after
   the terminal closes (workspaces, coming next, will keep them).
 - **Session › Hide terminal** (Ctrl+Shift+H, ⇧⌘H on macOS; *Hide* in the
   right-click menus) takes a terminal out of view; it keeps running,
   output and all. In a split, the other panes take its room; hiding a
   tab's only terminal (or *Hide* on the tab) hides the tab. The tab bar
   then shows *N hidden*.
-- **Session › Open sessions…** (Ctrl+Shift+S, ⇧⌘S on macOS, or the *N
-  hidden* button) lists every terminal, shown or hidden: its name and
-  destination, where it is (tab number, split, hidden), its state
-  (connected, logging in, dropped, ended…) and what runs in it (shared
-  connection, port forwards, logging, recording, tmux). *Go to* or a
-  double-click shows it; a hidden terminal comes back beside the panes it
-  was hidden from, or in a tab of its own if that tab is gone.
+- Showing a hidden terminal puts it back beside the panes it was hidden
+  from, or in a tab of its own if that tab is gone.
 - A hidden terminal is not reconnected automatically after a drop; show
   it and use Reconnect. Quitting counts hidden terminals among those
   still connected.
