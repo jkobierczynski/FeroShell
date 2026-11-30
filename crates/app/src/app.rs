@@ -142,6 +142,7 @@ struct MenuTicks {
     highlight: bool,
     share: bool,
     reopen_layout: bool,
+    window_colours: crate::ui_colours::WindowColours,
 }
 
 /// Amber: a dropped connection, maybe coming back.
@@ -246,11 +247,9 @@ fn theme_menu(
                 }
                 item(ui, "Open themes folder", true, Action::OpenThemesFolder);
                 for (file, why) in problems {
-                    ui.label(
-                        RichText::new(format!("{file}: {why}"))
-                            .small()
-                            .color(Color32::from_rgb(0xe0, 0x90, 0x60)),
-                    );
+                    ui.label(RichText::new(format!("{file}: {why}")).small().color(
+                        crate::ui_colours::on(ui, Color32::from_rgb(0xe0, 0x90, 0x60)),
+                    ));
                 }
             });
         }
@@ -267,29 +266,18 @@ const TAB_MIN_WIDTH: f32 = 110.0;
 const TAB_MAX_WIDTH: f32 = 260.0;
 const TAB_FIT_WIDTH: f32 = 90.0;
 
-/// The frame of one tab in the tab row: the active one filled with the
-/// selection colour and joined to the line under the row, the others
-/// darker with an outline.
-fn tab_frame(ui: &egui::Ui, active: bool) -> egui::Frame {
-    let v = ui.visuals();
-    let (fill, stroke) = if active {
-        (
-            v.selection.bg_fill,
-            egui::Stroke::new(1.0, v.selection.bg_fill),
-        )
+/// The frame of one tab in the tab strip, as FeroSSH's: flat cells, the
+/// selected one in the window colour (the pane's background when the
+/// window follows the terminal theme), the others on the strip.
+fn tab_frame(palette: &crate::ui_colours::Palette, active: bool) -> egui::Frame {
+    let fill = if active {
+        palette.active
     } else {
-        (v.faint_bg_color, v.widgets.noninteractive.bg_stroke)
+        palette.strip
     };
     egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
+        .fill(crate::ui_colours::c32(fill))
         .inner_margin(egui::Margin::symmetric(12, 6))
-        .corner_radius(egui::CornerRadius {
-            nw: 6,
-            ne: 6,
-            sw: 0,
-            se: 0,
-        })
 }
 
 /// Codes of a pane's context menu entries (see `App::pane_menu`).
@@ -507,6 +495,8 @@ pub struct App {
     pending_workspace: Option<crate::workspace::Workspace>,
     /// What the command line asked for, run from the second frame on.
     startup_actions: Vec<Action>,
+    /// The window colours applied to egui now (set again when they change).
+    ui_colours: Option<crate::ui_colours::UiColours>,
     toasts: Vec<Toast>,
     font_family: String,
     window_title: String,
@@ -576,7 +566,6 @@ impl App {
     /// If the tokio runtime cannot be created.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("feroshell-ssh")
@@ -615,6 +604,7 @@ impl App {
             save_workspace: None,
             pending_workspace: None,
             startup_actions: Vec::new(),
+            ui_colours: None,
             toasts: Vec::new(),
             font_family,
             window_title: String::new(),
@@ -1224,6 +1214,31 @@ impl App {
     fn focus(&mut self, id: u64) {
         if let Some(i) = self.tab_index(id) {
             self.active = i;
+        }
+    }
+
+    /// The window colours now: from Settings › Window colours and the
+    /// focused pane's theme.
+    fn window_colours(&self, ctx: &egui::Context) -> crate::ui_colours::UiColours {
+        let theme = self.theme_of(self.active);
+        let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
+        crate::ui_colours::resolve(self.settings.settings.window_colours, &theme, system_dark)
+    }
+
+    /// The tab strip's and rail's colours.
+    fn palette(&self) -> crate::ui_colours::Palette {
+        self.ui_colours.map_or_else(
+            || crate::ui_colours::resolve(Default::default(), &Default::default(), false).strip,
+            |c| c.strip,
+        )
+    }
+
+    /// Paint egui with the window colours, when they changed.
+    fn apply_window_colours(&mut self, ctx: &egui::Context) {
+        let c = self.window_colours(ctx);
+        if self.ui_colours != Some(c) {
+            ctx.set_visuals(crate::ui_colours::visuals(&c));
+            self.ui_colours = Some(c);
         }
     }
 
@@ -2167,6 +2182,7 @@ impl App {
             highlight: st.highlight,
             share: st.share_connections,
             reopen_layout: st.reopen_last_layout,
+            window_colours: st.window_colours,
         };
         let workspaces = crate::workspace::list(&self.workspaces_dir());
         let tab_count = self.tab_groups().len();
@@ -2317,6 +2333,18 @@ impl App {
                             &mut theme_action,
                         );
                     });
+                });
+                ui.menu_button("Window colours (menus, tools)", |ui| {
+                    for mode in crate::ui_colours::WindowColours::ALL {
+                        if mode.starts_group() {
+                            ui.separator();
+                        }
+                        let on = ticks.window_colours == mode;
+                        if ui.add(egui::Button::selectable(on, mode.label())).clicked() {
+                            ticks.window_colours = mode;
+                            ui.close();
+                        }
+                    }
                 });
                 ui.separator();
                 act(
@@ -2769,8 +2797,12 @@ impl App {
                     if let Some(path) = rec {
                         let r = ui
                             .add(
-                                egui::Label::new(RichText::new("● REC").small().color(REC))
-                                    .sense(egui::Sense::click()),
+                                egui::Label::new(
+                                    RichText::new("● REC")
+                                        .small()
+                                        .color(crate::ui_colours::on(ui, REC)),
+                                )
+                                .sense(egui::Sense::click()),
                             )
                             .on_hover_text(format!(
                                 "Recording to {}\nClick to stop",
@@ -2783,8 +2815,12 @@ impl App {
                     if let Some(path) = log {
                         let r = ui
                             .add(
-                                egui::Label::new(RichText::new("● LOG").small().color(REC))
-                                    .sense(egui::Sense::click()),
+                                egui::Label::new(
+                                    RichText::new("● LOG")
+                                        .small()
+                                        .color(crate::ui_colours::on(ui, REC)),
+                                )
+                                .sense(egui::Sense::click()),
                             )
                             .on_hover_text(format!("Logging to {}\nClick to stop", path.display()));
                         if r.clicked() {
@@ -2813,6 +2849,7 @@ impl App {
         st.highlight = ticks.highlight;
         st.share_connections = ticks.share;
         st.reopen_last_layout = ticks.reopen_layout;
+        st.window_colours = ticks.window_colours;
         if log_click && let Some(t) = self.active_tab() {
             self.actions.push(Action::ToggleLog(t.id));
         }
@@ -2829,6 +2866,11 @@ impl App {
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let palette = self.palette();
+        let (text_c, dim_c) = (
+            crate::ui_colours::c32(palette.text),
+            crate::ui_colours::c32(palette.dim),
+        );
         let active_group = self.tabs.get(self.active).map(|t| t.group);
         let mut shown = HashSet::new();
         let all_tabs = self.other_tabs(u64::MAX);
@@ -2843,7 +2885,7 @@ impl App {
             .map(|t| t.group)
             .collect::<HashSet<_>>()
             .len();
-        let spacing = 4.0;
+        let spacing = 0.0;
         #[allow(clippy::cast_precision_loss)]
         let share =
             (ui.available_width() - TAB_HEIGHT - 2.0 * spacing) / groups.max(1) as f32 - spacing;
@@ -2886,7 +2928,8 @@ impl App {
                 };
                 let selected = active_group == Some(t.group);
                 let main_shown = selected && (!t.tmux.active || t.tmux.window.is_none());
-                let entry = tab_frame(ui, main_shown).show(ui, |ui| {
+                let entry = tab_frame(&palette, main_shown).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     // The frame's margins and outline are outside this.
                     let inner = tab_width - 26.0;
                     ui.set_min_width(inner.min(TAB_MIN_WIDTH));
@@ -2894,16 +2937,27 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("●").color(dot));
                         if logged {
-                            ui.label(RichText::new("LOG").small().color(REC));
+                            ui.label(
+                                RichText::new("LOG")
+                                    .small()
+                                    .color(crate::ui_colours::on(ui, REC)),
+                            );
                         }
                         if recorded {
-                            ui.label(RichText::new("REC").small().color(REC));
+                            ui.label(
+                                RichText::new("REC")
+                                    .small()
+                                    .color(crate::ui_colours::on(ui, REC)),
+                            );
                         }
                         if let Some(n) = &notice
                             && !selected
                         {
-                            ui.label(RichText::new("⚑").color(Color32::from_rgb(0xe0, 0xa0, 0x40)))
-                                .on_hover_text(n);
+                            ui.label(RichText::new("⚑").color(crate::ui_colours::on(
+                                ui,
+                                Color32::from_rgb(0xe0, 0xa0, 0x40),
+                            )))
+                            .on_hover_text(n);
                         }
                         let mut title = RichText::new(if t.tmux.active {
                             format!("{} · tmux", t.title())
@@ -2913,11 +2967,14 @@ impl App {
                             t.title()
                         });
                         if main_shown {
-                            title = title.strong().color(Color32::WHITE);
+                            title = title.strong().color(text_c);
                         } else if activity && !selected {
-                            title = title.color(Color32::from_rgb(0xe0, 0xa0, 0x40));
+                            title = title.color(crate::ui_colours::c32(crate::ui_colours::mark(
+                                palette.strip,
+                                palette.text,
+                            )));
                         } else {
-                            title = title.color(ui.visuals().weak_text_color());
+                            title = title.color(dim_c);
                         }
                         // Leave room for the close button after it.
                         let room = (ui.available_width() - 26.0).max(20.0);
@@ -2995,7 +3052,11 @@ impl App {
                                 ui.close();
                             }
                         });
-                        if ui.small_button("×").on_hover_text("Close tab").clicked() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("×").color(dim_c)).frame(false))
+                            .on_hover_text("Close tab")
+                            .clicked()
+                        {
                             self.actions.push(Action::CloseTab(t.id));
                         }
                     });
@@ -3004,12 +3065,15 @@ impl App {
                 if let Some(view) = t.session.tmux().filter(|_| panes == 1) {
                     for w in &view.windows {
                         let shown = selected && t.tmux.window == Some(w.id);
-                        tab_frame(ui, shown).show(ui, |ui| {
+                        tab_frame(&palette, shown).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             ui.horizontal(|ui| {
                                 let mut label = RichText::new(format!("{}: {}", w.index, w.name));
-                                if shown {
-                                    label = label.strong().color(Color32::WHITE);
-                                }
+                                label = if shown {
+                                    label.strong().color(text_c)
+                                } else {
+                                    label.color(dim_c)
+                                };
                                 let r = ui
                                     .add(egui::Label::new(label).sense(egui::Sense::click()))
                                     .on_hover_text(format!("tmux window in \"{}\"", view.session));
@@ -3041,7 +3105,7 @@ impl App {
             }
             if ui
                 .add(
-                    egui::Button::new(RichText::new("+").size(16.0))
+                    egui::Button::new(RichText::new("+").size(16.0).color(dim_c))
                         .min_size(Vec2::new(TAB_HEIGHT, TAB_HEIGHT - 4.0))
                         .frame(false),
                 )
@@ -3065,13 +3129,6 @@ impl App {
                 self.actions.push(Action::ShowSessions);
             }
         });
-        // The line the tabs stand on; the active one is open towards it.
-        let r = ui.max_rect();
-        ui.painter().hline(
-            r.x_range(),
-            r.bottom(),
-            egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-        );
     }
 
     fn welcome(&mut self, ui: &mut egui::Ui) {
@@ -3532,7 +3589,9 @@ impl App {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new(last).color(LOST));
+                                ui.label(
+                                    RichText::new(last).color(crate::ui_colours::on(ui, LOST)),
+                                );
                                 ui.label(format!("· {text}"));
                                 if ui.button("Reconnect now").clicked() {
                                     self.actions.push(Action::RetryNow(id));
@@ -3559,7 +3618,7 @@ impl App {
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(msg).color(LOST));
+                                ui.label(RichText::new(msg).color(crate::ui_colours::on(ui, LOST)));
                                 if ui.button("Reconnect").clicked() {
                                     self.actions.push(Action::Reconnect(id));
                                 }
@@ -3823,7 +3882,7 @@ impl App {
                 *exists = crate::workspace::listed(&dir, name.trim()).is_some();
                 if *exists {
                     ui.colored_label(
-                        LOST,
+                        crate::ui_colours::on(ui, LOST),
                         "A workspace with this name is there: saving replaces it.",
                     );
                 }
@@ -4869,6 +4928,7 @@ impl eframe::App for App {
         // eframe shows the window after its first frame. Terminals opened
         // in that frame left the window without any input on X11 (mouse
         // and keyboard), so what the command line asked for waits a frame.
+        self.apply_window_colours(&ctx);
         if !self.startup_actions.is_empty() && ctx.cumulative_frame_nr() > 0 {
             self.actions.append(&mut self.startup_actions);
         }
@@ -4890,7 +4950,12 @@ impl eframe::App for App {
         let field_had_focus = ctx.text_edit_focused();
         self.fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if self.settings.settings.show_menu_bar {
-            egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+            let bar = self
+                .ui_colours
+                .map_or(Color32::GRAY, |c| crate::ui_colours::c32(c.bar));
+            egui::Panel::top("menu")
+                .frame(egui::Frame::side_top_panel(ui.style()).fill(bar))
+                .show(ui, |ui| self.menu_bar(ui));
         }
         self.drag_and_drop(&ctx);
         // A log that could not be written (disk full, folder gone) stops.
@@ -4917,7 +4982,11 @@ impl eframe::App for App {
                 // No inner margin: the rail lays its buttons out across its
                 // whole width, centred (the panel's default margin pushed
                 // them to the right).
-                .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(0))
+                .frame(
+                    egui::Frame::side_top_panel(ui.style())
+                        .inner_margin(0)
+                        .fill(crate::ui_colours::c32(self.palette().strip)),
+                )
                 .show(ui, |ui| crate::rail::show(ui, look))
                 .inner;
             match clicked {
@@ -5094,17 +5163,9 @@ impl eframe::App for App {
             }
         };
         if show_tabs {
+            let strip = crate::ui_colours::c32(self.palette().strip);
             egui::Panel::top("tabs")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(ui.visuals().extreme_bg_color)
-                        .inner_margin(egui::Margin {
-                            left: 4,
-                            right: 4,
-                            top: 4,
-                            bottom: 0,
-                        }),
-                )
+                .frame(egui::Frame::NONE.fill(strip))
                 .show(ui, |ui| self.tab_bar(ui));
         }
         let keyboard = !modal_open && !field_had_focus && !ctx.text_edit_focused();

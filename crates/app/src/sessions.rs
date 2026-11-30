@@ -287,7 +287,7 @@ impl Manager {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.weak(format!("{place} · "));
-                ui.label(RichText::new(&r.state).color(colour));
+                ui.label(RichText::new(&r.state).color(crate::ui_colours::on(ui, colour)));
                 for n in &r.notes {
                     ui.weak(format!(" · {n}"));
                 }

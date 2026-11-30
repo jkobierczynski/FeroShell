@@ -794,7 +794,10 @@ impl Files {
                 });
             }
             Conn::Failed(e) => {
-                ui.colored_label(WARN, format!("SFTP is not available: {e}"));
+                ui.colored_label(
+                    crate::ui_colours::on(ui, WARN),
+                    format!("SFTP is not available: {e}"),
+                );
                 if ui.button("Try again").clicked() {
                     b.conn = Conn::None;
                 }
@@ -857,7 +860,7 @@ impl Files {
                     b.list(rt, &ctx, p);
                 }
                 if let Some(e) = &b.error {
-                    ui.colored_label(WARN, e);
+                    ui.colored_label(crate::ui_colours::on(ui, WARN), e);
                 }
                 if let Some(name) = &mut b.new_folder {
                     let mut done = None;

@@ -129,7 +129,8 @@ pub fn show(ui: &mut egui::Ui, look: Look) -> Option<RailItem> {
         let on = open || (item == RailItem::Pin && look.pinned);
         let painter = ui.painter();
         if open {
-            painter.rect_filled(rect, 4.0, visuals.selection.bg_fill.gamma_multiply(0.6));
+            // In the window colour, as the selected tab: joined to the pane.
+            painter.rect_filled(rect, 4.0, visuals.panel_fill);
             // The accent bar on the outer side of the open tool.
             let inset = rect.height() / 4.0;
             painter.rect_filled(

@@ -503,7 +503,7 @@ impl AddForward {
             _ => "",
         });
         if let Some(e) = &self.error {
-            ui.colored_label(BAD, e);
+            ui.colored_label(crate::ui_colours::on(ui, BAD), e);
         }
         out
     }
@@ -601,11 +601,11 @@ fn forward_row(ui: &mut egui::Ui, f: &ForwardInfo, connected: bool, cmds: &mut V
         FwdState::Stopped => ("stopped".to_owned(), None),
     };
     match color {
-        Some(c) => ui.colored_label(c, text),
+        Some(c) => ui.colored_label(crate::ui_colours::on(ui, c), text),
         None => ui.weak(text),
     };
     if let Some(w) = exposure_warning(&f.forward) {
-        ui.colored_label(WARN, w);
+        ui.colored_label(crate::ui_colours::on(ui, WARN), w);
     }
     if f.total > 0 {
         ui.weak(format!(
@@ -617,7 +617,7 @@ fn forward_row(ui: &mut egui::Ui, f: &ForwardInfo, connected: bool, cmds: &mut V
         ));
     }
     if let Some(e) = &f.last_error {
-        ui.colored_label(WARN, format!("last error: {e}"));
+        ui.colored_label(crate::ui_colours::on(ui, WARN), format!("last error: {e}"));
     }
     ui.horizontal(|ui| {
         let running = matches!(f.state, FwdState::Starting | FwdState::Listening(_));
