@@ -70,8 +70,11 @@ pub struct Settings {
     pub side_pane_width: f32,
     /// Initial window size in points.
     pub window_size: [f32; 2],
-    /// Where downloads go. Empty: the system downloads folder.
+    /// Where downloads go. Empty: the system downloads folder. File
+    /// transfer's Local list keeps it (FeroSSH's `DownloadFolder`).
     pub download_dir: String,
+    /// File transfer: sorting, layout, Sync browsing and bookmarks.
+    pub transfer: Transfer,
     /// Show the tools rail along the window's left edge.
     pub tools_rail: bool,
     /// Tools stay open; off: a click in a terminal closes them again.
@@ -111,6 +114,57 @@ pub struct Settings {
     pub session_themes: std::collections::BTreeMap<String, String>,
 }
 
+/// File transfer's own settings (FeroSSH's `TransferSort`,
+/// `TransferLayout` and `Bookmark`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transfer {
+    /// How the Local list is sorted.
+    pub local_sort: crate::filelist::Sort,
+    /// How the Remote list is sorted.
+    pub remote_sort: crate::filelist::Sort,
+    /// One list above the other (the default, as FeroSSH's narrow pane),
+    /// not side by side.
+    pub stacked: bool,
+    /// Remote first.
+    pub swapped: bool,
+    /// The first list's share of the room, in percent.
+    pub share: f32,
+    /// Sync browsing: opening a folder in one list opens the folder of
+    /// the same name in the other.
+    pub sync: bool,
+    /// Bookmarks, in the order made.
+    pub bookmarks: Vec<Bookmark>,
+}
+
+impl Default for Transfer {
+    fn default() -> Self {
+        Self {
+            local_sort: crate::filelist::Sort::default(),
+            remote_sort: crate::filelist::Sort::default(),
+            stacked: true,
+            swapped: false,
+            share: 50.0,
+            sync: false,
+            bookmarks: Vec::new(),
+        }
+    }
+}
+
+/// A File transfer bookmark: a Local folder and a Remote folder (one at
+/// least) under a name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bookmark {
+    pub name: String,
+    /// Empty: none.
+    pub local: String,
+    /// Empty: none.
+    pub remote: String,
+    /// The connection it is for; empty: every connection.
+    pub host: String,
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -133,6 +187,7 @@ impl Default for Settings {
             side_pane_width: 320.0,
             window_size: [1000.0, 640.0],
             download_dir: String::new(),
+            transfer: Transfer::default(),
             escape_char: "~".into(),
             tools_rail: true,
             tools_pinned: true,

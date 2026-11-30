@@ -5581,6 +5581,17 @@ impl eframe::App for App {
                     "side-connlog",
                     (table + 30.0).min(ui.available_width() * 0.8),
                 )
+            } else if self.side_pane.page == Page::Files {
+                // Two file lists with their columns need more room than
+                // the other tools (FeroSSH's pane is about as wide).
+                (
+                    "side-files",
+                    self.settings
+                        .settings
+                        .side_pane_width
+                        .max(560.0)
+                        .min(ui.available_width() * 0.7),
+                )
             } else {
                 ("side", self.settings.settings.side_pane_width)
             };
@@ -5644,8 +5655,10 @@ impl eframe::App for App {
                                 .cwd(t.tmux_focus().map(|(_, p)| p))
                                 .map(|c| c.path),
                         });
-                        let dir = self.settings.settings.download_dir();
-                        file_toasts = self.files.show(ui, self.runtime.handle(), tab, &dir).toasts;
+                        file_toasts = self
+                            .files
+                            .show(ui, self.runtime.handle(), tab, &mut self.settings.settings)
+                            .toasts;
                     }
                     if self.side_pane.page == Page::ConnectionLog {
                         connlog_pick = self.connlog_page.show(ui, &self.connlog);
@@ -5665,7 +5678,7 @@ impl eframe::App for App {
                     }
                     action
                 });
-            if !wide {
+            if panel_id == "side" {
                 self.settings.settings.side_pane_width = r.response.rect.width().round();
             }
             if let Some(p) = connlog_pick.take() {
@@ -5765,7 +5778,14 @@ impl eframe::App for App {
         } else {
             self.status_feed = None;
         }
-        let keyboard = !modal_open && !field_had_focus && !ctx.text_edit_focused();
+        // A file list that has the keyboard keeps it from the terminal.
+        if !(self.side_pane_open && self.side_pane.page == Page::Files) {
+            self.files.release_keyboard();
+        }
+        let keyboard = !modal_open
+            && !field_had_focus
+            && !ctx.text_edit_focused()
+            && !self.files.wants_keyboard();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.terminal_area(ui, keyboard));
