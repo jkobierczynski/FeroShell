@@ -1547,6 +1547,7 @@ dependencies = [
  "sha2",
  "signature",
  "ssh-key",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

@@ -25,6 +25,13 @@ signature = "3"
 ssh-key = { version = "=0.7.0-rc.12", default-features = false, features = ["std", "alloc", "ecdsa", "ed25519", "p256"] }
 zeroize = "1"
 
+[target.'cfg(windows)'.dependencies]
+# Already in the tree (appcontainer, tokio); two more features.
+windows-sys = { version = "0.61", features = [
+    "Win32_Networking_WindowsWebServices",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [lints]
 workspace = true
 

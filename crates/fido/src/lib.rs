@@ -21,6 +21,8 @@ pub mod pin;
 #[cfg(any(test, feature = "soft-key"))]
 pub mod soft;
 pub mod ssh;
+#[cfg(windows)]
+pub mod windows;
 
 use std::fmt;
 
@@ -58,6 +60,8 @@ pub enum Error {
     PinBlocked,
     /// Three wrong PINs in a row: unplug the key and plug it in again.
     PinAuthBlocked,
+    /// The operating system's security key service failed.
+    Platform(String),
 }
 
 impl fmt::Display for Error {
@@ -85,6 +89,7 @@ impl fmt::Display for Error {
             Error::PinAuthBlocked => f.write_str(
                 "too many wrong PINs in a row: unplug the security key, plug it in again and retry",
             ),
+            Error::Platform(m) => f.write_str(m),
         }
     }
 }
