@@ -1648,6 +1648,18 @@ impl RemoteSftp {
         .await
     }
 
+    /// Set the permission bits of `path`.
+    ///
+    /// # Errors
+    /// SFTP errors.
+    pub async fn set_permissions(&self, path: &str, mode: u32) -> Result<()> {
+        self.unit(SftpOp::SetPermissions {
+            path: path.to_owned(),
+            mode,
+        })
+        .await
+    }
+
     /// Copy the remote file at `path`, from byte `offset`, to `local`.
     /// `progress` gets the bytes so far; `false` cancels.
     ///

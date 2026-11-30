@@ -201,6 +201,10 @@ pub(crate) fn samples() -> Vec<Message> {
             from: "a".into(),
             to: "b".into(),
         },
+        SftpOp::SetPermissions {
+            path: "f".into(),
+            mode: 0o4755,
+        },
         SftpOp::Download {
             path: "f".into(),
             offset: 10,

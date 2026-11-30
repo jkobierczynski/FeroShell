@@ -173,18 +173,47 @@ fn part_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// The download of a remote file into `dir`, under a safe, unused local
-/// name.
-fn download_job(cwd: &str, entry: &DirEntry, dir: &Path) -> Result<Job, String> {
-    let name = fero_core::sanitize::local_file_name(&entry.name)
-        .ok_or_else(|| format!("\"{}\" has no usable local file name", entry.display_name))?;
-    Ok(Job {
-        direction: Direction::Download,
-        remote: join(cwd, &entry.name),
-        local: unique_path(dir, &name),
-        total: entry.size,
+/// The transfer for a walked file; `choice` for one that is there already.
+fn job_of(f: crate::fileops::Planned, choice: Option<crate::fileops::Choice>) -> Job {
+    use crate::fileops::Choice;
+    let crate::fileops::Planned {
+        upload,
+        mut remote,
+        mut local,
+        total,
+        alt_remote,
+        ..
+    } = f;
+    let mut overwrite = false;
+    match choice {
+        Some(Choice::Overwrite) => overwrite = true,
+        Some(Choice::KeepBoth) if upload => {
+            if let Some(alt) = alt_remote {
+                remote = alt;
+            }
+        }
+        Some(Choice::KeepBoth) => {
+            let dir = local.parent().map(Path::to_path_buf).unwrap_or_default();
+            let name = local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            local = unique_path(&dir, &name);
+        }
+        Some(Choice::Skip) | None => {}
+    }
+    Job {
+        direction: if upload {
+            Direction::Upload
+        } else {
+            Direction::Download
+        },
+        remote,
+        local,
+        total,
         resume: false,
-    })
+        overwrite,
+    }
 }
 
 /// One transfer to start.
@@ -194,7 +223,13 @@ struct Job {
     local: PathBuf,
     total: Option<u64>,
     resume: bool,
+    /// Downloads: replace a local file of that name (the user said
+    /// Overwrite). Uploads always replace (truncate) what they write to.
+    overwrite: bool,
 }
+
+/// At most this many transfers run at once; the others wait.
+const MAX_RUNNING: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -204,6 +239,8 @@ enum Direction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TState {
+    /// Waiting for a free slot.
+    Queued,
     Running,
     Done,
     Failed(String),
@@ -226,6 +263,8 @@ struct Transfer {
     /// Where this run started (resume offset), for the rate.
     base: Arc<AtomicU64>,
     finished: Option<Duration>,
+    /// While queued: how to start it.
+    waiting: Option<(Arc<Sftp>, bool, bool)>,
 }
 
 impl Transfer {
@@ -247,6 +286,7 @@ async fn run_transfer(
     remote: String,
     local: PathBuf,
     resume: bool,
+    overwrite: bool,
     base: Arc<AtomicU64>,
     done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
@@ -298,8 +338,8 @@ async fn run_transfer(
                 .await
                 .map_err(|e| e.to_string())?;
             drop(file);
-            // Don't replace a file that appeared meanwhile.
-            let target = if local.exists() {
+            // Don't replace a file that appeared meanwhile, unless asked to.
+            let target = if local.exists() && !overwrite {
                 let dir = local.parent().unwrap_or(Path::new("."));
                 let name = local.file_name().unwrap_or_default().to_string_lossy();
                 unique_path(dir, &name)
@@ -338,9 +378,12 @@ type Listing = Result<(String, Vec<DirEntry>), String>;
 
 /// Something waiting for the user's confirmation.
 enum Confirm {
-    Delete(DirEntry),
-    Replace(Vec<(PathBuf, String)>),
+    /// Delete these on the server (folders with what they hold).
+    Delete(Vec<DirEntry>),
 }
+
+/// A walked send on its way: (uploads?, the plan).
+type PlanResult = (bool, crate::fileops::Plan);
 
 struct Browser {
     conn: Conn,
@@ -348,9 +391,21 @@ struct Browser {
     path_edit: String,
     entries: Vec<DirEntry>,
     loading: Option<Pending<Listing>>,
-    op: Option<Pending<Result<(), String>>>,
-    /// Uploads checked for name clashes: (local path, remote path, exists).
-    upload_check: Option<Pending<Vec<(PathBuf, String, bool)>>>,
+    /// A server operation; `Ok(Some(note))` says what it did.
+    op: Option<Pending<Result<Option<String>, String>>>,
+    /// Sends being walked (folders listed, clashes found).
+    plans: Vec<Pending<PlanResult>>,
+    /// Files that are there already, waiting for Overwrite, Skip or Keep
+    /// both.
+    questions: std::collections::VecDeque<crate::fileops::Planned>,
+    /// "For all" is ticked.
+    for_all: bool,
+    /// Files skipped in this round of questions.
+    skipped: usize,
+    /// The answer given for all the questions left.
+    answer_all: Option<crate::fileops::Choice>,
+    /// Permissions being typed for these entries.
+    chmod: Option<(Vec<DirEntry>, String)>,
     error: Option<String>,
     /// The listing as rows.
     items: Vec<Item>,
@@ -381,7 +436,12 @@ impl Browser {
             entries: Vec::new(),
             loading: None,
             op: None,
-            upload_check: None,
+            plans: Vec::new(),
+            questions: std::collections::VecDeque::new(),
+            for_all: false,
+            skipped: 0,
+            answer_all: None,
+            chmod: None,
             error: None,
             items: Vec::new(),
             sel: Selection::default(),
@@ -477,14 +537,65 @@ impl Browser {
             match done {
                 Some(true) => {
                     let p = feroshell_platform::expand_home(path.trim());
-                    if p.is_file() {
+                    if p.exists() {
                         self.queued_uploads.push(p);
                         self.upload_path = None;
                     } else {
-                        self.error = Some(format!("{} is not a file", p.display()));
+                        self.error = Some(format!("{} is not there", p.display()));
                     }
                 }
                 Some(false) => self.upload_path = None,
+                None => {}
+            }
+        }
+        if let Some((picked, text)) = &mut self.chmod {
+            let mut done = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(if picked.len() == 1 {
+                    format!("Permissions of {}:", picked[0].display_name)
+                } else {
+                    format!("Permissions of {} entries:", picked.len())
+                });
+                let enter = inline_field(ui, "chmod", text, "755, rwxr-xr-x or u+x", 120.0);
+                if ui.button("Set").clicked() || enter {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(false);
+                }
+            });
+            match done {
+                Some(true) => {
+                    // Work out every entry's new mode before sending any.
+                    let mut changes = Vec::new();
+                    let mut bad = None;
+                    for e in picked.iter() {
+                        let old = e.permissions.unwrap_or(0);
+                        match crate::fileops::parse_mode(text, old, e.is_dir()) {
+                            Ok(m) => changes.push((join(&self.cwd, &e.name), m)),
+                            Err(err) => {
+                                bad = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = bad {
+                        self.error = Some(err);
+                    } else {
+                        self.chmod = None;
+                        self.error = None;
+                        self.run_work(rt, ctx, move |s| async move {
+                            let n = changes.len();
+                            for (path, mode) in changes {
+                                s.set_permissions(&path, mode)
+                                    .await
+                                    .map_err(|e| format!("{path}: {e}"))?;
+                            }
+                            Ok(Some(format!("Set the permissions of {n} entries.")))
+                        });
+                    }
+                }
+                Some(false) => self.chmod = None,
                 None => {}
             }
         }
@@ -538,7 +649,42 @@ impl Browser {
         let Some(sftp) = self.sftp() else { return };
         let fut = f(sftp);
         self.op = Some(spawn(rt, ctx, async move {
-            fut.await.map_err(|e| e.to_string())
+            fut.await.map(|()| None).map_err(|e| e.to_string())
+        }));
+    }
+
+    /// Run longer server work that says what it did.
+    fn run_work<F>(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        f: impl FnOnce(Arc<Sftp>) -> F,
+    ) where
+        F: std::future::Future<Output = Result<Option<String>, String>> + Send + 'static,
+    {
+        let Some(sftp) = self.sftp() else { return };
+        self.op = Some(spawn(rt, ctx, f(sftp)));
+    }
+
+    /// Walk a send in the background.
+    fn plan(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        upload: bool,
+        paths: Vec<PathBuf>,
+        entries: Vec<DirEntry>,
+        local_dir: PathBuf,
+    ) {
+        let Some(sftp) = self.sftp() else { return };
+        let cwd = self.cwd.clone();
+        self.plans.push(spawn(rt, ctx, async move {
+            let plan = if upload {
+                crate::fileops::plan_upload(&sftp, &cwd, paths).await
+            } else {
+                crate::fileops::plan_download(&sftp, &cwd, entries, &local_dir).await
+            };
+            (upload, plan)
         }));
     }
 }
@@ -583,6 +729,77 @@ struct Local {
     error: Option<String>,
     /// Opened at least once.
     ready: bool,
+    /// A local entry being renamed: (old name, new name).
+    rename: Option<(String, String)>,
+    /// A local folder being named.
+    new_folder: Option<String>,
+}
+
+impl Local {
+    /// The Rename and New folder boxes for the Local list. Returns a note.
+    fn inline_boxes(&mut self, ui: &mut egui::Ui) -> Option<Result<String, String>> {
+        let mut out = None;
+        if let Some(name) = &mut self.new_folder {
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.label("New local folder:");
+                let enter = inline_field(ui, "local-mkdir", name, "folder name", 140.0);
+                if ui.button("Create").clicked() || enter {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(false);
+                }
+            });
+            match done {
+                Some(true) => {
+                    out = Some(crate::fileops::local_name_ok(name).and_then(|n| {
+                        std::fs::create_dir(self.dir.join(n))
+                            .map(|()| format!("Made the folder {n}."))
+                            .map_err(|e| format!("{n}: {e}"))
+                    }));
+                    if matches!(out, Some(Ok(_))) {
+                        self.new_folder = None;
+                    }
+                }
+                Some(false) => self.new_folder = None,
+                None => {}
+            }
+        }
+        if let Some((old, new)) = &mut self.rename {
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.label("Rename here:");
+                let enter = inline_field(ui, "local-rename", new, "", 160.0);
+                if ui.button("Rename").clicked() || enter {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(false);
+                }
+            });
+            match done {
+                Some(true) => {
+                    let from = self.listing.path(&self.dir, old);
+                    out = Some(crate::fileops::local_name_ok(new).and_then(|n| {
+                        let to = self.dir.join(n);
+                        if to.exists() {
+                            return Err(format!("{n} is there already."));
+                        }
+                        std::fs::rename(&from, &to)
+                            .map(|()| format!("Renamed to {n}."))
+                            .map_err(|e| format!("{n}: {e}"))
+                    }));
+                    if matches!(out, Some(Ok(_))) {
+                        self.rename = None;
+                    }
+                }
+                Some(false) => self.rename = None,
+                None => {}
+            }
+        }
+        out
+    }
 }
 
 /// Which list.
@@ -609,6 +826,10 @@ enum Act {
     Delete(String),
     NewFolder,
     UploadPath,
+    /// Permissions for the Remote selection (or this entry).
+    Permissions(String),
+    LocalRename(String),
+    LocalNewFolder,
     Escape,
 }
 
@@ -637,6 +858,8 @@ pub struct Files {
     focus: Option<Side>,
     /// What Sync browsing or a bookmark said, until the next action.
     note: Option<String>,
+    /// What was done (deleted, renamed, skipped), until the next action.
+    info: Option<String>,
     bookmark_edit: Option<BookmarkEdit>,
     /// Downloads started: read the Local list again when they finish.
     local_refresh_pending: bool,
@@ -717,7 +940,7 @@ impl Files {
     pub fn running(&self) -> usize {
         self.transfers
             .iter()
-            .filter(|t| t.state() == TState::Running)
+            .filter(|t| matches!(t.state(), TState::Running | TState::Queued))
             .count()
     }
 
@@ -751,39 +974,13 @@ impl Files {
             local,
             total,
             resume,
+            overwrite,
         } = job;
-        let done = Arc::new(AtomicU64::new(0));
-        let base = Arc::new(AtomicU64::new(0));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(TState::Running));
         let name = match direction {
             Direction::Download => local.file_name().map(|n| n.to_string_lossy().into_owned()),
             Direction::Upload => remote.rsplit('/').next().map(str::to_owned),
         }
         .unwrap_or_default();
-        let (d, c, s, bs) = (done.clone(), cancel.clone(), state.clone(), base.clone());
-        let (r, l, ctx2) = (remote.clone(), local.clone(), ctx.clone());
-        rt.spawn(async move {
-            let result = run_transfer(
-                sftp,
-                direction,
-                r,
-                l,
-                resume,
-                bs,
-                d,
-                c.clone(),
-                ctx2.clone(),
-            )
-            .await;
-            let new = match result {
-                Ok(()) => TState::Done,
-                Err(_) if c.load(Ordering::Relaxed) => TState::Cancelled,
-                Err(e) => TState::Failed(e),
-            };
-            *s.lock().unwrap_or_else(PoisonError::into_inner) = new;
-            ctx2.request_repaint();
-        });
         self.next_id += 1;
         self.transfers.push(Transfer {
             id: self.next_id,
@@ -793,13 +990,68 @@ impl Files {
             local,
             label: format!("{name} ({})", tab.1),
             total,
-            done,
-            cancel,
-            state,
+            done: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(TState::Queued)),
             started: Instant::now(),
-            base,
+            base: Arc::new(AtomicU64::new(0)),
             finished: None,
+            waiting: Some((sftp, resume, overwrite)),
         });
+        self.pump(rt, ctx);
+    }
+
+    /// Start waiting transfers while fewer than [`MAX_RUNNING`] run.
+    fn pump(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+        let mut running = self
+            .transfers
+            .iter()
+            .filter(|t| t.state() == TState::Running)
+            .count();
+        for t in &mut self.transfers {
+            if running >= MAX_RUNNING {
+                break;
+            }
+            if t.state() != TState::Queued {
+                continue;
+            }
+            let Some((sftp, resume, overwrite)) = t.waiting.take() else {
+                continue;
+            };
+            running += 1;
+            *t.state.lock().unwrap_or_else(PoisonError::into_inner) = TState::Running;
+            t.started = Instant::now();
+            let (d, c, s, bs) = (
+                t.done.clone(),
+                t.cancel.clone(),
+                t.state.clone(),
+                t.base.clone(),
+            );
+            let (direction, r, l, ctx2) =
+                (t.direction, t.remote.clone(), t.local.clone(), ctx.clone());
+            rt.spawn(async move {
+                let result = run_transfer(
+                    sftp,
+                    direction,
+                    r,
+                    l,
+                    resume,
+                    overwrite,
+                    bs,
+                    d,
+                    c.clone(),
+                    ctx2.clone(),
+                )
+                .await;
+                let new = match result {
+                    Ok(()) => TState::Done,
+                    Err(_) if c.load(Ordering::Relaxed) => TState::Cancelled,
+                    Err(e) => TState::Failed(e),
+                };
+                *s.lock().unwrap_or_else(PoisonError::into_inner) = new;
+                ctx2.request_repaint();
+            });
+        }
     }
 
     fn resume(
@@ -839,6 +1091,7 @@ impl Files {
                 local,
                 total,
                 resume: true,
+                overwrite: false,
             },
         );
         Ok(())
@@ -928,71 +1181,62 @@ impl Files {
         let b = self.browsers.get_mut(&tab.id).expect("created above");
         if let Some(r) = b.op.as_ref().and_then(Pending::poll) {
             b.op = None;
-            if let Err(e) = r {
-                b.error = Some(e);
+            match r {
+                Err(e) => b.error = Some(e),
+                Ok(Some(note)) => self.info = Some(note),
+                Ok(None) => {}
             }
             let cwd = b.cwd.clone();
             b.list(rt, ctx, cwd);
         }
-        // Dropped files: check for clashes, then upload or ask.
-        if let Some(sftp) = b.sftp()
-            && !b.queued_uploads.is_empty()
-            && b.upload_check.is_none()
-            && b.loading.is_none()
-        {
-            let mut items = Vec::new();
-            for p in std::mem::take(&mut b.queued_uploads) {
-                if p.is_dir() {
-                    out.toasts.push(format!(
-                        "{}: uploading folders is not supported yet",
-                        p.display()
-                    ));
-                    continue;
+        // Files to upload (dropped, typed, picked): walk them first.
+        if b.sftp().is_some() && !b.queued_uploads.is_empty() && b.loading.is_none() {
+            let paths = std::mem::take(&mut b.queued_uploads);
+            b.plan(rt, ctx, true, paths, Vec::new(), PathBuf::new());
+        }
+        // Walked sends: start what is free, ask about what is there.
+        let mut ready = Vec::new();
+        b.plans.retain(|p| match p.poll() {
+            Some(r) => {
+                ready.push(r);
+                false
+            }
+            None => true,
+        });
+        let mut jobs = Vec::new();
+        let mut walked_upload = false;
+        let mut walked_download = false;
+        for (upload, plan) in ready {
+            if upload {
+                walked_upload = true;
+            } else {
+                walked_download = true;
+            }
+            if !plan.notes.is_empty() {
+                self.note = Some(plan.notes.join(" "));
+            }
+            if plan.files.is_empty() && plan.notes.is_empty() {
+                self.note = Some("Nothing to send: the folders are empty.".into());
+            }
+            for f in plan.files {
+                if f.exists {
+                    b.questions.push_back(f);
+                } else {
+                    jobs.push(f);
                 }
-                let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-                    continue;
-                };
-                items.push((p, join(&b.cwd, &name)));
-            }
-            if !items.is_empty() {
-                b.upload_check = Some(spawn(rt, ctx, async move {
-                    let mut out = Vec::new();
-                    for (local, remote) in items {
-                        let exists = sftp.stat(&remote).await.is_ok();
-                        out.push((local, remote, exists));
-                    }
-                    out
-                }));
             }
         }
-        let mut uploads = Vec::new();
-        if let Some(checked) = b.upload_check.as_ref().and_then(Pending::poll) {
-            b.upload_check = None;
-            let (clash, free): (Vec<_>, Vec<_>) = checked.into_iter().partition(|c| c.2);
-            if !clash.is_empty() {
-                b.confirm = Some(Confirm::Replace(
-                    clash.into_iter().map(|(l, r, _)| (l, r)).collect(),
-                ));
-            }
-            if let Some(sftp) = b.sftp() {
-                uploads.extend(free.into_iter().map(|(l, r, _)| (sftp.clone(), l, r)));
-            }
+        if walked_upload {
+            let cwd = b.cwd.clone();
+            b.list(rt, ctx, cwd);
         }
-        for (sftp, local, remote) in uploads {
-            let total = std::fs::metadata(&local).ok().map(|m| m.len());
-            self.start(
-                rt,
-                ctx,
-                sftp,
-                (tab.id, tab.name),
-                Job {
-                    direction: Direction::Upload,
-                    remote,
-                    local,
-                    total,
-                    resume: false,
-                },
-            );
+        if walked_download {
+            self.local_refresh_pending = true;
+        }
+        if let Some(sftp) = b.sftp() {
+            for f in jobs {
+                self.start(rt, ctx, sftp.clone(), (tab.id, tab.name), job_of(f, None));
+            }
         }
         // Refresh the listing when an upload into the shown folder finished.
         let mut refresh = false;
@@ -1185,8 +1429,21 @@ impl Files {
             }
         });
         self.bookmark_box(ui, settings, &host, connected, tab.as_ref().map(|t| t.id));
+        match self.local.inline_boxes(ui) {
+            Some(Ok(note)) => {
+                self.info = Some(note);
+                acts.push(Act::Refresh(Side::Local));
+            }
+            Some(Err(e)) => self.note = Some(e),
+            None => {}
+        }
         if let Some(b) = tab.as_ref().and_then(|t| self.browsers.get_mut(&t.id)) {
             b.inline_boxes(ui, rt, &ctx);
+        }
+        // Above the lists, so it is in sight however tall they are.
+        if let Some(t) = &tab {
+            let (id, name) = (t.id, t.name);
+            self.question_ui(ui, rt, &ctx, id, name);
         }
 
         // The lists and the gap between them.
@@ -1316,6 +1573,8 @@ impl Files {
                 });
             if let Some(line) = line {
                 ui.colored_label(crate::ui_colours::on(ui, WARN), line);
+            } else if let Some(info) = &self.info {
+                ui.label(info);
             } else {
                 let picked = self.local.sel.names.len()
                     + tab
@@ -1335,11 +1594,11 @@ impl Files {
         let tab_id = tab.as_ref().map(|t| t.id);
         let name = tab.as_ref().map_or("", |t| t.name);
         for act in acts {
-            self.act(act, rt, &ctx, tab_id, name, settings, &host, &mut out);
+            self.act(act, rt, &ctx, tab_id, settings, &host);
         }
         // Confirmations and transfers that wait for them.
         if let Some(id) = tab_id {
-            self.confirmations(rt, &ctx, id, name);
+            self.confirmations(rt, &ctx, id);
         }
         ui.separator();
         self.transfers_ui(ui, rt, &ctx, name, &mut out);
@@ -1462,11 +1721,19 @@ impl Files {
                     acts.push(Act::Send(Side::Local));
                     ui.close();
                 }
+                if ui.button("Rename… (F2)").clicked() {
+                    acts.push(Act::LocalRename(item.name.clone()));
+                    ui.close();
+                }
                 if ui.button("Copy path").clicked() {
                     acts.push(Act::CopyPath(Side::Local, item.name.clone()));
                     ui.close();
                 }
                 ui.separator();
+            }
+            if ui.button("New folder…").clicked() {
+                acts.push(Act::LocalNewFolder);
+                ui.close();
             }
             if ui.button("Refresh (F5)").clicked() {
                 acts.push(Act::Refresh(Side::Local));
@@ -1550,7 +1817,7 @@ impl Files {
             {
                 acts.push(Act::Home(Side::Remote));
             }
-            if b.loading.is_some() || b.op.is_some() || b.upload_check.is_some() {
+            if b.loading.is_some() || b.op.is_some() || !b.plans.is_empty() {
                 ui.spinner();
             }
             let r = ui.add(
@@ -1583,6 +1850,10 @@ impl Files {
                     acts.push(Act::Rename(item.name.clone()));
                     ui.close();
                 }
+                if ui.button("Permissions…").clicked() {
+                    acts.push(Act::Permissions(item.name.clone()));
+                    ui.close();
+                }
                 if ui.button("Copy path").clicked() {
                     acts.push(Act::CopyPath(Side::Remote, item.name.clone()));
                     ui.close();
@@ -1597,7 +1868,7 @@ impl Files {
                 acts.push(Act::NewFolder);
                 ui.close();
             }
-            if ui.button("Upload a file by path…").clicked() {
+            if ui.button("Upload by path…").clicked() {
                 acts.push(Act::UploadPath);
                 ui.close();
             }
@@ -1661,9 +1932,14 @@ impl Files {
                         acts.push(Act::Rename(n));
                     }
                 }
-                Event::Delete | Event::Rename => {
+                Event::Rename => {
+                    if let Some(n) = self.cursor_name(side) {
+                        acts.push(Act::LocalRename(n));
+                    }
+                }
+                Event::Delete => {
                     self.note = Some(
-                        "Deleting and renaming local files: use your file manager for now.".into(),
+                        "Local files are not deleted from here: use your file manager.".into(),
                     );
                 }
             }
@@ -1700,14 +1976,29 @@ impl Files {
         rt: &tokio::runtime::Handle,
         ctx: &egui::Context,
         tab: Option<u64>,
-        tab_name: &str,
         settings: &mut crate::settings::Settings,
         host: &str,
-        out: &mut FilesOutput,
     ) {
         let sync = settings.transfer.sync;
         if !matches!(act, Act::Sort(..) | Act::Escape) {
             self.note = None;
+        }
+        // What was just done stays through the refresh that shows it.
+        if !matches!(act, Act::Sort(..) | Act::Escape | Act::Refresh(_)) {
+            self.info = None;
+        }
+        // A box to type in takes the keyboard from the lists (they would
+        // take it back every frame, and Enter would send a file across).
+        if matches!(
+            act,
+            Act::Rename(_)
+                | Act::NewFolder
+                | Act::UploadPath
+                | Act::Permissions(_)
+                | Act::LocalRename(_)
+                | Act::LocalNewFolder
+        ) {
+            self.focus = None;
         }
         let remote_ready = tab
             .and_then(|id| self.browsers.get(&id))
@@ -1780,7 +2071,7 @@ impl Files {
                         .filter(|e| e.name == name)
                         .cloned()
                         .collect();
-                    self.download(rt, ctx, id, tab_name, &entries, out);
+                    self.download(rt, ctx, id, &entries);
                 } else if sync {
                     match local_match {
                         Some(local) => b.list_then(rt, ctx, path, local),
@@ -1800,22 +2091,17 @@ impl Files {
                     self.note = Some("Connect a session to upload to it.".into());
                     return;
                 };
-                let mut paths = Vec::new();
-                for item in &self.local.listing.items {
-                    if !self.local.sel.names.contains(&item.name) {
-                        continue;
-                    }
-                    if item.is_dir_like() {
-                        out.toasts.push(format!(
-                            "{}: sending whole folders is not supported yet",
-                            item.display
-                        ));
-                    } else {
-                        paths.push(self.local.listing.path(&self.local.dir, &item.name));
-                    }
-                }
+                let paths: Vec<PathBuf> = self
+                    .local
+                    .listing
+                    .items
+                    .iter()
+                    .filter(|i| self.local.sel.names.contains(&i.name))
+                    .map(|i| self.local.listing.path(&self.local.dir, &i.name))
+                    .collect();
                 if paths.is_empty() {
-                    self.note = Some("Select files in the Local list to upload them.".into());
+                    self.note =
+                        Some("Select files or folders in the Local list to upload them.".into());
                 } else {
                     self.upload_paths(id, paths);
                 }
@@ -1830,9 +2116,10 @@ impl Files {
                     .map(Browser::selected)
                     .unwrap_or_default();
                 if entries.is_empty() {
-                    self.note = Some("Select files in the Remote list to download them.".into());
+                    self.note =
+                        Some("Select files or folders in the Remote list to download them.".into());
                 } else {
-                    self.download(rt, ctx, id, tab_name, &entries, out);
+                    self.download(rt, ctx, id, &entries);
                 }
             }
             Act::Up(Side::Local) => {
@@ -1943,11 +2230,50 @@ impl Files {
                 }
             }
             Act::Delete(name) => {
-                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id))
-                    && let Some(e) = b.entries.iter().find(|e| e.name == name).cloned()
-                {
-                    b.confirm = Some(Confirm::Delete(e));
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    // The selection, when the entry is part of it.
+                    let picked = if b.sel.names.contains(&name) {
+                        b.selected()
+                    } else {
+                        b.entries
+                            .iter()
+                            .filter(|e| e.name == name)
+                            .cloned()
+                            .collect()
+                    };
+                    if !picked.is_empty() {
+                        b.confirm = Some(Confirm::Delete(picked));
+                    }
                 }
+            }
+            Act::Permissions(name) => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    let picked = if b.sel.names.contains(&name) {
+                        b.selected()
+                    } else {
+                        b.entries
+                            .iter()
+                            .filter(|e| e.name == name)
+                            .cloned()
+                            .collect()
+                    };
+                    if let Some(first) = picked.first() {
+                        let text = first
+                            .permissions
+                            .map(crate::fileops::mode_text)
+                            .unwrap_or_default();
+                        reset_inline_field(ctx, "chmod");
+                        b.chmod = Some((picked, text));
+                    }
+                }
+            }
+            Act::LocalRename(name) => {
+                reset_inline_field(ctx, "local-rename");
+                self.local.rename = Some((name.clone(), name));
+            }
+            Act::LocalNewFolder => {
+                reset_inline_field(ctx, "local-mkdir");
+                self.local.new_folder = Some(String::new());
             }
             Act::NewFolder => {
                 if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
@@ -1964,129 +2290,182 @@ impl Files {
         }
     }
 
-    /// Download server entries (files) to the Local list's folder.
+    /// Download server entries (files and folders) to the Local list's
+    /// folder: walked first, then sent.
     fn download(
         &mut self,
         rt: &tokio::runtime::Handle,
         ctx: &egui::Context,
         tab: u64,
-        tab_name: &str,
         entries: &[DirEntry],
-        out: &mut FilesOutput,
     ) {
-        let Some(b) = self.browsers.get(&tab) else {
-            return;
-        };
-        let (Some(sftp), cwd) = (b.sftp(), b.cwd.clone()) else {
-            return;
-        };
         let dir = self.local.dir.clone();
-        let mut started = 0;
-        for e in entries {
-            if e.is_dir() {
-                out.toasts.push(format!(
-                    "{}: sending whole folders is not supported yet",
-                    e.display_name
-                ));
-                continue;
-            }
-            match download_job(&cwd, e, &dir) {
-                Ok(job) => {
-                    self.start(rt, ctx, sftp.clone(), (tab, tab_name), job);
-                    started += 1;
-                }
-                Err(msg) => out.toasts.push(msg),
-            }
-        }
-        if started > 0 {
-            self.local_refresh_pending = true;
+        if let Some(b) = self.browsers.get_mut(&tab) {
+            b.plan(rt, ctx, false, Vec::new(), entries.to_vec(), dir);
         }
     }
 
-    /// Delete and Replace questions, and what follows a yes.
-    fn confirmations(
-        &mut self,
-        rt: &tokio::runtime::Handle,
-        ctx: &egui::Context,
-        tab: u64,
-        name: &str,
-    ) {
+    /// The Delete question, and what follows a yes.
+    fn confirmations(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context, tab: u64) {
         let Some(b) = self.browsers.get_mut(&tab) else {
             return;
         };
-        let mut replace_now: Vec<(PathBuf, String)> = Vec::new();
-        if let Some(c) = &b.confirm {
-            let (title, text, yes) = match c {
-                Confirm::Delete(e) => (
-                    "Delete on the server?",
-                    format!(
-                        "{} \"{}\" will be deleted on the server. This cannot be undone.{}",
-                        if e.is_dir() { "The folder" } else { "The file" },
-                        e.display_name,
-                        if e.is_dir() {
-                            " Only empty folders can be deleted."
-                        } else {
-                            ""
-                        }
-                    ),
-                    "Delete",
-                ),
-                Confirm::Replace(items) => (
-                    "Replace files on the server?",
-                    format!(
-                        "{} file(s) already exist in {}: {}",
-                        items.len(),
-                        b.cwd,
-                        items
-                            .iter()
-                            .filter_map(|(l, _)| l
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned()))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    "Replace",
-                ),
-            };
-            if let Some(answer) = crate::dialogs::confirm(ctx, "files-confirm", title, &text, yes) {
-                let c = b.confirm.take();
-                if answer {
-                    match c {
-                        Some(Confirm::Delete(e)) => {
-                            let path = join(&b.cwd, &e.name);
-                            let dir = e.is_dir();
-                            b.run_op(rt, ctx, move |s| {
-                                Box::pin(async move {
-                                    if dir {
-                                        s.remove_dir(&path).await
-                                    } else {
-                                        s.remove_file(&path).await
-                                    }
-                                })
-                            });
-                        }
-                        Some(Confirm::Replace(items)) => replace_now = items,
-                        None => {}
-                    }
+        let Some(Confirm::Delete(picked)) = &b.confirm else {
+            return;
+        };
+        let folders = picked.iter().filter(|e| e.is_dir()).count();
+        let mut names: Vec<String> = picked
+            .iter()
+            .take(8)
+            .map(|e| {
+                if e.is_dir() {
+                    format!("{}/", e.display_name)
+                } else {
+                    e.display_name.clone()
                 }
+            })
+            .collect();
+        if picked.len() > 8 {
+            names.push(format!("and {} more", picked.len() - 8));
+        }
+        let text = format!(
+            "{} in {} will be deleted on the server{}. This cannot be undone.\n\n{}",
+            if picked.len() == 1 {
+                "This entry".to_owned()
+            } else {
+                format!("These {} entries", picked.len())
+            },
+            b.cwd,
+            if folders > 0 {
+                ", folders with everything in them"
+            } else {
+                ""
+            },
+            names.join("\n")
+        );
+        if let Some(answer) = crate::dialogs::confirm(
+            ctx,
+            "files-confirm",
+            "Delete on the server?",
+            &text,
+            "Delete",
+        ) {
+            let Some(Confirm::Delete(picked)) = b.confirm.take() else {
+                return;
+            };
+            if answer {
+                let cwd = b.cwd.clone();
+                let targets: Vec<(String, bool)> = picked
+                    .iter()
+                    .map(|e| (join(&cwd, &e.name), e.is_dir()))
+                    .collect();
+                b.sel.clear();
+                b.run_work(rt, ctx, move |s| async move {
+                    crate::fileops::delete_remote(&s, targets)
+                        .await
+                        .map(|n| Some(format!("Deleted {n} entries on the server.")))
+                });
+            }
+        }
+    }
+
+    /// The question about a file that is there already: Overwrite, Skip
+    /// or Keep both, for this one or for all that are left.
+    fn question_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        tab: u64,
+        tab_name: &str,
+    ) {
+        use crate::fileops::Choice;
+        let Some(b) = self.browsers.get_mut(&tab) else {
+            return;
+        };
+        let mut answered: Vec<(crate::fileops::Planned, Choice)> = Vec::new();
+        if let Some(all) = b.answer_all {
+            answered.extend(b.questions.drain(..).map(|f| (f, all)));
+            b.answer_all = None;
+        } else if let Some(f) = b.questions.front() {
+            let mut choice = None;
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(format!(
+                    "\u{201c}{}\u{201d} is already {}.",
+                    f.shown,
+                    if f.upload {
+                        "on the server"
+                    } else {
+                        "in the Local folder"
+                    }
+                ));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Overwrite").clicked() {
+                        choice = Some(Choice::Overwrite);
+                    }
+                    if ui.button("Skip").clicked() {
+                        choice = Some(Choice::Skip);
+                    }
+                    let keep = ui.add_enabled(
+                        !f.upload || f.alt_remote.is_some(),
+                        egui::Button::new("Keep both"),
+                    );
+                    if keep
+                        .on_hover_text(
+                            "Send it under a free name, such as \u{201c}a (1).txt\u{201d}",
+                        )
+                        .clicked()
+                    {
+                        choice = Some(Choice::KeepBoth);
+                    }
+                    let more = b.questions.len() - 1;
+                    if more > 0 {
+                        ui.checkbox(&mut b.for_all, format!("For all ({more} more)"));
+                    }
+                });
+            });
+            if let Some(c) = choice {
+                if let Some(f) = b.questions.pop_front() {
+                    answered.push((f, c));
+                }
+                if b.for_all {
+                    b.answer_all = Some(c);
+                }
+            }
+            if b.questions.is_empty() {
+                b.for_all = false;
             }
         }
         let Some(sftp) = b.sftp() else { return };
-        for (local, remote) in replace_now {
-            let total = std::fs::metadata(&local).ok().map(|m| m.len());
-            self.start(
-                rt,
-                ctx,
-                sftp.clone(),
-                (tab, name),
-                Job {
-                    direction: Direction::Upload,
-                    remote,
-                    local,
-                    total,
-                    resume: false,
-                },
-            );
+        let mut skipped = 0;
+        for (f, c) in answered {
+            if c == Choice::Skip {
+                skipped += 1;
+                continue;
+            }
+            // Keep both for an upload with no free name: skip it.
+            if c == Choice::KeepBoth && f.upload && f.alt_remote.is_none() {
+                skipped += 1;
+                continue;
+            }
+            self.start(rt, ctx, sftp.clone(), (tab, tab_name), job_of(f, Some(c)));
+        }
+        if let Some(b) = self.browsers.get_mut(&tab) {
+            b.skipped += skipped;
+            if b.questions.is_empty() && b.answer_all.is_none() && b.skipped > 0 {
+                self.info = Some(format!(
+                    "Skipped {} file(s) that were there already.",
+                    b.skipped
+                ));
+                b.skipped = 0;
+            }
+        }
+        if self
+            .browsers
+            .get(&tab)
+            .is_some_and(|b| b.answer_all.is_some())
+        {
+            ctx.request_repaint();
         }
     }
 
@@ -2106,7 +2485,8 @@ impl Files {
         ui.horizontal(|ui| {
             ui.strong("Transfers");
             if ui.small_button("Clear finished").clicked() {
-                self.transfers.retain(|t| t.state() == TState::Running);
+                self.transfers
+                    .retain(|t| matches!(t.state(), TState::Running | TState::Queued));
             }
         });
         egui::ScrollArea::vertical()
@@ -2144,6 +2524,7 @@ impl Files {
                         None => human_size(done),
                     };
                     let text = match &state {
+                        TState::Queued => "waiting".to_owned(),
                         TState::Running => format!("{size} · {}/s", human_size(rate)),
                         TState::Done => format!("done · {size}"),
                         TState::Failed(e) => format!("failed: {e}"),
@@ -2154,7 +2535,7 @@ impl Files {
                             .text(RichText::new(text).small()),
                     );
                     ui.horizontal(|ui| match state {
-                        TState::Running => {
+                        TState::Queued | TState::Running => {
                             if ui.small_button("Cancel").clicked() {
                                 t.cancel.store(true, Ordering::Relaxed);
                             }

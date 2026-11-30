@@ -196,6 +196,11 @@ pub enum SftpOp {
         chan: u32,
     },
     Close,
+    /// Set the permission bits (`mode & 0o7777`).
+    SetPermissions {
+        path: String,
+        mode: u32,
+    },
 }
 
 /// Kind of a directory entry.
@@ -1124,6 +1129,11 @@ fn w_op(w: &mut W, op: &SftpOp) {
             w.u32(*chan);
         }
         SftpOp::Close => w.u8(9),
+        SftpOp::SetPermissions { path, mode } => {
+            w.u8(10);
+            w.str(path);
+            w.u32(*mode);
+        }
     }
 }
 
@@ -1150,6 +1160,10 @@ fn r_op(r: &mut R<'_>) -> Res<SftpOp> {
             chan: r.u32()?,
         },
         9 => SftpOp::Close,
+        10 => SftpOp::SetPermissions {
+            path: r.str()?,
+            mode: r.u32()?,
+        },
         _ => return Err(DecodeError("bad SFTP operation")),
     })
 }
