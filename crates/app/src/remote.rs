@@ -1006,6 +1006,7 @@ impl Remote {
                 cipher: single_line(&n.cipher),
                 mac: single_line(&n.mac),
                 host_cert: single_line(&n.host_cert),
+                host_key_fingerprint: single_line(&n.host_key_fingerprint),
             },
             other => return Err(remote_err(other)),
         };

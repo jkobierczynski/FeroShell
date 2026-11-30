@@ -268,6 +268,7 @@ pub(crate) fn samples() -> Vec<Message> {
             cipher: "chacha20-poly1305@openssh.com".into(),
             mac: "none".into(),
             host_cert: "CA SHA256:x, key ID web".into(),
+            host_key_fingerprint: "ssh-ed25519 SHA256:abc".into(),
         }),
         Reply::DnsAnswer {
             id: 9,

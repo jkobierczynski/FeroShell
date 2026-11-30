@@ -669,6 +669,12 @@ async fn connect_session(w: &Arc<Worker>, mux: &Mux, c: feroshell_ipc::Connect) 
                         .host_certificate()
                         .map(|c| format!("CA {}, key ID {}", c.ca_fingerprint, c.key_id))
                         .unwrap_or_default(),
+                    host_key_fingerprint: s
+                        .host_key()
+                        .map(|k| {
+                            format!("{} {}", key_kind(&k), fero_core::hostkeys::fingerprint(&k))
+                        })
+                        .unwrap_or_default(),
                 });
             *w.session.write().await = Some(s);
             tokio::spawn(watch_end(w.clone(), mux.clone()));
@@ -991,6 +997,20 @@ async fn sftp_op(
         },
     };
     r.unwrap_or_else(Reply::Error)
+}
+
+/// A host key's type as OpenSSH (and FeroSSH's connection log) shows it:
+/// `ED25519`, `ECDSA`, `RSA`.
+fn key_kind(key: &fero_core::ssh::PublicKey) -> &'static str {
+    use russh::keys::ssh_key::public::KeyData;
+    match key.key_data() {
+        KeyData::Ed25519(_) => "ED25519",
+        KeyData::SkEd25519(_) => "ED25519-SK",
+        KeyData::Ecdsa(_) => "ECDSA",
+        KeyData::SkEcdsaSha2NistP256(_) => "ECDSA-SK",
+        KeyData::Rsa(_) => "RSA",
+        _ => "UNKNOWN",
+    }
 }
 
 #[cfg(test)]

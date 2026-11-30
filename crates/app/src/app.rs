@@ -87,6 +87,138 @@ struct Tab {
     /// A name the user gave it (Rename terminal); over what the server
     /// sets.
     name: Option<String>,
+    /// What the connection log has of this terminal's connection.
+    connlog: TabLog,
+}
+
+/// Where a terminal's connection is in the connection log.
+#[derive(Debug, Default)]
+struct TabLog {
+    /// The connection ([`Tab::generation`]) this is about.
+    generation: u64,
+    /// Logged as connected, at this time (seconds since 1970).
+    up_since: Option<u64>,
+    /// Its end is logged.
+    ended: bool,
+}
+
+/// The connection log's fields for `tab`'s connection (time and kind to
+/// be set): FeroSSH's columns.
+fn connlog_base(
+    profiles: &fero_core::config::ProfileList,
+    hosts: &SshConfig,
+    tab: &Tab,
+) -> crate::connlog::Entry {
+    let p = &tab.profile;
+    let mut via: Vec<String> = Vec::new();
+    if let Some(x) = &p.proxy {
+        via.push(format!("proxy {}:{}", x.host, x.port));
+    }
+    if !p.proxy_command.is_empty() {
+        via.push("ProxyCommand".to_owned());
+    }
+    match profiles.jump_chain(p) {
+        // FeroSSH's form: each hop as user@host:port.
+        Ok(hops) => via.extend(hops.iter().map(Profile::destination)),
+        Err(_) => via.extend(p.jump.iter().map(|j| {
+            match j {
+                fero_core::config::JumpHost::Profile(id) => profiles
+                    .get(id)
+                    .map(Profile::destination)
+                    .or_else(|| hosts.get(id).map(|h| h.profile.destination()))
+                    .unwrap_or_else(|| id.clone()),
+                fero_core::config::JumpHost::Destination(d) => d.clone(),
+                _ => String::new(),
+            }
+        })),
+    }
+    crate::connlog::Entry {
+        time: crate::connlog::now(),
+        kind: crate::connlog::Kind::Connected,
+        protocol: "ssh".to_owned(),
+        name: tab.name.clone().unwrap_or_else(|| p.name.clone()),
+        address: p.destination(),
+        via: via.join(" > "),
+        host_key: tab.session.host_key(),
+        details: String::new(),
+        target: p.id.clone(),
+    }
+}
+
+/// What happened to `tab`'s connection since the log last looked, as
+/// entries to add. `closing`: FeroShell ends it now, saying this.
+fn connlog_events(
+    profiles: &fero_core::config::ProfileList,
+    hosts: &SshConfig,
+    tab: &mut Tab,
+    closing: Option<&str>,
+) -> Vec<crate::connlog::Entry> {
+    use crate::connlog::{Kind, duration, now, reason};
+    let mut out = Vec::new();
+    if tab.playback.is_some() {
+        return out;
+    }
+    if tab.connlog.generation != tab.generation {
+        tab.connlog = TabLog {
+            generation: tab.generation,
+            ..TabLog::default()
+        };
+    }
+    if tab.connlog.ended {
+        return out;
+    }
+    let status = tab.session.status();
+    let finished = status.is_finished();
+    // Up now, or was (a connection that ended between two looks).
+    if tab.connlog.up_since.is_none()
+        && (matches!(status, Status::Connected(_)) || (finished && tab.session.was_connected()))
+    {
+        let e = connlog_base(profiles, hosts, tab);
+        tab.connlog.up_since = Some(e.time);
+        out.push(e);
+    }
+    if !finished && closing.is_none() {
+        return out;
+    }
+    tab.connlog.ended = true;
+    let mut e = connlog_base(profiles, hosts, tab);
+    let up = tab.connlog.up_since;
+    let why = match (closing, &status) {
+        (Some(c), _) if up.is_some() => format!("{c}."),
+        (Some(c), _) => format!("{c} before the login finished."),
+        (None, Status::Closed(m) | Status::Lost(m)) => reason(m),
+        (None, Status::Failed(f)) => reason(&f.summary()),
+        (None, _) => String::new(),
+    };
+    if let Status::Failed(
+        Failure::HostKeyChanged { presented: k, .. }
+        | Failure::HostKeyRevoked { fingerprint: k, .. },
+    ) = &status
+        && e.host_key.is_empty()
+    {
+        e.host_key.clone_from(k);
+    }
+    match up {
+        Some(since) => {
+            e.kind = if closing.is_none() && matches!(status, Status::Lost(_)) {
+                Kind::Lost
+            } else {
+                Kind::Disconnected
+            };
+            let up_for = format!("Up {}.", duration(now().saturating_sub(since)));
+            e.details = if why.is_empty() {
+                up_for
+            } else {
+                format!("{up_for} {why}")
+            };
+        }
+        None => {
+            e.kind = Kind::Failed;
+            e.details = why;
+        }
+    }
+    out.push(e);
+    out
 }
 
 impl Tab {
@@ -469,6 +601,9 @@ struct Toast {
 pub struct App {
     runtime: tokio::runtime::Runtime,
     paths: Paths,
+    /// The connection log (Connection log tool).
+    connlog: crate::connlog::Store,
+    connlog_page: crate::connlog_ui::Page,
     keychain: Arc<dyn Secrets>,
     settings: SettingsFile,
     profiles: ProfileStore,
@@ -613,6 +748,8 @@ impl App {
         let themes = crate::theme::Library::load(&startup.paths.config_dir.join("themes"));
         let mut app = Self {
             runtime,
+            connlog: crate::connlog::Store::open(startup.paths.connection_log.clone()),
+            connlog_page: crate::connlog_ui::Page::default(),
             paths: startup.paths,
             keychain: Arc::new(Keychain::new()),
             side_pane_open: settings.settings.side_pane_open,
@@ -845,6 +982,7 @@ impl App {
             playback: Some(path.unwrap_or_default()),
             find: None,
             name: None,
+            connlog: TabLog::default(),
         };
         self.layouts.insert(tab.group, Layout::single(tab.id));
         self.tabs.push(tab);
@@ -1164,6 +1302,7 @@ impl App {
             playback: None,
             find: None,
             name: None,
+            connlog: TabLog::default(),
         }
     }
 
@@ -1714,6 +1853,82 @@ impl App {
             .iter_mut()
             .chain(&mut self.hidden)
             .find(|t| t.id == id)
+    }
+
+    /// Bring the connection log up to date with every terminal; with
+    /// `closing`, FeroShell ends that terminal's connection now, saying
+    /// why.
+    fn connlog_track(&mut self, closing: Option<(u64, &str)>) {
+        let profiles = &self.profiles.list;
+        let hosts = &self.ssh_config;
+        let mut new = Vec::new();
+        for tab in self.tabs.iter_mut().chain(self.hidden.iter_mut()) {
+            match closing {
+                Some((id, why)) if id == tab.id => {
+                    new.extend(connlog_events(profiles, hosts, tab, Some(why)))
+                }
+                Some(_) => {}
+                None => new.extend(connlog_events(profiles, hosts, tab, None)),
+            }
+        }
+        for e in &new {
+            self.connlog.add(e);
+        }
+    }
+
+    /// Do what the Connection log tool asked.
+    fn connlog_pick(&mut self, pick: crate::connlog_ui::Pick) {
+        use crate::connlog_ui::Pick;
+        let status = match pick {
+            Pick::Connect(e) => {
+                let profile = self
+                    .profiles
+                    .list
+                    .get(&e.target)
+                    .cloned()
+                    .or_else(|| self.ssh_config.get(&e.target).map(|h| h.profile.clone()))
+                    .or_else(|| self.ssh_config.resolve(&e.name).map(|h| h.profile));
+                match profile {
+                    Some(p) => {
+                        self.actions.push(Action::Connect(p));
+                        None
+                    }
+                    None => Some(format!(
+                        "\u{201c}{}\u{201d} is no longer a saved session or a host in ~/.ssh/config.",
+                        e.name
+                    )),
+                }
+            }
+            Pick::Reload => {
+                self.connlog.reload();
+                None
+            }
+            Pick::SaveCsv(rows) => {
+                let refs: Vec<&crate::connlog::Entry> = rows.iter().collect();
+                let stamp = jiff::ZonedDateTime::now()
+                    .strftime("%Y%m%d-%H%M%S")
+                    .to_string();
+                let path = self
+                    .settings
+                    .settings
+                    .download_dir()
+                    .join(format!("feroshell-connections-{stamp}.csv"));
+                Some(
+                    match feroshell_platform::write_file_atomic(
+                        &path,
+                        crate::connlog::csv(&refs).as_bytes(),
+                    ) {
+                        Ok(()) => format!("Saved {} as {}.", rows.len(), path.display()),
+                        Err(e) => format!("Not saved: {}: {e}", path.display()),
+                    },
+                )
+            }
+            Pick::Delete(rows) => Some(match self.connlog.remove(&rows) {
+                Ok(n) => format!("Deleted {n} {}.", if n == 1 { "entry" } else { "entries" }),
+                Err(e) => format!("Not deleted: {}: {e}", self.connlog.path().display()),
+            }),
+        };
+        self.connlog_page.status = status;
     }
 
     /// Take terminal `id` out of the tab list and its tab's layout (the
@@ -4030,6 +4245,7 @@ impl App {
             l.focused = t.id;
         }
         self.retries(ctx);
+        self.connlog_track(None);
         let keychain_name = Keychain::backend_name();
         let mut toasts = Vec::new();
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
@@ -4543,6 +4759,7 @@ impl App {
                     ctx.request_repaint();
                 }
                 Action::ForceCloseTab(id) => {
+                    self.connlog_track(Some((id, "Closed in FeroShell")));
                     self.files.forget_tab(id);
                     if self.detach(id).is_none() {
                         self.hidden.retain(|t| t.id != id);
@@ -4644,6 +4861,7 @@ impl App {
                     self.toast("Home starts a recording over");
                 }
                 Action::Reconnect(id) => {
+                    self.connlog_track(Some((id, "Reconnected in FeroShell")));
                     self.files.forget_tab(id);
                     if let Some(i) = self.tab_index(id) {
                         let mut profile = self.tabs[i].profile.clone();
@@ -5316,6 +5534,7 @@ impl eframe::App for App {
             }
         }
         let mut file_toasts = Vec::new();
+        let mut connlog_pick = None;
         if self.side_pane_open {
             let paths = self.paths.clone();
             let log_folder = self.log_dir();
@@ -5349,12 +5568,26 @@ impl eframe::App for App {
                     .tabs
                     .get(self.active)
                     .map(|t| t.session.forwards().len()),
+                Page::ConnectionLog => Some(self.connlog.log().len()),
                 _ => None,
             };
-            let r = egui::Panel::left("side")
+            // The connection log is a wide list (FeroSSH's columns): a
+            // pane of its own, most of the window wide, so the other tools
+            // keep their width.
+            let wide = self.side_pane.page == Page::ConnectionLog;
+            let (panel_id, width) = if wide {
+                let table: f32 = crate::connlog::Column::ALL.iter().map(|c| c.width()).sum();
+                (
+                    "side-connlog",
+                    (table + 30.0).min(ui.available_width() * 0.8),
+                )
+            } else {
+                ("side", self.settings.settings.side_pane_width)
+            };
+            let r = egui::Panel::left(panel_id)
                 .resizable(true)
-                .default_size(self.settings.settings.side_pane_width)
-                .size_range(160.0..=800.0)
+                .default_size(width)
+                .size_range(160.0..=2400.0)
                 .show(ui, |ui| {
                     let action = self.side_pane.show(
                         ui,
@@ -5414,6 +5647,9 @@ impl eframe::App for App {
                         let dir = self.settings.settings.download_dir();
                         file_toasts = self.files.show(ui, self.runtime.handle(), tab, &dir).toasts;
                     }
+                    if self.side_pane.page == Page::ConnectionLog {
+                        connlog_pick = self.connlog_page.show(ui, &self.connlog);
+                    }
                     if self.side_pane.page == Page::Forwards {
                         let tab = self.tabs.get(self.active);
                         let info = tab.map(|t| ForwardsTab {
@@ -5429,7 +5665,12 @@ impl eframe::App for App {
                     }
                     action
                 });
-            self.settings.settings.side_pane_width = r.response.rect.width().round();
+            if !wide {
+                self.settings.settings.side_pane_width = r.response.rect.width().round();
+            }
+            if let Some(p) = connlog_pick.take() {
+                self.connlog_pick(p);
+            }
             match r.inner {
                 Some(PaneAction::Connect(id)) => {
                     if let Some(p) = self.profiles.list.get(&id) {
@@ -5537,6 +5778,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let ids: Vec<u64> = self.tabs.iter().chain(&self.hidden).map(|t| t.id).collect();
+        for id in ids {
+            self.connlog_track(Some((id, "FeroShell was closed")));
+        }
         if self.settings.settings.reopen_last_layout {
             let path = self.last_layout_path();
             match self.capture_workspace() {

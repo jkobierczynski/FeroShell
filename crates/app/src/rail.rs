@@ -28,11 +28,12 @@ pub enum RailItem {
 
 /// The tools, top to bottom; the command palette sits at the bottom, above
 /// the pin (FeroSSH's order). Settings is a menu, as in FeroSSH.
-const TOP: [Page; 5] = [
+const TOP: [Page; 6] = [
     Page::Sessions,
     Page::Live,
     Page::Files,
     Page::Forwards,
+    Page::ConnectionLog,
     Page::Logs,
 ];
 
@@ -47,6 +48,7 @@ impl RailItem {
             RailItem::Tool(Page::Forwards) => "Port forwards",
             RailItem::Tool(Page::Settings) => "Settings",
             RailItem::Tool(Page::Palette) => "Command palette",
+            RailItem::Tool(Page::ConnectionLog) => "Connection log",
             RailItem::Tool(Page::Logs) => "Logs and recordings",
             RailItem::Pin if pinned => "Tools stay open (click: a click in a terminal closes them)",
             RailItem::Pin => "Tools close after use (click: keep them open)",
@@ -221,6 +223,13 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
                 Color32::from_rgb(0xe0, 0x50, 0x50),
             );
         }
+        // A bulleted list (FeroSSH's icon for the connection log).
+        RailItem::Tool(Page::ConnectionLog) => {
+            for y in [0.15, 0.5, 0.85] {
+                p.circle_filled(at(0.08, y), w * 0.07, s.color);
+                p.line_segment([at(0.3, y), at(1.0, y)], s);
+            }
+        }
         // A gear: a ring with eight teeth.
         RailItem::Tool(Page::Settings) => {
             let centre = r.center();
@@ -272,14 +281,15 @@ mod tests {
                 RailItem::Tool(Page::Live),
                 RailItem::Tool(Page::Files),
                 RailItem::Tool(Page::Forwards),
+                RailItem::Tool(Page::ConnectionLog),
                 RailItem::Tool(Page::Logs),
                 RailItem::Pin,
                 RailItem::Tool(Page::Palette),
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
-        assert_eq!(l[5].1.max.y, 596.0, "the pin is lowest");
-        assert!(l[6].1.max.y < l[5].1.min.y);
+        assert_eq!(l[6].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[7].1.max.y < l[6].1.min.y);
     }
 
     #[test]

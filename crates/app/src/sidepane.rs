@@ -25,6 +25,9 @@ pub enum Page {
     Forwards,
     /// Settings.
     Settings,
+    /// The connection log: every connection, how and why it ended
+    /// (drawn by the app).
+    ConnectionLog,
     /// Logs and recordings in the log folder.
     Logs,
     /// The command palette (drawn by the app).
@@ -132,6 +135,7 @@ impl SidePane {
                     Page::Files => "File transfer",
                     Page::Forwards => "Port forwards",
                     Page::Settings => "Settings",
+                    Page::ConnectionLog => "Connection log",
                     Page::Logs => "Logs and recordings",
                     Page::Palette => "Command palette",
                 },
@@ -144,13 +148,14 @@ impl SidePane {
                 ui.selectable_value(&mut self.page, Page::Files, "Files");
                 ui.selectable_value(&mut self.page, Page::Forwards, "Forwards");
                 ui.selectable_value(&mut self.page, Page::Settings, "Settings");
+                ui.selectable_value(&mut self.page, Page::ConnectionLog, "Connection log");
                 ui.selectable_value(&mut self.page, Page::Logs, "Logs");
             });
             ui.separator();
         }
         match self.page {
             Page::Sessions => self.sessions(ui, profiles, ssh_hosts),
-            Page::Live | Page::Files | Page::Forwards | Page::Palette => None,
+            Page::Live | Page::Files | Page::Forwards | Page::ConnectionLog | Page::Palette => None,
             Page::Logs => self.logs_page(ui, files.log_folder),
             Page::Settings => {
                 egui::ScrollArea::vertical()

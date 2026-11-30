@@ -18,6 +18,8 @@ mod app;
 mod broadcast;
 mod cast;
 mod connections;
+mod connlog;
+mod connlog_ui;
 mod dialogs;
 mod dns;
 mod escape;
