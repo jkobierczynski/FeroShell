@@ -6030,8 +6030,10 @@ mod tests {
 
     use super::*;
 
-    fn setup(ssh_config: &str) -> (ProfileStore, SshConfig) {
-        let dir = std::env::temp_dir().join(format!("feroshell-sftp-{}", std::process::id()));
+    /// A store and an ssh_config of `ssh_config`, in a folder of the test's
+    /// own: tests run at the same time and must not share the file.
+    fn setup(test: &str, ssh_config: &str) -> (ProfileStore, SshConfig) {
+        let dir = std::env::temp_dir().join(format!("feroshell-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config");
         std::fs::write(&path, ssh_config).unwrap();
@@ -6042,7 +6044,10 @@ mod tests {
 
     #[test]
     fn an_sftp_address_is_a_file_transfer_only_profile_named_after_it() {
-        let (store, hosts) = setup("Host box\n    HostName 10.0.0.9\n    Port 2222\n    User up\n");
+        let (store, hosts) = setup(
+            "sftp-address",
+            "Host box\n    HostName 10.0.0.9\n    Port 2222\n    User up\n",
+        );
         let p = sftp_profile("sftp://box/~/drop", &store, &hosts, "me").unwrap();
         assert_eq!(p.kind, Kind::Sftp);
         assert_eq!(p.name, "sftp://box/~/drop");
@@ -6065,7 +6070,7 @@ mod tests {
 
     #[test]
     fn only_sftp_addresses_make_file_transfer_only_profiles() {
-        let (store, hosts) = setup("");
+        let (store, hosts) = setup("sftp-only", "");
         assert!(sftp_profile("ssh://box", &store, &hosts, "me").is_err());
         assert!(sftp_profile("sftp://", &store, &hosts, "me").is_err());
         // The command line takes both.
