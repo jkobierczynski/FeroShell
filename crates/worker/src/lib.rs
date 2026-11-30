@@ -536,8 +536,11 @@ async fn connect_session(w: &Arc<Worker>, mux: &Mux, c: feroshell_ipc::Connect) 
     if w.session.read().await.is_some() {
         return Reply::Error(ErrorInfo::Other("already connected".into()));
     }
-    let mut options = ConnectOptions::new(c.host, c.port, c.user)
-        .with_algorithms(AlgorithmPolicy::default().with_rsa_sha2(c.allow_rsa_sha2));
+    let mut options = ConnectOptions::new(c.host, c.port, c.user).with_algorithms(
+        AlgorithmPolicy::default()
+            .with_rsa_sha2(c.allow_rsa_sha2)
+            .with_legacy(c.legacy),
+    );
     options.keepalive_interval = secs(c.keepalive_secs);
     options.keepalive_max = usize::try_from(c.keepalive_max).unwrap_or(3);
     options.connect_timeout = secs(c.timeout_secs);
@@ -554,6 +557,7 @@ async fn connect_session(w: &Arc<Worker>, mux: &Mux, c: feroshell_ipc::Connect) 
                     kex: n.kex,
                     host_key: n.host_key,
                     cipher: n.cipher,
+                    mac: n.mac,
                 });
             *w.session.write().await = Some(s);
             tokio::spawn(watch_end(w.clone(), mux.clone()));

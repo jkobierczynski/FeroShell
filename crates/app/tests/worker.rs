@@ -87,6 +87,7 @@ async fn the_worker_asks_for_its_transport_and_reports_failure() {
         port: 22,
         user: "me".into(),
         allow_rsa_sha2: false,
+        legacy: false,
         keepalive_secs: 30,
         keepalive_max: 3,
         timeout_secs: 10,

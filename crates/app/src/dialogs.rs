@@ -707,6 +707,15 @@ impl Editor {
                     );
                     ui.weak("Only for older servers that have no Ed25519 or ECDSA key. ssh-rsa with SHA-1 is never used.");
                     ui.checkbox(
+                        &mut self.profile.legacy_algorithms,
+                        "Allow older algorithms (ECDH over NIST curves, DH groups, AES-CTR)",
+                    )
+                    .on_hover_text(
+                        "For switches and appliances with nothing newer. Offered after the \
+                         modern ones; the status bar says when they are used. Never SHA-1, CBC \
+                         or DSA.",
+                    );
+                    ui.checkbox(
                         &mut self.profile.forward_agent,
                         "Forward the SSH agent (asks before every signature)",
                     )

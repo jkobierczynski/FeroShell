@@ -20,6 +20,7 @@ pub(crate) fn samples() -> Vec<Message> {
                 port: 2222,
                 user: "me".into(),
                 allow_rsa_sha2: true,
+                legacy: true,
                 keepalive_secs: 30,
                 keepalive_max: 3,
                 timeout_secs: 0,
@@ -239,6 +240,7 @@ pub(crate) fn samples() -> Vec<Message> {
             kex: "mlkem768x25519-sha256".into(),
             host_key: "ssh-ed25519".into(),
             cipher: "chacha20-poly1305@openssh.com".into(),
+            mac: "none".into(),
         }),
         Reply::Auth(AuthResult::Success),
         Reply::Auth(AuthResult::Failure {

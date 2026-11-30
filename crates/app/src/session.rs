@@ -1404,7 +1404,20 @@ async fn run(
         } else {
             ""
         };
-        format!("{} · {} · {}{sandbox}{joined}", n.kex, n.host_key, n.cipher)
+        let old: Vec<&str> = [&n.kex, &n.cipher, &n.mac]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|a| fero_core::ssh::is_legacy(a))
+            .collect();
+        let legacy = if old.is_empty() {
+            String::new()
+        } else {
+            format!(" · ⚠ older algorithms: {}", old.join(", "))
+        };
+        format!(
+            "{} · {} · {}{sandbox}{joined}{legacy}",
+            n.kex, n.host_key, n.cipher
+        )
     };
     shared.set_status(Status::Connected(summary));
     let mut forwarder = Forwarder::new(
@@ -2001,6 +2014,16 @@ async fn connect_one(
             e if e.is_transient() => Failure::Unreachable(unreachable_text(&e)),
             e => other(e),
         })
+        .map_err(|f| match f {
+            Failure::Other(m) if !options.algorithms.legacy && legacy_would_help(&m) => {
+                Failure::Other(format!(
+                    "{m}\n\nThis server only offers older algorithms. To connect, turn on \
+                     \"Allow older algorithms\" in the session's Advanced settings (for a host \
+                     from ~/.ssh/config: name them in its KexAlgorithms, Ciphers or MACs)."
+                ))
+            }
+            f => f,
+        })
         .map_err(|f| match (f, command_said.as_deref()) {
             // What the ProxyCommand printed says more than the SSH error.
             (Failure::Unreachable(m) | Failure::Other(m), Some(said)) => {
@@ -2014,6 +2037,17 @@ async fn connect_one(
     shared.set_status(Status::Authenticating);
     authenticate(&session, profile, cfg.offer_keychain, secrets, shared).await?;
     Ok(session)
+}
+
+/// Whether a failed negotiation names an algorithm the legacy switch would
+/// offer (russh says "No common … - ours: [..], theirs: [..]").
+fn legacy_would_help(message: &str) -> bool {
+    message.contains("No common")
+        && message.split("theirs:").nth(1).is_some_and(|theirs| {
+            fero_core::ssh::LEGACY_ALGORITHMS
+                .iter()
+                .any(|a| theirs.contains(&format!("\"{a}\"")))
+        })
 }
 
 fn remaining(r: &AuthResult) -> &[AuthMethod] {
@@ -2329,6 +2363,19 @@ async fn key_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_hint_only_when_the_server_offers_an_older_algorithm() {
+        assert!(legacy_would_help(
+            r#"SSH error: No common Kex algorithm - ours: ["curve25519-sha256"], theirs: ["ecdh-sha2-nistp256", "ext-info-s"]"#
+        ));
+        assert!(!legacy_would_help(
+            r#"SSH error: No common Kex algorithm - ours: ["curve25519-sha256"], theirs: ["diffie-hellman-group1-sha1"]"#
+        ));
+        assert!(!legacy_would_help(
+            "SSH error: connection reset ecdh-sha2-nistp256"
+        ));
+    }
 
     #[test]
     fn player_keys() {
