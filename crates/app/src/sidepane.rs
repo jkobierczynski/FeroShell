@@ -14,9 +14,11 @@ use crate::splits::MAX_PANES;
 /// Which page the side pane shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Page {
-    /// Saved sessions.
+    /// Saved sessions: the connection manager.
     #[default]
     Sessions,
+    /// The terminals open now: the session manager (drawn by the app).
+    Live,
     /// SFTP browser of the active tab (drawn by the app).
     Files,
     /// Port forwards of the active tab (drawn by the app).
@@ -116,15 +118,17 @@ impl SidePane {
         if settings.tools_rail {
             // The rail picks the page; the pane says which it is.
             ui.heading(match self.page {
-                Page::Sessions => "Sessions",
-                Page::Files => "Files",
+                Page::Sessions => "Connection manager",
+                Page::Live => "Session manager",
+                Page::Files => "File transfer",
                 Page::Forwards => "Port forwards",
                 Page::Settings => "Settings",
                 Page::Logs => "Logs and recordings",
             });
         } else {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.page, Page::Sessions, "Sessions");
+                ui.selectable_value(&mut self.page, Page::Sessions, "Connections");
+                ui.selectable_value(&mut self.page, Page::Live, "Sessions");
                 ui.selectable_value(&mut self.page, Page::Files, "Files");
                 ui.selectable_value(&mut self.page, Page::Forwards, "Forwards");
                 ui.selectable_value(&mut self.page, Page::Settings, "Settings");
@@ -134,7 +138,7 @@ impl SidePane {
         ui.separator();
         match self.page {
             Page::Sessions => self.sessions(ui, profiles, ssh_hosts),
-            Page::Files | Page::Forwards => None,
+            Page::Live | Page::Files | Page::Forwards => None,
             Page::Logs => self.logs_page(ui, files.log_folder),
             Page::Settings => {
                 egui::ScrollArea::vertical()

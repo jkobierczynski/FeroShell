@@ -27,15 +27,22 @@ pub enum RailItem {
 }
 
 /// The tools, top to bottom; Settings sits at the bottom, above the pin.
-const TOP: [Page; 4] = [Page::Sessions, Page::Files, Page::Forwards, Page::Logs];
+const TOP: [Page; 5] = [
+    Page::Sessions,
+    Page::Live,
+    Page::Files,
+    Page::Forwards,
+    Page::Logs,
+];
 
 impl RailItem {
     /// The tooltip, without the shortcut.
     #[must_use]
     pub fn name(self, pinned: bool) -> &'static str {
         match self {
-            RailItem::Tool(Page::Sessions) => "Sessions",
-            RailItem::Tool(Page::Files) => "Files (SFTP)",
+            RailItem::Tool(Page::Sessions) => "Connection manager",
+            RailItem::Tool(Page::Live) => "Session manager",
+            RailItem::Tool(Page::Files) => "File transfer",
             RailItem::Tool(Page::Forwards) => "Port forwards",
             RailItem::Tool(Page::Settings) => "Settings",
             RailItem::Tool(Page::Logs) => "Logs and recordings",
@@ -59,6 +66,7 @@ pub struct Look {
 fn shortcut(item: RailItem, mac: bool) -> Option<String> {
     let key = match item {
         RailItem::Tool(Page::Sessions) => "B",
+        RailItem::Tool(Page::Live) => "S",
         RailItem::Tool(Page::Files) => "F",
         RailItem::Tool(Page::Forwards) => "P",
         _ => return None,
@@ -166,6 +174,16 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
                 p.circle_filled(at(0.8, y + 0.14), 1.4, c);
             }
         }
+        // A terminal window: a title bar, a prompt and a cursor (FeroSSH's
+        // CommandPrompt).
+        RailItem::Tool(Page::Live) => {
+            let win = Rect::from_min_max(at(0.0, 0.08), at(1.0, 0.92));
+            p.rect_stroke(win, 2.0, s, egui::StrokeKind::Middle);
+            p.line_segment([at(0.0, 0.28), at(1.0, 0.28)], s);
+            p.line_segment([at(0.18, 0.45), at(0.36, 0.6)], s);
+            p.line_segment([at(0.36, 0.6), at(0.18, 0.75)], s);
+            p.line_segment([at(0.45, 0.76), at(0.75, 0.76)], s);
+        }
         // A folder.
         RailItem::Tool(Page::Files) => {
             let pts = vec![
@@ -247,6 +265,7 @@ mod tests {
             items,
             [
                 RailItem::Tool(Page::Sessions),
+                RailItem::Tool(Page::Live),
                 RailItem::Tool(Page::Files),
                 RailItem::Tool(Page::Forwards),
                 RailItem::Tool(Page::Logs),
@@ -255,13 +274,13 @@ mod tests {
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
-        assert_eq!(l[4].1.max.y, 596.0, "the pin is lowest");
-        assert!(l[5].1.max.y < l[4].1.min.y);
+        assert_eq!(l[5].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[6].1.max.y < l[5].1.min.y);
     }
 
     #[test]
     fn a_short_window_keeps_the_tools() {
-        let l = layout(Pos2::ZERO, 160.0);
-        assert_eq!(l.len(), 4);
+        let l = layout(Pos2::ZERO, 200.0);
+        assert_eq!(l.len(), TOP.len(), "no room for Settings and the pin");
     }
 }

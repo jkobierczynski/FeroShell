@@ -36,6 +36,7 @@ mod render;
 mod seal;
 mod selection;
 mod session;
+mod sessions;
 mod settings;
 mod shell;
 mod sidepane;
