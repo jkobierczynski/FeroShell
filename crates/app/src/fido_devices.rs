@@ -36,6 +36,54 @@ pub fn devices() -> Result<Vec<feroshell_fido::Device>, feroshell_fido::Error> {
     feroshell_fido::devices()
 }
 
+/// Real security keys on Windows go through Windows' own security key
+/// service, which shows its own PIN and touch dialogs (and can use a
+/// phone); the software key never does.
+pub fn through_windows() -> bool {
+    #[cfg(feature = "soft-security-key")]
+    if soft::key().is_some() {
+        return false;
+    }
+    cfg!(windows)
+}
+
+/// Sign through Windows (see [`through_windows`]).
+///
+/// # Errors
+/// Cancelled, the wrong key, or Windows failed; elsewhere, always.
+pub fn windows_sign(
+    key: &russh::keys::ssh_key::PrivateKey,
+    data: &[u8],
+) -> Result<russh::keys::ssh_key::Signature, feroshell_fido::Error> {
+    #[cfg(windows)]
+    {
+        feroshell_fido::windows::sign(key, data)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (key, data);
+        Err(feroshell_fido::Error::Unsupported("only on Windows"))
+    }
+}
+
+/// Make a key through Windows (see [`through_windows`]).
+///
+/// # Errors
+/// Cancelled, or Windows or the key refused; elsewhere, always.
+pub fn windows_enroll(
+    e: &feroshell_fido::ssh::Enrollment,
+) -> Result<russh::keys::ssh_key::PrivateKey, feroshell_fido::Error> {
+    #[cfg(windows)]
+    {
+        feroshell_fido::windows::enroll(e)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        Err(feroshell_fido::Error::Unsupported("only on Windows"))
+    }
+}
+
 #[cfg(feature = "soft-security-key")]
 mod soft {
     use std::path::Path;

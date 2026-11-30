@@ -37,7 +37,7 @@ pub enum KeyType {
 }
 
 impl KeyType {
-    fn cose(self) -> i64 {
+    pub(crate) fn cose(self) -> i64 {
         match self {
             KeyType::Ed25519 => COSE_EDDSA,
             KeyType::EcdsaP256 => COSE_ES256,
@@ -82,9 +82,7 @@ impl Enrollment {
 /// The key refused or failed; the user cancelled; the key cannot make
 /// keys of this type.
 pub fn enroll(dev: &mut Device, e: &Enrollment, prompts: &dyn Prompts) -> Result<PrivateKey> {
-    if !e.application.starts_with("ssh:") || e.application.len() > 64 {
-        return Err(Error::Protocol("the application must start with ssh:"));
-    }
+    check_application(&e.application)?;
     let info = ctap2::get_info(dev)?;
     if let Some(algs) = &info.algorithms
         && !algs.contains(&e.key_type.cose())
@@ -133,6 +131,11 @@ pub fn enroll(dev: &mut Device, e: &Enrollment, prompts: &dyn Prompts) -> Result
             r => break r?,
         }
     };
+    key_from_credential(e, cred)
+}
+
+/// The key file for a credential the security key made for `e`.
+pub(crate) fn key_from_credential(e: &Enrollment, cred: ctap2::Credential) -> Result<PrivateKey> {
     let mut flags = 0;
     if e.touch_required {
         flags |= USER_PRESENCE_REQUIRED;
@@ -169,15 +172,23 @@ pub fn enroll(dev: &mut Device, e: &Enrollment, prompts: &dyn Prompts) -> Result
     Ok(PrivateKey::new(keypair, e.comment.clone())?)
 }
 
+/// An SSH application string: `ssh:` and at most 64 bytes.
+pub(crate) fn check_application(application: &str) -> Result<()> {
+    if !application.starts_with("ssh:") || application.len() > 64 {
+        return Err(Error::Protocol("the application must start with ssh:"));
+    }
+    Ok(())
+}
+
 /// What a key file holds: application, credential id, flags.
-struct SkParts<'a> {
-    application: &'a str,
-    key_handle: &'a [u8],
-    flags: u8,
+pub(crate) struct SkParts<'a> {
+    pub(crate) application: &'a str,
+    pub(crate) key_handle: &'a [u8],
+    pub(crate) flags: u8,
     algorithm: Algorithm,
 }
 
-fn parts(key: &PrivateKey) -> Result<SkParts<'_>> {
+pub(crate) fn parts(key: &PrivateKey) -> Result<SkParts<'_>> {
     match key.key_data() {
         KeypairData::SkEd25519(k) => Ok(SkParts {
             application: k.public().application(),
@@ -283,7 +294,18 @@ pub fn sign(
             r => break r?,
         }
     };
-    if verify && a.flags & FLAG_UV == 0 {
+    signature_from_assertion(key, data, &a)
+}
+
+/// The SSH signature for an assertion over `SHA256(data)` with `key`,
+/// checked before it is used.
+pub(crate) fn signature_from_assertion(
+    key: &PrivateKey,
+    data: &[u8],
+    a: &ctap2::Assertion,
+) -> Result<Signature> {
+    let p = parts(key)?;
+    if p.flags & USER_VERIFICATION_REQUIRED != 0 && a.flags & FLAG_UV == 0 {
         return Err(Error::Protocol("the key did not verify the PIN"));
     }
     let raw = match p.algorithm {

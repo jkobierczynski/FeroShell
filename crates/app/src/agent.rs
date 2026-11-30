@@ -70,6 +70,12 @@ pub trait SecurityKeyUi: feroshell_fido::Prompts + Send + Sync {
     fn devices(&self) -> Result<Vec<feroshell_fido::Device>, feroshell_fido::Error> {
         crate::fido_devices::devices()
     }
+
+    /// Sign through Windows' security key service instead of
+    /// [`Self::devices`] (real keys on Windows).
+    fn through_windows(&self) -> bool {
+        crate::fido_devices::through_windows()
+    }
 }
 
 /// The rules for one authentication.
@@ -102,9 +108,13 @@ fn sign_with_security_key(
     data: &[u8],
     ui: &dyn SecurityKeyUi,
 ) -> Result<Vec<u8>, feroshell_fido::Error> {
-    let devices = ui.devices()?;
-    let mut dev = feroshell_fido::device_for(devices, key)?;
-    let sig = feroshell_fido::ssh::sign(&mut dev, key, data, ui)?;
+    let sig = if ui.through_windows() {
+        crate::fido_devices::windows_sign(key, data)?
+    } else {
+        let devices = ui.devices()?;
+        let mut dev = feroshell_fido::device_for(devices, key)?;
+        feroshell_fido::ssh::sign(&mut dev, key, data, ui)?
+    };
     sig.encode_vec()
         .map_err(|_| feroshell_fido::Error::Protocol("cannot encode the signature"))
 }
@@ -417,6 +427,9 @@ mod tests {
                 self.key.transport(),
                 "soft".into(),
             )?])
+        }
+        fn through_windows(&self) -> bool {
+            false
         }
     }
 

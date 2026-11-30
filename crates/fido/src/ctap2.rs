@@ -371,7 +371,20 @@ pub fn get_assertion(
         .get(2)
         .and_then(Value::as_bytes)
         .ok_or(Error::Protocol("no authData"))?;
-    // SSH signs exactly rpIdHash, flags and counter: no extensions.
+    let signature = r
+        .get(3)
+        .and_then(Value::as_bytes)
+        .ok_or(Error::Protocol("no signature"))?;
+    assertion(auth_data, signature, rp_id)
+}
+
+/// An assertion's authenticator data (rpIdHash, flags, counter) and
+/// signature, checked for `rp_id`.
+///
+/// # Errors
+/// Extensions or a wrong length (SSH signs exactly those 37 bytes), or
+/// another relying party.
+pub fn assertion(auth_data: &[u8], signature: &[u8], rp_id: &str) -> Result<Assertion> {
     if auth_data.len() != 37 {
         return Err(Error::Protocol(
             "authData with extensions or of a wrong length",
@@ -380,10 +393,6 @@ pub fn get_assertion(
     if auth_data[..32] != Sha256::digest(rp_id.as_bytes())[..] {
         return Err(Error::Protocol("authData is for another relying party"));
     }
-    let signature = r
-        .get(3)
-        .and_then(Value::as_bytes)
-        .ok_or(Error::Protocol("no signature"))?;
     Ok(Assertion {
         flags: auth_data[32],
         counter: u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]),

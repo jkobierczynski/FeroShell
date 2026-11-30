@@ -336,14 +336,22 @@ fn progress(
 
 /// Make the key and write its files; the text to show.
 fn make(e: &Enrollment, path: &Path, prompts: &Shared) -> Result<String, String> {
-    let mut devices = crate::fido_devices::devices().map_err(|e| sentence(&e.to_string()))?;
-    if devices.len() > 1 {
-        return Err("More than one security key is plugged in; leave only the one to use.".into());
-    }
-    let mut dev = devices
-        .pop()
-        .ok_or_else(|| sentence(&feroshell_fido::Error::NoDevice.to_string()))?;
-    let key = feroshell_fido::ssh::enroll(&mut dev, e, prompts).map_err(|e| match e {
+    let made = if crate::fido_devices::through_windows() {
+        // Windows asks for the PIN and touch itself.
+        crate::fido_devices::windows_enroll(e)
+    } else {
+        let mut devices = crate::fido_devices::devices().map_err(|e| sentence(&e.to_string()))?;
+        if devices.len() > 1 {
+            return Err(
+                "More than one security key is plugged in; leave only the one to use.".into(),
+            );
+        }
+        let mut dev = devices
+            .pop()
+            .ok_or_else(|| sentence(&feroshell_fido::Error::NoDevice.to_string()))?;
+        feroshell_fido::ssh::enroll(&mut dev, e, prompts)
+    };
+    let key = made.map_err(|e| match e {
         feroshell_fido::Error::Cancelled => "Cancelled; no key was made.".to_owned(),
         e => format!("No key was made: {e}"),
     })?;

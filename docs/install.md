@@ -958,10 +958,17 @@ Platforms:
   (`1050` is Yubico; use your key's vendor id from `lsusb`), then
   `sudo udevadm control --reload && sudo udevadm trigger`, and plug the
   key in again.
-- **macOS and Windows:** not yet. FeroShell says so when you use a
-  security key there. (macOS needs IOKit, Windows goes through the
-  system's `webauthn.dll`.)
-- Phones (passkeys over Bluetooth and a QR code) are not supported.
+- **Windows (10 version 1903 or later):** through Windows' own security
+  key service (`webauthn.dll`), because Windows lets only administrators
+  talk to security keys directly. Windows shows its own dialogs for the
+  PIN and the touch instead of FeroShell's, and to cancel you use its
+  Cancel. Each login asks for a touch, also for keys made with
+  *no-touch-required*. Ed25519 needs a recent Windows and security key;
+  choose ECDSA P-256 if Windows says it is not supported. Windows also
+  offers "iPhone, iPad or Android device" (QR code and Bluetooth); whether
+  a phone makes usable SSH keys has not been tried.
+- **macOS:** not yet (it needs IOKit). FeroShell says so when you use a
+  security key there.
 
 Security keys in an SSH agent (`ssh-add` of an `sk-` key, with the agent
 as the session's authentication) are passed to the agent like any other
@@ -983,6 +990,15 @@ across runs. It touches itself two seconds after being asked (so Cancel
 can be tried); `FEROSHELL_SOFT_SECURITY_KEY_PIN=1234` gives it a PIN.
 Release builds cannot have it. It protects nothing: anyone with the file
 can log in with its keys, so use it only with test servers.
+
+The software key works the same on Windows (it bypasses Windows'
+service). In `cmd` set the variables with `set`, in PowerShell with
+`$env:`, in the window you start FeroShell from:
+
+```
+set FEROSHELL_SOFT_SECURITY_KEY=%USERPROFILE%\feroshell-test-key
+cargo run -p feroshell --features soft-security-key
+```
 
 ## X11 forwarding
 
