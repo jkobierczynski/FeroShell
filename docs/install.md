@@ -923,6 +923,67 @@ another server or to sign a git commit. Off by default.
   forwarding therefore never shares a connection with one that forwards.
 - A host that asks for an agent no session offered is refused.
 
+## Security keys (FIDO2)
+
+FeroShell logs in with OpenSSH security keys: key files of the kinds
+`sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com`, as
+`ssh-keygen -t ed25519-sk` makes them. Choose the key file in the session
+editor as for any other key. When the server takes the key, FeroShell asks
+in the tab for the security key's PIN (only for keys made with
+*verify-required*, or when the key wants it) and then to touch the key;
+**Cancel** stops the login. The PIN is never stored.
+
+**Tools › New security key…** makes such a key: Ed25519 (or ECDSA P-256
+for older security keys), a file name (`~/.ssh/id_ed25519_sk` by
+default), a comment, and whether every login needs a touch and the PIN. It
+writes the key file and the `.pub` beside it, and never over an existing
+file. The file holds no secret, only the credential id: the private key
+stays on the security key. Keys are not resident (no `-O resident`);
+loading resident keys from the device is not there yet.
+
+FeroShell talks to the security key itself, in pure Rust (no libfido2),
+from the window process; the sandboxed worker only asks it to sign.
+
+Platforms:
+
+- **Linux:** USB security keys through `/dev/hidraw*`. Most distributions
+  give the logged-in user access through `uaccess` (the `libfido2` or
+  `u2f-udev` package). Without it, add a udev rule such as
+  `/etc/udev/rules.d/70-fido.rules`:
+
+  ```
+  KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1050", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+  ```
+
+  (`1050` is Yubico; use your key's vendor id from `lsusb`), then
+  `sudo udevadm control --reload && sudo udevadm trigger`, and plug the
+  key in again.
+- **macOS and Windows:** not yet. FeroShell says so when you use a
+  security key there. (macOS needs IOKit, Windows goes through the
+  system's `webauthn.dll`.)
+- Phones (passkeys over Bluetooth and a QR code) are not supported.
+
+Security keys in an SSH agent (`ssh-add` of an `sk-` key, with the agent
+as the session's authentication) are passed to the agent like any other
+key; this has not been tried with a real key yet.
+
+### Trying it without a security key
+
+A debug build with the `soft-security-key` feature uses a software
+security key instead of real ones when `FEROSHELL_SOFT_SECURITY_KEY` names
+a file:
+
+```
+cargo run -p feroshell --features soft-security-key
+FEROSHELL_SOFT_SECURITY_KEY=~/feroshell-test-key target/debug/feroshell
+```
+
+Its secret is made in that file on first use, so its keys keep working
+across runs. It touches itself two seconds after being asked (so Cancel
+can be tried); `FEROSHELL_SOFT_SECURITY_KEY_PIN=1234` gives it a PIN.
+Release builds cannot have it. It protects nothing: anyone with the file
+can log in with its keys, so use it only with test servers.
+
 ## X11 forwarding
 
 *Forward X11* (session editor, Advanced; or `ForwardX11 yes` in

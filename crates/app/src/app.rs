@@ -335,6 +335,8 @@ enum Action {
     OpenWorkspace(String),
     /// Ask for a name and save the layout as a workspace.
     SaveWorkspace,
+    /// Make an SSH key on a FIDO2 security key.
+    NewSecurityKey,
     OpenWorkspacesFolder,
     /// Move the active tab this many places along the tab bar.
     MoveTabBy(isize),
@@ -547,6 +549,7 @@ pub struct App {
     palette: Option<PaletteState>,
     /// The key bindings editor, while open.
     key_editor: Option<KeyEditor>,
+    new_security_key: Option<crate::newkey::NewSecurityKey>,
 }
 
 /// A tab dragged from the tab strip, as FeroSSH's: along the strip it
@@ -659,6 +662,7 @@ impl App {
             keymap,
             palette: None,
             key_editor: None,
+            new_security_key: None,
         };
         for w in [settings_warning, profiles_warning].into_iter().flatten() {
             app.toast(w);
@@ -2676,6 +2680,7 @@ impl App {
                     true,
                     Action::ShowLogs,
                 );
+                act(ui, "New security key…", None, true, Action::NewSecurityKey);
                 ui.separator();
                 act(
                     ui,
@@ -4204,6 +4209,11 @@ impl App {
                 None => {}
             }
         }
+        if let Some(d) = &mut self.new_security_key
+            && matches!(d.show(ctx), crate::newkey::Outcome::Close)
+        {
+            self.new_security_key = None;
+        }
         if let Some(ed) = &mut self.key_editor {
             match ed.show(ctx, &mut self.keymap) {
                 Some(EditorOutcome::Changed) => {
@@ -4839,6 +4849,9 @@ impl App {
                     self.toast(msg);
                 }
                 Action::Play(path) => self.play(ctx, &path),
+                Action::NewSecurityKey => {
+                    self.new_security_key = Some(crate::newkey::NewSecurityKey::new());
+                }
                 Action::ShowLogs => {
                     self.side_pane_open = true;
                     self.side_pane.page = Page::Logs;

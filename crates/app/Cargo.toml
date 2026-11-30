@@ -49,6 +49,7 @@ sha2 = { version = "0.11", default-features = false }
 regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode"] }
 # The worker process and its pipe (phase 13).
 feroshell-ipc.workspace = true
+feroshell-fido.workspace = true
 feroshell-worker.workspace = true
 # Already in the tree through fero-core (same features): signs logins for
 # the worker with a key it never sees.
@@ -65,5 +66,14 @@ getrandom = "0.4"
 # Starts each worker in its AppContainer, job and mitigations (phase 13d).
 feroshell-appcontainer.workspace = true
 
+[features]
+# A software security key instead of real ones, for trying the security
+# key support without one (debug builds only; see src/fido_devices.rs).
+soft-security-key = ["feroshell-fido/soft-key"]
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The software security key, for the agent tests (never in the app).
+feroshell-fido = { workspace = true, features = ["soft-key"] }

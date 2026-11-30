@@ -47,7 +47,9 @@ fn algorithm_for(key_type: &[u8], flags: u32, allow_rsa_sha2: bool) -> Result<&[
         b"ssh-ed25519"
         | b"ecdsa-sha2-nistp256"
         | b"ecdsa-sha2-nistp384"
-        | b"ecdsa-sha2-nistp521" => {
+        | b"ecdsa-sha2-nistp521"
+        | b"sk-ssh-ed25519@openssh.com"
+        | b"sk-ecdsa-sha2-nistp256@openssh.com" => {
             if flags != 0 {
                 return Err("signature flags on a key that has none");
             }

@@ -330,6 +330,23 @@ pub enum Prompt {
     },
     /// A program on the server asks the forwarded agent for a signature.
     AgentSign(crate::agent_fwd::Question),
+    /// The PIN of a security key (never stored).
+    SecurityKeyPin {
+        /// The key, as its path or fingerprint.
+        key: String,
+        /// Tries the security key has left, if it said.
+        retries: Option<u32>,
+        /// The previous PIN was wrong.
+        retry: bool,
+    },
+    /// Touch the security key; answering (Cancel) stops waiting. Taken
+    /// back when the key was touched.
+    SecurityKeyTouch {
+        /// The key, as its path or fingerprint.
+        key: String,
+        /// Making a new key rather than logging in.
+        enrolling: bool,
+    },
     /// The password of a proxy's user (kept in memory, never stored).
     ProxyPassword {
         /// The proxy, as its URL.
@@ -531,6 +548,14 @@ impl Shared {
 
     /// Show `prompt` and wait for the answer. A closed tab answers `Cancel`.
     async fn ask(&self, prompt: Prompt) -> Answer {
+        let (_, rx) = self.show(prompt);
+        let answer = rx.await.unwrap_or(Answer::Cancel);
+        (self.wake)();
+        answer
+    }
+
+    /// Show `prompt` without waiting for the answer.
+    fn show(&self, prompt: Prompt) -> (u64, oneshot::Receiver<Answer>) {
         let (tx, rx) = oneshot::channel();
         let id = self.next_prompt_id.fetch_add(1, Ordering::Relaxed);
         *lock(&self.prompt) = Some(PendingPrompt {
@@ -539,9 +564,17 @@ impl Shared {
             reply: tx,
         });
         (self.wake)();
-        let answer = rx.await.unwrap_or(Answer::Cancel);
-        (self.wake)();
-        answer
+        (id, rx)
+    }
+
+    /// Take prompt `id` back if it is still shown.
+    fn withdraw(&self, id: u64) {
+        let mut p = lock(&self.prompt);
+        if p.as_ref().is_some_and(|p| p.id == id) {
+            *p = None;
+            drop(p);
+            (self.wake)();
+        }
     }
 }
 
@@ -2406,7 +2439,108 @@ async fn key_file(
     } else {
         decode_private_key(&text, None).map_err(other)?
     };
+    if feroshell_fido::ssh::is_security_key(&key) {
+        let ui = Arc::new(UiSecurityKey::new(shared.clone(), path.to_owned()));
+        let r = session
+            .authenticate_security_key(Arc::new(key), ui.clone())
+            .await;
+        // The worker only hears "agent failure" when the security key did
+        // not sign; say why instead.
+        if !matches!(r, Ok(AuthResult::Success)) {
+            match ui.outcome() {
+                Some(SkOutcome::Cancelled) => return Err(cancelled()),
+                Some(SkOutcome::Failed(why)) => return Err(Failure::Other(why)),
+                Some(SkOutcome::Signed) | None => {}
+            }
+        }
+        return r.map_err(other);
+    }
     session.authenticate_key(Arc::new(key)).await.map_err(other)
+}
+
+/// Asks for a security key's touch and PIN in the tab.
+struct UiSecurityKey {
+    shared: Arc<Shared>,
+    key: String,
+    runtime: tokio::runtime::Handle,
+    /// The touch question on screen.
+    touch: Mutex<Option<u64>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    outcome: Mutex<Option<SkOutcome>>,
+}
+
+/// How the last signature with a security key ended.
+#[derive(Debug, Clone)]
+enum SkOutcome {
+    Signed,
+    Cancelled,
+    Failed(String),
+}
+
+impl UiSecurityKey {
+    fn new(shared: Arc<Shared>, key: String) -> Self {
+        Self {
+            shared,
+            key,
+            runtime: tokio::runtime::Handle::current(),
+            touch: Mutex::new(None),
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn outcome(&self) -> Option<SkOutcome> {
+        lock(&self.outcome).clone()
+    }
+}
+
+impl feroshell_fido::Prompts for UiSecurityKey {
+    fn touch(&self) {
+        let (id, rx) = self.shared.show(Prompt::SecurityKeyTouch {
+            key: self.key.clone(),
+            enrolling: false,
+        });
+        *lock(&self.touch) = Some(id);
+        let cancel = self.cancel.clone();
+        self.runtime.spawn(async move {
+            // Cancel clicked; a question taken back answers nothing.
+            if let Ok(Answer::Cancel) = rx.await {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+
+    fn pin(&self, retries: Option<u32>, wrong: bool) -> Option<Zeroizing<String>> {
+        let answer = self
+            .runtime
+            .block_on(self.shared.ask(Prompt::SecurityKeyPin {
+                key: self.key.clone(),
+                retries,
+                retry: wrong,
+            }));
+        match answer {
+            Answer::Secret { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+impl crate::agent::SecurityKeyUi for UiSecurityKey {
+    fn done(&self, result: Result<(), &feroshell_fido::Error>) {
+        if let Some(id) = lock(&self.touch).take() {
+            self.shared.withdraw(id);
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        *lock(&self.outcome) = Some(match result {
+            Ok(()) => SkOutcome::Signed,
+            Err(feroshell_fido::Error::Cancelled) => SkOutcome::Cancelled,
+            Err(e) => SkOutcome::Failed(format!("security key: {e}")),
+        });
+    }
 }
 
 #[cfg(test)]

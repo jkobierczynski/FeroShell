@@ -21,6 +21,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 feroshell-ipc = { path = "../crates/ipc" }
+feroshell-fido = { path = "../crates/fido" }
 
 [[bin]]
 name = "ipc_decode"
@@ -44,3 +45,17 @@ doc = false
 bench = false
 
 [workspace]
+
+[[bin]]
+name = "fido_cbor"
+path = "fuzz_targets/fido_cbor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fido_answers"
+path = "fuzz_targets/fido_answers.rs"
+test = false
+doc = false
+bench = false
