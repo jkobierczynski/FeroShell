@@ -11,6 +11,9 @@ publish = false
 [dependencies]
 fero-core.workspace = true
 feroshell-ipc.workspace = true
+# Already in the tree through fero-core (same features); host keys for SSHFP
+# and UpdateHostKeys.
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 tokio = { workspace = true, features = ["rt", "io-std", "io-util", "sync", "time", "macros"] }
 zeroize = "1"
 

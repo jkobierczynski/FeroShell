@@ -92,6 +92,8 @@ async fn the_worker_asks_for_its_transport_and_reports_failure() {
         keepalive_max: 3,
         timeout_secs: 10,
         known_hosts: Vec::new(),
+        update_host_keys: true,
+        verify_dns: feroshell_ipc::VerifyDns::No,
     };
     let m = mux.clone();
     let reply =

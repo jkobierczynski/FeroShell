@@ -25,6 +25,8 @@ pub(crate) fn samples() -> Vec<Message> {
                 keepalive_max: 3,
                 timeout_secs: 0,
                 known_hosts: b"|1|abc= ssh-ed25519 AAAA\n".to_vec(),
+                update_host_keys: true,
+                verify_dns: VerifyDns::Ask,
             },
         },
         Message::AuthNone { req: 2 },
@@ -112,6 +114,25 @@ pub(crate) fn samples() -> Vec<Message> {
             port: 22,
             algorithm: "ssh-ed25519".into(),
             fingerprint: "SHA256:abc".into(),
+            key: "ssh-ed25519 AAAA".into(),
+            dns: DnsVerdict::Mismatch { validated: true },
+        },
+        Message::HostKeyUnknown {
+            req: 6,
+            host: "h".into(),
+            port: 22,
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            key: "ssh-ed25519 AAAA".into(),
+            dns: DnsVerdict::Failed("no answer".into()),
+        },
+        Message::SshfpLookup {
+            req: 7,
+            host: "h.example".into(),
+        },
+        Message::HostKeysUpdate {
+            added: vec!["ssh-ed25519 AAAA".into()],
+            removed: vec![],
         },
         Message::KnownHostsWrite {
             data: b"h ssh-ed25519 AAAA\n".to_vec(),
@@ -246,7 +267,12 @@ pub(crate) fn samples() -> Vec<Message> {
             host_key: "ssh-ed25519".into(),
             cipher: "chacha20-poly1305@openssh.com".into(),
             mac: "none".into(),
+            host_cert: "CA SHA256:x, key ID web".into(),
         }),
+        Reply::DnsAnswer {
+            id: 9,
+            answer: vec![1, 2, 3],
+        },
         Reply::Auth(AuthResult::Success),
         Reply::Auth(AuthResult::Failure {
             remaining: vec![AuthMethod::PublicKey, AuthMethod::KeyboardInteractive],

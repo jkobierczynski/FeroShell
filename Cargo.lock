@@ -1487,7 +1487,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 [[package]]
 name = "fero-core"
 version = "0.0.0"
-source = "git+https://github.com/jkobierczynski/fero-core?rev=95cd0180e45d9469c208d052079d862d253e5674#95cd0180e45d9469c208d052079d862d253e5674"
+source = "git+https://github.com/jkobierczynski/fero-core?rev=2cfcf3977fa8f0e8ca9dc16a5da2470fe7fa7dcc#2cfcf3977fa8f0e8ca9dc16a5da2470fe7fa7dcc"
 dependencies = [
  "alacritty_terminal",
  "data-encoding",
@@ -1568,6 +1568,7 @@ dependencies = [
  "feroshell-seatbelt",
  "landlock",
  "libc",
+ "russh",
  "seccompiler",
  "tokio",
  "zeroize",

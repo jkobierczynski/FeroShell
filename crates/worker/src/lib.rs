@@ -32,8 +32,8 @@ use fero_core::ssh::{
 use fero_core::traits::{AgentConnector, BoxFuture, BoxedStream, Connector, Storage, StorageKey};
 use feroshell_ipc::mux::{Inbound, Mux, MuxStream, StreamEvent};
 use feroshell_ipc::{
-    AuthMethod, AuthResult, Entry, EntryKind, ErrorInfo, IoKind, Message, Negotiated, Pty, Reply,
-    Sandbox, SftpErrorKind, SftpOp, Side,
+    AuthMethod, AuthResult, DnsVerdict, Entry, EntryKind, ErrorInfo, IoKind, Message, Negotiated,
+    Pty, Reply, Sandbox, SftpErrorKind, SftpOp, Side, VerifyDns,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -99,6 +99,9 @@ struct Worker {
     agent_forwarding: std::sync::atomic::AtomicBool,
     /// The server's X11 channels are passed to the window (once asked).
     x11_forwarding: std::sync::atomic::AtomicBool,
+    /// After the login, look for `known_hosts` changes (`UpdateHostKeys`);
+    /// cleared once looked.
+    update_host_keys: std::sync::atomic::AtomicBool,
 }
 
 /// Serve the window until it goes. Public for tests that run a worker in
@@ -146,7 +149,11 @@ async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
                 None => Err(not_connected()),
                 Some(s) => s.auth_methods().await.wire(),
             };
+            let ok = matches!(r, Ok(fero_core::ssh::AuthResult::Success));
             let _ = mux.reply(req, auth_reply(r));
+            if ok {
+                after_login(w, mux);
+            }
         }
         Message::AuthPassword { req, password } => {
             let pw = Zeroizing::new(password.as_str().to_owned());
@@ -155,7 +162,11 @@ async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
                 None => Err(not_connected()),
                 Some(s) => s.authenticate_password(&pw).await.wire(),
             };
+            let ok = matches!(r, Ok(fero_core::ssh::AuthResult::Success));
             let _ = mux.reply(req, auth_reply(r));
+            if ok {
+                after_login(w, mux);
+            }
         }
         Message::AuthKbd { req } => {
             let prompter = IpcKbd(mux.clone());
@@ -164,7 +175,11 @@ async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
                 None => Err(not_connected()),
                 Some(s) => s.authenticate_keyboard_interactive(&prompter).await.wire(),
             };
+            let ok = matches!(r, Ok(fero_core::ssh::AuthResult::Success));
             let _ = mux.reply(req, auth_reply(r));
+            if ok {
+                after_login(w, mux);
+            }
         }
         Message::AuthAgent { req } => {
             let agent = IpcAgent(mux.clone());
@@ -173,7 +188,11 @@ async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
                 None => Err(not_connected()),
                 Some(s) => s.authenticate_agent(&agent).await.wire(),
             };
+            let ok = matches!(r, Ok(fero_core::ssh::AuthResult::Success));
             let _ = mux.reply(req, auth_reply(r));
+            if ok {
+                after_login(w, mux);
+            }
         }
         Message::OpenShell {
             req,
@@ -481,25 +500,97 @@ impl Storage for IpcKnownHosts {
     }
 }
 
-/// Unknown host keys go to the window, which asks the user.
-struct IpcHostKeys(Mux);
+/// Unknown host keys go to the window, which asks the user (with what
+/// DNS says about them, when asked to look).
+struct IpcHostKeys {
+    mux: Mux,
+    verify_dns: VerifyDns,
+}
 
 impl HostKeyPolicy for IpcHostKeys {
     fn confirm_unknown<'a>(&'a self, key: &'a UnknownHostKey) -> BoxFuture<'a, bool> {
         Box::pin(async move {
+            let dns = if self.verify_dns == VerifyDns::No {
+                DnsVerdict::NotChecked
+            } else {
+                sshfp_verdict(&self.mux, &key.host, &key.key).await
+            };
             let r = self
-                .0
+                .mux
                 .request(|req| Message::HostKeyUnknown {
                     req,
                     host: key.host.clone(),
                     port: key.port,
                     algorithm: key.algorithm.clone(),
                     fingerprint: key.fingerprint.clone(),
+                    key: key.key.to_openssh().unwrap_or_default(),
+                    dns,
                 })
                 .await;
             matches!(r, Ok(Reply::Accept(true)))
         })
     }
+}
+
+/// What the host's SSHFP records say about `key`. The window sends the
+/// query; the answer, which comes from the network, is read here.
+async fn sshfp_verdict(mux: &Mux, host: &str, key: &russh::keys::PublicKey) -> DnsVerdict {
+    use fero_core::sshfp;
+    let Some(name) = sshfp::wire_name(host) else {
+        return DnsVerdict::Failed(format!("{host} is not a DNS name"));
+    };
+    let reply = mux
+        .request(|req| Message::SshfpLookup {
+            req,
+            host: host.to_owned(),
+        })
+        .await;
+    let (id, answer) = match reply {
+        Ok(Reply::DnsAnswer { id, answer }) => (id, answer),
+        Ok(Reply::Error(ErrorInfo::Other(why))) => return DnsVerdict::Failed(why),
+        _ => return DnsVerdict::Failed("no answer".into()),
+    };
+    match sshfp::parse(&answer, id, &name) {
+        Err(e) => DnsVerdict::Failed(e.to_string()),
+        Ok(a) => match sshfp::check(key, &a.records) {
+            sshfp::Verdict::Match => DnsVerdict::Match {
+                validated: a.authenticated,
+            },
+            sshfp::Verdict::Mismatch => DnsVerdict::Mismatch {
+                validated: a.authenticated,
+            },
+            sshfp::Verdict::NotListed => DnsVerdict::NotListed,
+        },
+    }
+}
+
+/// How long to wait after the login for the server's list of host keys
+/// (OpenSSH's sshd sends it at once).
+const HOST_KEYS_WAIT: Duration = Duration::from_secs(5);
+
+/// After a successful login: propose `known_hosts` changes from the
+/// server's list of its host keys, once, if the profile wants that.
+fn after_login(w: &Arc<Worker>, mux: &Mux) {
+    if !w
+        .update_host_keys
+        .swap(false, std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let (w, mux) = (w.clone(), mux.clone());
+    tokio::spawn(async move {
+        let update = match w.session.read().await.as_ref() {
+            Some(s) => s.host_key_update(HOST_KEYS_WAIT).await,
+            None => return,
+        };
+        if let Ok(Some(u)) = update {
+            let line = |k: &russh::keys::PublicKey| k.to_openssh().unwrap_or_default();
+            let _ = mux.send(&Message::HostKeysUpdate {
+                added: u.added.iter().map(line).collect(),
+                removed: u.removed.iter().map(line).collect(),
+            });
+        }
+    });
 }
 
 /// Keyboard-interactive questions go to the window.
@@ -559,7 +650,12 @@ async fn connect_session(w: &Arc<Worker>, mux: &Mux, c: feroshell_ipc::Connect) 
         data: Mutex::new(c.known_hosts),
         mux: mux.clone(),
     }));
-    let policy = Arc::new(IpcHostKeys(mux.clone()));
+    let policy = Arc::new(IpcHostKeys {
+        mux: mux.clone(),
+        verify_dns: c.verify_dns,
+    });
+    w.update_host_keys
+        .store(c.update_host_keys, std::sync::atomic::Ordering::Relaxed);
     match Session::connect(&options, &IpcConnector(mux.clone()), known, policy).await {
         Ok(s) => {
             let n = s
@@ -569,6 +665,10 @@ async fn connect_session(w: &Arc<Worker>, mux: &Mux, c: feroshell_ipc::Connect) 
                     host_key: n.host_key,
                     cipher: n.cipher,
                     mac: n.mac,
+                    host_cert: s
+                        .host_certificate()
+                        .map(|c| format!("CA {}, key ID {}", c.ca_fingerprint, c.key_id))
+                        .unwrap_or_default(),
                 });
             *w.session.write().await = Some(s);
             tokio::spawn(watch_end(w.clone(), mux.clone()));

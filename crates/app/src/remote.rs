@@ -24,16 +24,19 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use fero_core::hostkeys::{HostKeyPolicy, KnownHosts, UnknownHostKey};
+use fero_core::hostkeys::{KnownHosts, KnownHostsStore, UnknownHostKey};
 use fero_core::sanitize::{multi_line, single_line};
 use fero_core::sftp::EntryKind;
 use fero_core::ssh::{
     AuthMethod, AuthResult, ChannelEvent, ConnectOptions, KbdInteractivePrompter, KbdPrompt,
     KbdRequest, PrivateKey, PtyRequest, PublicKey, SessionEnd,
 };
+use fero_core::traits::BoxFuture;
 use fero_core::traits::{AgentConnector, Connector, Storage, StorageKey};
 use feroshell_ipc::mux::{Inbound, Mux, MuxStream, StreamEvent, StreamSender};
-use feroshell_ipc::{ErrorInfo, IoKind, Message, Pty, Reply, Sandbox, Secret, SftpOp, Side};
+use feroshell_ipc::{
+    DnsVerdict, ErrorInfo, IoKind, Message, Pty, Reply, Sandbox, Secret, SftpOp, Side, VerifyDns,
+};
 use feroshell_platform::{FileStorage, TcpConnector};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
@@ -407,7 +410,59 @@ pub enum Transport {
 /// bytes that came with a proxy's reply, handed to the worker once.
 pub type ReadyStream = Arc<Mutex<Option<(Box<dyn AsyncStream>, Vec<u8>)>>>;
 
+// ------------------------------------------------------------- host keys
+
+/// Decides about unknown host keys, told what DNS says about them.
+pub trait HostKeyAsker: Send + Sync {
+    /// Show the key (and the DNS verdict) and ask; `true` trusts it.
+    fn confirm_unknown<'a>(
+        &'a self,
+        key: &'a UnknownHostKey,
+        dns: &'a DnsVerdict,
+    ) -> BoxFuture<'a, bool>;
+}
+
+/// The host key checks a profile asks for beyond `known_hosts`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostKeyChecks {
+    /// Apply the server's list of its host keys (`UpdateHostKeys`).
+    pub update_host_keys: bool,
+    /// Look unknown keys up in DNS (`VerifyHostKeyDNS`).
+    pub verify_dns: VerifyDns,
+}
+
+/// Most keys one update may add or remove (fero-core proposes at most 16).
+const MAX_UPDATE: usize = 16;
+
+/// The update the worker proposes, checked: keys that parse, at most
+/// [`MAX_UPDATE`] each way, none both added and removed.
+fn check_update(added: &[String], removed: &[String]) -> Option<(Vec<PublicKey>, Vec<PublicKey>)> {
+    if added.len() > MAX_UPDATE || removed.len() > MAX_UPDATE {
+        return None;
+    }
+    let parse = |v: &[String]| -> Option<Vec<PublicKey>> {
+        v.iter().map(|k| PublicKey::from_openssh(k).ok()).collect()
+    };
+    let (a, r) = (parse(added)?, parse(removed)?);
+    if a.iter()
+        .any(|k| r.iter().any(|x| x.key_data() == k.key_data()))
+    {
+        return None;
+    }
+    Some((a, r))
+}
+
 // ------------------------------------------------------------------ state
+
+/// The notes of a connection, taken apart from it ([`Remote::note_drain`]).
+pub struct NoteDrain(Arc<State>);
+
+impl NoteDrain {
+    /// What happened since the last time, oldest first.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.0.notes))
+    }
+}
 
 struct State {
     host: String,
@@ -415,7 +470,8 @@ struct State {
     known_hosts: PathBuf,
     /// The `known_hosts` lines given to the worker.
     served: Vec<u8>,
-    host_keys: Arc<dyn HostKeyPolicy>,
+    host_keys: Arc<dyn HostKeyAsker>,
+    checks: HostKeyChecks,
     transport: Mutex<Option<Transport>>,
     /// Fingerprints the user accepted, not yet written.
     approved: Mutex<Vec<String>>,
@@ -467,6 +523,8 @@ pub fn known_hosts_for(data: &[u8], host: &str, port: u16) -> Vec<u8> {
     for line in text.lines() {
         let t = line.trim();
         let keep = t.starts_with("@revoked")
+            || (t.starts_with("@cert-authority")
+                && KnownHosts::parse(t.as_bytes()).has_authority(host, port))
             || (!t.starts_with('#')
                 && !t.is_empty()
                 && !KnownHosts::parse(t.as_bytes())
@@ -575,22 +633,108 @@ async fn dispatch(mux: Mux, state: Arc<State>, mut inbound: mpsc::UnboundedRecei
                 port,
                 algorithm,
                 fingerprint,
+                key,
+                dns,
             } => {
                 tokio::spawn(async move {
-                    let accept = host == st.host && port == st.port && {
-                        let key = UnknownHostKey {
-                            host: single_line(&host),
-                            port,
-                            algorithm: single_line(&algorithm),
-                            fingerprint: single_line(&fingerprint),
-                        };
-                        st.host_keys.confirm_unknown(&key).await
+                    // The key must be the one whose fingerprint is shown.
+                    let key = PublicKey::from_openssh(&key).ok().map(|k| {
+                        let mut u = UnknownHostKey::new(&st.host, st.port, &k);
+                        u.algorithm = single_line(&algorithm);
+                        u
+                    });
+                    let accept = match key {
+                        Some(k)
+                            if host == st.host
+                                && port == st.port
+                                && k.fingerprint == fingerprint =>
+                        {
+                            let dns = match dns {
+                                DnsVerdict::Failed(why) => DnsVerdict::Failed(single_line(&why)),
+                                d if st.checks.verify_dns == VerifyDns::No => {
+                                    let _ = d;
+                                    DnsVerdict::NotChecked
+                                }
+                                d => d,
+                            };
+                            // VerifyHostKeyDNS yes: a match DNSSEC vouches
+                            // for is enough, as in OpenSSH.
+                            if st.checks.verify_dns == VerifyDns::Yes
+                                && dns == (DnsVerdict::Match { validated: true })
+                            {
+                                lock(&st.notes).push(format!(
+                                    "the host key {fingerprint} was trusted because DNS \
+                                     (DNSSEC-validated SSHFP records) lists it"
+                                ));
+                                true
+                            } else {
+                                st.host_keys.confirm_unknown(&k, &dns).await
+                            }
+                        }
+                        _ => false,
                     };
                     if accept {
                         lock(&st.approved).push(fingerprint);
                     }
                     let _ = mux.reply(req, Reply::Accept(accept));
                 });
+            }
+            Message::SshfpLookup { req, host } => {
+                tokio::spawn(async move {
+                    let reply = if host != st.host || st.checks.verify_dns == VerifyDns::No {
+                        Reply::Error(ErrorInfo::Other("not asked for".into()))
+                    } else {
+                        match crate::dns::sshfp(&host).await {
+                            Ok((id, answer)) => Reply::DnsAnswer { id, answer },
+                            Err(why) => Reply::Error(ErrorInfo::Other(why)),
+                        }
+                    };
+                    let _ = mux.reply(req, reply);
+                });
+            }
+            Message::HostKeysUpdate { added, removed } => {
+                if !st.checks.update_host_keys {
+                    continue;
+                }
+                let note = match check_update(&added, &removed) {
+                    None => "the SSH worker proposed a known_hosts change that was refused".into(),
+                    Some((a, r)) => {
+                        let update = fero_core::ssh::HostKeyUpdate::new(
+                            &st.host,
+                            st.port,
+                            a.clone(),
+                            r.clone(),
+                        );
+                        let store =
+                            KnownHostsStore::new(Arc::new(FileStorage::new(&st.known_hosts)));
+                        match store.apply_update(&update) {
+                            Err(e) => format!("could not update known_hosts: {e}"),
+                            Ok(()) => {
+                                let fps = |v: &[PublicKey]| {
+                                    v.iter()
+                                        .map(|k| {
+                                            k.fingerprint(fero_core::ssh::HashAlg::Sha256)
+                                                .to_string()
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                };
+                                let mut parts = Vec::new();
+                                if !a.is_empty() {
+                                    parts.push(format!("added {}", fps(&a)));
+                                }
+                                if !r.is_empty() {
+                                    parts.push(format!("removed {}", fps(&r)));
+                                }
+                                format!(
+                                    "known_hosts updated from the server's own list of its host keys: {}",
+                                    parts.join("; ")
+                                )
+                            }
+                        }
+                    }
+                };
+                lock(&st.notes).push(note);
             }
             Message::KnownHostsWrite { data } => {
                 let line = {
@@ -786,7 +930,8 @@ impl Remote {
         options: &ConnectOptions,
         transport: Transport,
         known_hosts: &Path,
-        host_keys: Arc<dyn HostKeyPolicy>,
+        host_keys: Arc<dyn HostKeyAsker>,
+        checks: HostKeyChecks,
     ) -> Result<Remote> {
         let (mux, mut inbound, child) = start_worker().await?;
         // Until the connection is made, any way out closes the pipe, so the
@@ -822,6 +967,7 @@ impl Remote {
             known_hosts: known_hosts.to_owned(),
             served: served.clone(),
             host_keys,
+            checks,
             transport: Mutex::new(Some(transport)),
             approved: Mutex::new(Vec::new()),
             agent: Mutex::new(None),
@@ -846,6 +992,8 @@ impl Remote {
             keepalive_max: u32::try_from(options.keepalive_max).unwrap_or(3),
             timeout_secs: secs(options.connect_timeout),
             known_hosts: served,
+            update_host_keys: checks.update_host_keys,
+            verify_dns: checks.verify_dns,
         };
         let reply = mux
             .request(|req| Message::Connect { req, connect })
@@ -857,6 +1005,7 @@ impl Remote {
                 host_key: single_line(&n.host_key),
                 cipher: single_line(&n.cipher),
                 mac: single_line(&n.mac),
+                host_cert: single_line(&n.host_cert),
             },
             other => return Err(remote_err(other)),
         };
@@ -900,6 +1049,11 @@ impl Remote {
 
     /// Things to tell the user (a refused `known_hosts` change).
     #[must_use]
+    /// Takes the notes later, apart from this connection object.
+    pub fn note_drain(&self) -> NoteDrain {
+        NoteDrain(self.state.clone())
+    }
+
     pub fn take_notes(&self) -> Vec<String> {
         std::mem::take(&mut *lock(&self.state.notes))
     }

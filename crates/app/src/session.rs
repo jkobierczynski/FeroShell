@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use fero_core::config::{AuthPreference, Profile};
 use fero_core::forward::Forward;
-use fero_core::hostkeys::{HostKeyPolicy, UnknownHostKey};
+use fero_core::hostkeys::UnknownHostKey;
 use fero_core::ssh::{
     AuthMethod, AuthResult, ChannelEvent, KbdInteractivePrompter, KbdRequest, PtyRequest,
     SessionEnd, decode_private_key, inspect_private_key,
@@ -47,6 +47,7 @@ use fero_core::term::{Terminal, TerminalEvent, TerminalSettings};
 use fero_core::tmux::{self, Controller, Demux, Layout, PaneId, Segment, Split, WindowId};
 use fero_core::traits::{BoxFuture, SecretId, Secrets};
 use feroshell_ipc::ErrorInfo;
+use feroshell_ipc::{DnsVerdict, VerifyDns};
 use feroshell_platform::SystemAgent;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -299,7 +300,8 @@ impl Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prompt {
     /// Unknown host key: accept (and record) or reject.
-    HostKey(UnknownHostKey),
+    /// An unknown host key, and what DNS (SSHFP) says about it.
+    HostKey(UnknownHostKey, DnsVerdict),
     /// Passphrase for an encrypted key.
     Passphrase {
         /// The key path as configured.
@@ -1224,11 +1226,15 @@ impl crate::agent_fwd::Asker for Shared {
 /// Asks the UI about unknown host keys.
 struct UiHostKeys(Arc<Shared>);
 
-impl HostKeyPolicy for UiHostKeys {
-    fn confirm_unknown<'a>(&'a self, key: &'a UnknownHostKey) -> BoxFuture<'a, bool> {
+impl crate::remote::HostKeyAsker for UiHostKeys {
+    fn confirm_unknown<'a>(
+        &'a self,
+        key: &'a UnknownHostKey,
+        dns: &'a DnsVerdict,
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             matches!(
-                self.0.ask(Prompt::HostKey(key.clone())).await,
+                self.0.ask(Prompt::HostKey(key.clone(), dns.clone())).await,
                 Answer::HostKey(true)
             )
         })
@@ -1427,8 +1433,18 @@ async fn run(
         } else {
             format!(" · ⚠ older algorithms: {}", old.join(", "))
         };
+        // The details go in a notice: the status line is short of room.
+        let cert = if n.host_cert.is_empty() {
+            ""
+        } else {
+            shared.notice(format!(
+                "The server proved itself with a host certificate: {}.",
+                n.host_cert
+            ));
+            " · host certificate"
+        };
         format!(
-            "{} · {} · {}{sandbox}{joined}{legacy}",
+            "{} · {} · {}{cert}{sandbox}{joined}{legacy}",
             n.kex, n.host_key, n.cipher
         )
     };
@@ -1986,7 +2002,15 @@ async fn connect_one(
         },
         Some((via, name)) => (Transport::Via(via), Some(name)),
     };
-    let connected = Session::connect(&options, transport, &cfg.known_hosts, policy).await;
+    let checks = crate::remote::HostKeyChecks {
+        update_host_keys: profile.update_host_keys,
+        verify_dns: match profile.verify_host_key_dns {
+            fero_core::config::VerifyHostKeyDns::Ask => VerifyDns::Ask,
+            fero_core::config::VerifyHostKeyDns::Yes => VerifyDns::Yes,
+            _ => VerifyDns::No,
+        },
+    };
+    let connected = Session::connect(&options, transport, &cfg.known_hosts, policy, checks).await;
     if connected.is_err() && command_errors.is_some() {
         // Its last words may still be on their way from its stderr.
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -2049,6 +2073,18 @@ async fn connect_one(
     }
     shared.set_status(Status::Authenticating);
     authenticate(&session, profile, cfg.offer_keychain, secrets, shared).await?;
+    // What happens just after the login (a known_hosts update from the
+    // server's list of its host keys) is told for a little while.
+    let notes = session.note_drain();
+    let later = shared.clone();
+    tokio::spawn(async move {
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            for note in notes.take() {
+                later.notice(note);
+            }
+        }
+    });
     Ok(session)
 }
 
