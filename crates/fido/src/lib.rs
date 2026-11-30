@@ -17,6 +17,8 @@ pub mod ctap2;
 pub mod ctaphid;
 #[cfg(target_os = "linux")]
 pub mod hidraw;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod pin;
 #[cfg(any(test, feature = "soft-key"))]
 pub mod soft;
@@ -183,9 +185,7 @@ pub fn devices() -> Result<Vec<Device>> {
     }
     #[cfg(target_os = "macos")]
     {
-        Err(Error::Unsupported(
-            "security keys are not supported on macOS yet",
-        ))
+        macos::devices()
     }
     #[cfg(windows)]
     {
@@ -226,7 +226,7 @@ pub fn device_for(mut devices: Vec<Device>, key: &ssh_key::PrivateKey) -> Result
 }
 
 /// `s` without control characters (device names reach the UI).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn printable(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(80).collect()
 }
