@@ -1487,7 +1487,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 [[package]]
 name = "fero-core"
 version = "0.0.0"
-source = "git+https://github.com/jkobierczynski/fero-core?rev=2cfcf3977fa8f0e8ca9dc16a5da2470fe7fa7dcc#2cfcf3977fa8f0e8ca9dc16a5da2470fe7fa7dcc"
+source = "git+https://github.com/jkobierczynski/fero-core?rev=fa111012343c109c9bd35577abe4ae5b71159051#fa111012343c109c9bd35577abe4ae5b71159051"
 dependencies = [
  "alacritty_terminal",
  "data-encoding",
@@ -1509,6 +1509,7 @@ dependencies = [
  "eframe",
  "fero-core",
  "feroshell-appcontainer",
+ "feroshell-fido",
  "feroshell-ipc",
  "feroshell-platform",
  "feroshell-worker",
@@ -1531,6 +1532,22 @@ version = "0.1.0"
 dependencies = [
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "feroshell-fido"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "cbc",
+ "feroshell-fido",
+ "getrandom 0.4.3",
+ "hmac",
+ "p256",
+ "sha2",
+ "signature",
+ "ssh-key",
+ "zeroize",
 ]
 
 [[package]]

@@ -57,14 +57,56 @@ impl std::fmt::Debug for KeySource {
     }
 }
 
+/// Talks to the user while a security key signs: the touch and PIN
+/// questions, and how it ended.
+pub trait SecurityKeyUi: feroshell_fido::Prompts + Send + Sync {
+    /// The signature is made or failed; take the touch question back.
+    fn done(&self, result: Result<(), &feroshell_fido::Error>);
+
+    /// The security keys to try (tests plug in a software one).
+    ///
+    /// # Errors
+    /// None plugged in, or none can be opened.
+    fn devices(&self) -> Result<Vec<feroshell_fido::Device>, feroshell_fido::Error> {
+        crate::fido_devices::devices()
+    }
+}
+
 /// The rules for one authentication.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Policy {
     pub source: KeySource,
     /// The user of this connection.
     pub user: String,
     /// RSA keys allowed (with SHA-2 signatures only).
     pub allow_rsa_sha2: bool,
+    /// For a FIDO key (`sk-…`): who asks for the touch and PIN. Without
+    /// it such a key does not sign.
+    pub security_key: Option<std::sync::Arc<dyn SecurityKeyUi>>,
+}
+
+impl std::fmt::Debug for Policy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Policy")
+            .field("source", &self.source)
+            .field("user", &self.user)
+            .field("allow_rsa_sha2", &self.allow_rsa_sha2)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Sign `data` with the security key that holds `key` (blocking: it waits
+/// for a touch).
+fn sign_with_security_key(
+    key: &PrivateKey,
+    data: &[u8],
+    ui: &dyn SecurityKeyUi,
+) -> Result<Vec<u8>, feroshell_fido::Error> {
+    let devices = ui.devices()?;
+    let mut dev = feroshell_fido::device_for(devices, key)?;
+    let sig = feroshell_fido::ssh::sign(&mut dev, key, data, ui)?;
+    sig.encode_vec()
+        .map_err(|_| feroshell_fido::Error::Protocol("cannot encode the signature"))
 }
 
 /// Read one SSH string (`u32` big-endian length, bytes).
@@ -187,7 +229,19 @@ async fn sign_request(policy: &Policy, system: &mut Upstream, msg: &[u8]) -> Opt
             if key.public_key().to_bytes().ok()?.as_slice() != blob {
                 return None;
             }
-            let sig = sign(key, data, flags)?;
+            let sig = if feroshell_fido::ssh::is_security_key(key) {
+                let ui = policy.security_key.clone()?;
+                let (key, data) = (key.clone(), data.to_vec());
+                tokio::task::spawn_blocking(move || {
+                    let r = sign_with_security_key(&key, &data, &*ui);
+                    ui.done(r.as_ref().map(|_| ()));
+                    r.ok()
+                })
+                .await
+                .ok()??
+            } else {
+                sign(key, data, flags)?
+            };
             let mut out = vec![SIGN_RESPONSE];
             put_string(&mut out, &sig);
             Some(out)
@@ -284,6 +338,7 @@ mod tests {
                 source: KeySource::Key(k.clone()),
                 user: "me".into(),
                 allow_rsa_sha2: false,
+                security_key: None,
             },
         ));
         // Identities: just this key.
@@ -316,5 +371,154 @@ mod tests {
         assert_eq!(read_message(&mut client).await.unwrap(), vec![FAILURE]);
         write_message(&mut client, &[17, 0, 0, 0, 0]).await.unwrap();
         assert_eq!(read_message(&mut client).await.unwrap(), vec![FAILURE]);
+    }
+
+    /// The window's side of a security key login, with the software key.
+    struct SoftUi {
+        key: feroshell_fido::soft::SoftKey,
+        done: std::sync::Mutex<Vec<String>>,
+        /// Clicks Cancel when asked to touch.
+        cancel_on_touch: bool,
+        cancelled: std::sync::atomic::AtomicBool,
+    }
+
+    impl SoftUi {
+        fn new(key: feroshell_fido::soft::SoftKey) -> Self {
+            Self {
+                key,
+                done: std::sync::Mutex::new(Vec::new()),
+                cancel_on_touch: false,
+                cancelled: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl feroshell_fido::Prompts for SoftUi {
+        fn touch(&self) {
+            if self.cancel_on_touch {
+                self.cancelled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        fn cancelled(&self) -> bool {
+            self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl SecurityKeyUi for SoftUi {
+        fn done(&self, result: Result<(), &feroshell_fido::Error>) {
+            self.done
+                .lock()
+                .unwrap()
+                .push(result.map_or_else(|e| e.to_string(), |()| "ok".into()));
+        }
+        fn devices(&self) -> Result<Vec<feroshell_fido::Device>, feroshell_fido::Error> {
+            Ok(vec![feroshell_fido::Device::open(
+                self.key.transport(),
+                "soft".into(),
+            )?])
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn security_keys_sign_logins_through_the_ui() {
+        use feroshell_fido::soft::{Config, SoftKey};
+        let soft = SoftKey::new(Config::default());
+        let made = {
+            let mut dev = feroshell_fido::Device::open(soft.transport(), "soft".into()).unwrap();
+            let e = feroshell_fido::ssh::Enrollment::new(feroshell_fido::ssh::KeyType::Ed25519);
+            feroshell_fido::ssh::enroll(&mut dev, &e, &feroshell_fido::NoPrompts).unwrap()
+        };
+        // The key file reads as FeroShell reads key files.
+        let text = made
+            .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap();
+        let info = fero_core::ssh::inspect_private_key(&text).unwrap();
+        assert!(!info.encrypted);
+        let k = Arc::new(fero_core::ssh::decode_private_key(&text, None).unwrap());
+        assert!(feroshell_fido::ssh::is_security_key(&k));
+        let blob = k.public_key().to_bytes().unwrap();
+        let alg = b"sk-ssh-ed25519@openssh.com";
+
+        let ask = |ui: Option<Arc<SoftUi>>, user: &str| {
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(serve(
+                server,
+                Policy {
+                    source: KeySource::Key(k.clone()),
+                    user: "me".into(),
+                    allow_rsa_sha2: false,
+                    security_key: ui.map(|u| u as Arc<dyn SecurityKeyUi>),
+                },
+            ));
+            let data = login(32, user, alg, &blob);
+            let blob = blob.clone();
+            async move {
+                let mut req = vec![SIGN_REQUEST];
+                put_string(&mut req, &blob);
+                put_string(&mut req, &data);
+                req.extend_from_slice(&0u32.to_be_bytes());
+                write_message(&mut client, &req).await.unwrap();
+                (data, read_message(&mut client).await.unwrap())
+            }
+        };
+        let ui = Arc::new(SoftUi::new(soft.clone()));
+        let (data, resp) = ask(Some(ui.clone()), "me").await;
+        assert_eq!(resp[0], SIGN_RESPONSE, "{:?}", ui.done.lock().unwrap());
+        let mut r = &resp[1..];
+        let mut sig_blob = string(&mut r).unwrap();
+        let sig = Signature::decode(&mut sig_blob).unwrap();
+        russh::keys::signature::Verifier::verify(k.public_key(), &data, &sig).unwrap();
+        assert_eq!(*ui.done.lock().unwrap(), ["ok"]);
+        assert_eq!(soft.log().touches, 2, "enrolment and login");
+
+        // Another user's login is refused before the key is touched; so is
+        // any login without a UI to ask for the touch.
+        assert_eq!(ask(Some(ui.clone()), "root").await.1, vec![FAILURE]);
+        assert_eq!(ask(None, "me").await.1, vec![FAILURE]);
+        assert_eq!(soft.log().touches, 2);
+        assert_eq!(ui.done.lock().unwrap().len(), 1);
+
+        // A security key that does not hold it: refused, and said why.
+        let other = Arc::new(SoftUi::new(SoftKey::new(Config::default())));
+        assert_eq!(ask(Some(other.clone()), "me").await.1, vec![FAILURE]);
+        let why = other.done.lock().unwrap().clone();
+        assert!(why[0].contains("does not hold this key"), "{why:?}");
+
+        // Cancel while the key waits for its touch: no signature, and the
+        // UI hears it was cancelled.
+        let slow = SoftKey::new(Config {
+            touch: feroshell_fido::soft::Touch::After(std::time::Duration::from_secs(5)),
+            ..Config::default()
+        });
+        let slow_made = {
+            let mut dev = feroshell_fido::Device::open(slow.transport(), "soft".into()).unwrap();
+            let e = feroshell_fido::ssh::Enrollment::new(feroshell_fido::ssh::KeyType::Ed25519);
+            feroshell_fido::ssh::enroll(&mut dev, &e, &feroshell_fido::NoPrompts).unwrap()
+        };
+        let mut canceller = SoftUi::new(slow.clone());
+        canceller.cancel_on_touch = true;
+        let canceller = Arc::new(canceller);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve(
+            server,
+            Policy {
+                source: KeySource::Key(Arc::new(slow_made.clone())),
+                user: "me".into(),
+                allow_rsa_sha2: false,
+                security_key: Some(canceller.clone() as Arc<dyn SecurityKeyUi>),
+            },
+        ));
+        let slow_blob = slow_made.public_key().to_bytes().unwrap();
+        let mut req = vec![SIGN_REQUEST];
+        put_string(&mut req, &slow_blob);
+        put_string(&mut req, &login(32, "me", alg, &slow_blob));
+        req.extend_from_slice(&0u32.to_be_bytes());
+        let start = std::time::Instant::now();
+        write_message(&mut client, &req).await.unwrap();
+        assert_eq!(read_message(&mut client).await.unwrap(), vec![FAILURE]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(*canceller.done.lock().unwrap(), ["cancelled"]);
+        assert_eq!(slow.log().cancels, 1);
     }
 }

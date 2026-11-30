@@ -17,8 +17,8 @@ use crate::forwards::{AddForward, exposure_warning};
 use crate::session::{Answer, Failure, Prompt, jump_note};
 use feroshell_ipc::DnsVerdict;
 
-const WARN: Color32 = Color32::from_rgb(0xe0, 0x60, 0x50);
-const DIALOG_WIDTH: f32 = 460.0;
+pub(crate) const WARN: Color32 = Color32::from_rgb(0xe0, 0x60, 0x50);
+pub(crate) const DIALOG_WIDTH: f32 = 460.0;
 
 /// Text field contents of the open prompt. Reset when the prompt changes.
 #[derive(Debug, Default)]
@@ -56,7 +56,11 @@ fn buttons(ui: &mut egui::Ui, ok: &str, ok_enabled: bool) -> (bool, bool) {
     res
 }
 
-fn secret_field(ui: &mut egui::Ui, value: &mut String, focus: &mut bool) -> egui::Response {
+pub(crate) fn secret_field(
+    ui: &mut egui::Ui,
+    value: &mut String,
+    focus: &mut bool,
+) -> egui::Response {
     let r = ui.add(
         egui::TextEdit::singleline(value)
             .password(true)
@@ -250,6 +254,53 @@ pub fn prompt(
                         answer = Some(Answer::Sign(crate::agent_fwd::Decision::RefuseAll));
                     }
                 });
+            }
+            Prompt::SecurityKeyPin { key, retries, retry } => {
+                ui.heading("Security key PIN");
+                ui.label(format!("Enter the PIN of the security key for {key}."));
+                if *retry {
+                    ui.colored_label(crate::ui_colours::on(ui, WARN), "Wrong PIN. Try again.");
+                }
+                match retries {
+                    Some(n @ 1..=3) => {
+                        ui.colored_label(
+                            crate::ui_colours::on(ui, WARN),
+                            format!(
+                                "{n} {} left before the security key blocks its PIN.",
+                                if *n == 1 { "try" } else { "tries" }
+                            ),
+                        );
+                    }
+                    Some(n) => {
+                        ui.weak(format!("{n} tries left."));
+                    }
+                    None => {}
+                }
+                let r = secret_field(ui, &mut state.secret, &mut state.focus_requested);
+                ui.weak("PINs are never saved.");
+                let (ok, cancel) = buttons(ui, "Continue", !state.secret.is_empty());
+                if ok || (r.lost_focus() && enter_pressed(ui) && !state.secret.is_empty()) {
+                    answer = Some(Answer::Secret {
+                        value: std::mem::take(&mut state.secret),
+                        remember: false,
+                    });
+                } else if cancel {
+                    answer = Some(Answer::Cancel);
+                }
+            }
+            Prompt::SecurityKeyTouch { key, enrolling } => {
+                ui.heading("Touch your security key");
+                ui.add_space(4.0);
+                ui.label(if *enrolling {
+                    "Touch the security key to make the new key.".to_owned()
+                } else {
+                    format!("Touch the security key to log in with {key}.")
+                });
+                ui.weak("Its light blinks while it waits.");
+                ui.add_space(8.0);
+                if ui.button("Cancel").clicked() {
+                    answer = Some(Answer::Cancel);
+                }
             }
             Prompt::ProxyPassword { proxy, retry } => {
                 ui.heading("Proxy password");

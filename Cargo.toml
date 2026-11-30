@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/appcontainer", "crates/ipc", "crates/platform", "crates/seatbelt", "crates/worker"]
+members = ["crates/app", "crates/appcontainer", "crates/fido", "crates/ipc", "crates/platform", "crates/seatbelt", "crates/worker"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -12,9 +12,10 @@ repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
 # Pinned to a reviewed fero-core commit (main).
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "2cfcf3977fa8f0e8ca9dc16a5da2470fe7fa7dcc" }
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "fa111012343c109c9bd35577abe4ae5b71159051" }
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
+feroshell-fido = { path = "crates/fido" }
 feroshell-worker = { path = "crates/worker" }
 feroshell-seatbelt = { path = "crates/seatbelt" }
 feroshell-appcontainer = { path = "crates/appcontainer" }

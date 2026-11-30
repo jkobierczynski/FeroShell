@@ -1099,11 +1099,16 @@ impl Remote {
         auth_result(r.map_err(|e| gone(&e))?)
     }
 
-    async fn authenticate_with(&self, source: KeySource) -> Result<AuthResult> {
+    async fn authenticate_with(
+        &self,
+        source: KeySource,
+        security_key: Option<Arc<dyn agent::SecurityKeyUi>>,
+    ) -> Result<AuthResult> {
         *lock(&self.state.agent) = Some(agent::Policy {
             source,
             user: self.user.clone(),
             allow_rsa_sha2: self.allow_rsa_sha2,
+            security_key,
         });
         let r = self.mux.request(|req| Message::AuthAgent { req }).await;
         *lock(&self.state.agent) = None;
@@ -1116,7 +1121,21 @@ impl Remote {
     /// # Errors
     /// The worker failed.
     pub async fn authenticate_key(&self, key: Arc<PrivateKey>) -> Result<AuthResult> {
-        self.authenticate_with(KeySource::Key(key)).await
+        self.authenticate_with(KeySource::Key(key), None).await
+    }
+
+    /// Public key authentication with a FIDO security key (`sk-…`): `ui`
+    /// asks for the touch and PIN. The security key signs in this
+    /// process; the worker never talks to it.
+    ///
+    /// # Errors
+    /// The worker failed.
+    pub async fn authenticate_security_key(
+        &self,
+        key: Arc<PrivateKey>,
+        ui: Arc<dyn agent::SecurityKeyUi>,
+    ) -> Result<AuthResult> {
+        self.authenticate_with(KeySource::Key(key), Some(ui)).await
     }
 
     /// Public key authentication with the identities of `agent`.
@@ -1124,7 +1143,7 @@ impl Remote {
     /// # Errors
     /// The worker failed.
     pub async fn authenticate_agent(&self, agent: Arc<dyn AgentConnector>) -> Result<AuthResult> {
-        self.authenticate_with(KeySource::System(agent)).await
+        self.authenticate_with(KeySource::System(agent), None).await
     }
 
     /// The agent forwarding of this connection, made by the first terminal
