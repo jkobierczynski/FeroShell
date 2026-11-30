@@ -675,7 +675,7 @@ impl QuickConnect {
         let mut result = None;
         let modal = egui::Modal::new(egui::Id::unique("quick-connect")).show(ctx, |ui| {
             ui.set_width(DIALOG_WIDTH);
-            ui.heading("Quick connect");
+            ui.heading("Connect to");
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.destination)
                     .hint_text(format!("{default_user}@host:port"))

@@ -45,10 +45,10 @@ in an administrator PowerShell) and add your key with `ssh-add`.
 
 ## First start
 
-- **Quick connect** (Ctrl+Shift+T, ⌘T on macOS): type `user@host` or
-  `user@host:port`.
-- **Saved sessions**: Session → New saved session (Ctrl+Shift+N), or the side
-  pane (Ctrl+Shift+B) → *Sessions*. Double-click a session to connect.
+- **Connect to…** (File menu, Ctrl+Shift+N, ⌘N on macOS): type
+  `user@host` or `user@host:port`.
+- **Saved sessions**: File › New saved session…, or the Connection manager
+  (Ctrl+Shift+S, ⇧⌘S on macOS). Double-click a session to connect.
 - From a terminal: `feroshell NAME` opens a saved session, `feroshell
   user@host[:port]` connects with the SSH agent.
 
@@ -153,30 +153,41 @@ Passwords are never stored.
 
 ## Keyboard
 
-These are the defaults; **Edit → Key bindings…** (Ctrl+Shift+J) changes
-them, and the menus, the command palette and Help → Keyboard shortcuts
-always show the keys in use.
+These are FeroSSH's keys (FeroShell follows FeroSSH's menus and
+shortcuts). **Settings › Key bindings…** changes them, and the menus, the
+command palette and Help › Keyboard shortcuts always show the keys in use.
 
 | Keys (macOS: ⌘ instead of Ctrl+Shift) | Action |
 |---|---|
-| Ctrl+Shift+K | Command palette |
-| Ctrl+Shift+F | Find in scrollback |
-| Ctrl+Shift+T | Quick connect |
-| Ctrl+Shift+N | New saved session |
-| Ctrl+Shift+W | Close tab (in a split or a tmux window: close the pane) |
-| Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste (Shift+Insert also pastes) |
-| Ctrl+Shift+A | Select all |
-| Ctrl+Shift+B | Side pane |
-| Ctrl+Shift+U | Files (SFTP) of the current tab (was Ctrl+Shift+F before find) |
-| Ctrl+Shift+P | Port forwards of the current tab |
-| Ctrl+Shift+E / Ctrl+Shift+O | Split: the same session again to the right / below (tmux: a tmux split) |
-| Ctrl+Shift+arrows (macOS: ⌘⌥ arrows) | Move to the pane that way, in a split tab |
-| Ctrl+Shift+I | Broadcast input to all panes of the tab, or stop |
-| Ctrl+Shift+L | Start or stop logging the current terminal |
+| Ctrl+Shift+N | Connect to… |
 | Ctrl+Shift+R | Reconnect |
-| Ctrl+Shift+Plus / Minus / 0, Ctrl+wheel | Font size of the current terminal, or of the one under the pointer for the wheel (0: back to the default) |
+| Ctrl+Shift+T | New tab (the same session again) |
+| Ctrl+Shift+W | Close pane (the tab with its last pane; in a tmux window the tmux pane) |
+| Ctrl+F4 (macOS ⇧⌘W) | Close tab |
+| Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste (also Ctrl+Insert / Shift+Insert) |
+| Ctrl+Shift+F | Find in scrollback |
+| Ctrl+Shift+↑ / ↓ | Previous / next command (shell integration) |
+| Ctrl+Shift+S (macOS ⇧⌘S) | Connection manager |
+| Ctrl+Shift+L | Session manager |
+| Ctrl+Shift+E | File transfer |
+| Ctrl+Shift+P | Port forwards |
+| Ctrl+Shift+A | Command palette |
+| Alt+Shift+= / Alt+Shift+- (macOS ⌘D / ⇧⌘D) | Split right / down (tmux: a tmux split) |
+| Alt+arrows (macOS ⌘⌥ arrows) | Focus the pane that way, in a split tab |
+| Ctrl+Shift+H (macOS ⇧⌘H) | Hide pane (keeps running) |
+| Ctrl+Shift+J | Join the tab into the tab before it |
+| Ctrl+Shift+B | Broadcast input to this tab's panes, or stop |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+Shift+PageUp / PageDown | Move the tab left / right |
+| Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel (macOS ⌘) | Text size of the current pane, or of the one under the pointer for the wheel (0: back to the default) |
+| Ctrl+Shift+M (macOS ⇧⌘M) | Hide the menu bar |
+| F11 (macOS ⌃⌘F) | Full screen |
 | Shift+PageUp / Shift+PageDown | Scroll back / forward |
+
+Logging, recording, the side pane and Select all have no key by default;
+they are in the menus and the command palette, and Settings › Key
+bindings… can give them one. Alt+arrows only act in a split tab; in a
+single terminal they go to the program.
 
 Plain Ctrl+C, Ctrl+V and every other Ctrl/Alt combination go to the server.
 Double-click selects a word, triple-click a line. When a program uses the
@@ -184,7 +195,7 @@ mouse (htop, vim, tmux), hold Shift to select text or open the context menu.
 
 ## Find, command palette and key bindings
 
-**Find** (Ctrl+Shift+F, or Edit → Find…) opens a bar at the top right of
+**Find** (Ctrl+Shift+F, or Edit › Find in scrollback) opens a bar at the top right of
 the terminal. It searches the whole scrollback as you type and jumps to
 the newest match; Enter goes to the next older match, Shift+Enter to a
 newer one (the ↑ ↓ buttons do the same), and Esc closes the bar. Matches
@@ -195,13 +206,13 @@ type a capital letter. The **.\*** button makes it a regular expression
 selected when you open the bar, it starts with that text. Find works on
 plain terminals; in a tmux window use tmux's own search for now.
 
-**Command palette** (Ctrl+Shift+K, or Edit → Command palette…) lists every
+**Command palette** (Ctrl+Shift+A, or Tools › Command palette) lists every
 menu action that applies right now, every saved session and every host
 from `~/.ssh/config`. Type a few letters in order, for example `splr` for
 *Split right* or `prod` for a host called `prod-db`; ↑ ↓ choose, Enter
 runs it. What you picked recently comes first.
 
-**Key bindings** (Ctrl+Shift+J, or Edit → Key bindings…) lists every
+**Key bindings** (Settings › Key bindings…) lists every
 command with its keys. *Add key* waits for a key (Esc cancels), the ×
 on a key removes it, *Default* and *Reset all* go back to the defaults.
 Plain letters and Shift+letters are refused, since you could no longer
@@ -224,12 +235,12 @@ top, Settings and the pin at the bottom. Hover an icon for its name and shortcut
 tool, and a click on the open tool's icon closes it again. With the pin
 off (Settings › Keep tools open), an opened tool is a peek: a click in a
 terminal or connecting somewhere closes it again. Settings › Tools rail
-hides the rail; the tools then open from the View menu, their shortcuts and
+hides the rail; the tools then open from the Tools menu, their shortcuts and
 the page row at the top of the side pane, as before.
 
 ## Colour themes
 
-**View › Theme** lists 44 themes in three columns: dark ones (GitHub Dark,
+**Settings › Theme (this pane)** lists 44 themes in three columns: dark ones (GitHub Dark,
 the default, Catppuccin, Dracula, Gruvbox, Nord, Solarized Dark, Tokyo
 Night and more), light ones, the two warning themes **Production** (muted
 red, red cursor) and **Staging** (amber), and the classics (Campbell, One
@@ -256,11 +267,11 @@ name), tags (a saved session's group, or the `# folder:` of a host in
 pane's theme. The first rule that matches is used. A new settings file
 starts with two: tag `production` gives Production, tag `staging` gives
 Staging (*Default rules* brings them back). A pane's theme is, in order:
-your pick in View › Theme, the session's saved theme, the first matching
+your pick in Settings › Theme (this pane), the session's saved theme, the first matching
 rule's theme, the default; a rule's tint applies over any of them.
 
 **Your own themes** are text files ending in `.theme` in the `themes`
-folder of the config folder (View › Theme › Open themes folder, which also
+folder of the config folder (Settings › Theme (this pane) › Open themes folder, which also
 writes an `example.theme.txt`). The format is FeroSSH's, so its theme files
 work as they are (their font and window colour lines are left out):
 
@@ -308,8 +319,8 @@ A shell that marks its prompts and commands (OSC 133) and reports its
 folder (OSC 7) lets FeroShell find each command in the scrollback and
 follow `cd`:
 
-- **View › Previous command / Next command** (Ctrl+Shift+PageUp /
-  PageDown, Cmd+PageUp / PageDown on macOS) scroll to the prompt before or
+- **Edit › Previous command / Next command** (Ctrl+Shift+↑ / ↓, ⌘↑ / ⌘↓
+  on macOS) scroll to the prompt before or
   after the top of the view, and outline it for a moment. Past the last
   one, the view goes back to the live screen.
 - **Edit › Select command output** selects the output of the command you
@@ -318,8 +329,8 @@ follow `cd`:
   finished command straight to the clipboard.
 - A command that **failed** gets a red bar beside its prompt; the pointer
   on the bar shows its exit code.
-- **Split right / below** and **Session › Duplicate tab** (Ctrl+Shift+D,
-  Cmd+D on macOS) open the same session again with its shell in the
+- **Split right / down** and **Window › New tab** (Ctrl+Shift+T, ⌘T on
+  macOS) open the same session again with its shell in the
   folder the current one is in. A reconnect also goes back to that
   folder.
 - **Files** goes to the shell's folder after each `cd` while *Follow* in
@@ -365,16 +376,16 @@ passes the marks on.
 
 ## Full screen, menu bar, test pattern
 
-- **View › Full screen** (F11; ⌃⌘F on macOS) fills the screen with the
+- **Settings › Full screen** (F11; ⌃⌘F on macOS) fills the screen with the
   window; the same key, or *Leave full screen* in the terminal's
   right-click menu, ends it. Programs that use F11 themselves (some
-  editors) then need another key for it: Edit › Keyboard shortcuts.
-- **View › Hide menu bar** (Ctrl+Shift+M, ⇧⌘M on macOS) gives its row to
+  editors) then need another key for it: Settings › Key bindings….
+- **Settings › Hide menu bar** (Ctrl+Shift+M, ⇧⌘M on macOS) gives its row to
   the terminals; the shortcut, *Show menu bar* in the right-click menu
-  or the command palette (Ctrl+Shift+K) bring it back. The choice is
+  or the command palette (Ctrl+Shift+A) bring it back. The choice is
   remembered. The connection details shown at the right of the menu bar
   are hidden with it.
-- **Help › Test pattern** opens a page, played like a recording (no
+- **Settings › Show test pattern** opens a page, played like a recording (no
   connection), with what the terminal can draw: the 16 theme colours,
   the 256-colour palette, true-colour ramps, text attributes, box drawing
   and block characters, wide (CJK, emoji) and combining characters and
@@ -440,7 +451,7 @@ characters removed and cut to 80/300 characters.
 
 ## Logs and recordings
 
-**Logging.** Session › Start logging (Ctrl+Shift+L) writes what the
+**Logging.** Session › Logs and recordings › Log to file writes what the
 terminal shows to a file in the log folder, one new file each time,
 named after the session and the time (`web-01_2026-11-29_101500.log`).
 A red **LOG** mark in the status line and the tab shows it is on; click the mark in the status line to stop. A saved
@@ -467,19 +478,19 @@ macOS). They hold everything the terminal shows, including secrets a
 program prints; what you type at a password prompt is not echoed by the
 server, so it is not in the log.
 
-**Turned on late?** Session › Logs and recordings › Save this terminal's
+**Turned on late?** Session › Logs and recordings › Save this pane's
 output to a log writes everything the terminal still holds, scrollback
-and screen, as text (`…_saved.log`); Save output of all terminals to logs
+and screen, as text (`…_saved.log`); Save output of all panes to logs
 does that for every terminal, one file each.
 
-**Recordings.** Session › Logs and recordings › Record this terminal
-records what the host sends from then on, with its timing, as an
+**Recordings.** Session › Logs and recordings › Record this pane
+(asciicast) records what the host sends from then on, with its timing, as an
 asciicast v2 file (`.cast`, the format of asciinema); a **REC** mark shows
 it is on. Only the host's output is recorded, never your keystrokes.
 Recordings play in FeroShell (below) or with `asciinema play`.
 
-**Logs page.** The Logs icon on the tools rail (or Session › Logs and
-recordings › Logs…) lists the log folder, newest first:
+**Logs page.** The Logs icon on the tools rail (or Tools › Logs and
+recordings) lists the log folder, newest first:
 
 - **Check** compares a log or recording with its seals (see below) and
   says whether it is intact, or where it was changed, cut short or added
@@ -502,7 +513,7 @@ can rewrite a log, its chain and the index together. Copy
 ### Session manager: naming, hiding, finding
 
 - **The Session manager** (the terminal-window icon, second on the tools
-  rail; Session › Session manager, Ctrl+Shift+S, ⇧⌘S on macOS, or the
+  rail; Tools › Session manager, Ctrl+Shift+L, ⌘L on macOS, or the
   *N hidden* button in the tab bar) lists every terminal open now, shown
   or hidden: its name, kind (SSH, tmux, recording), where it is (tab
   number, panes, hidden), its state (connected, logging in, dropped,
@@ -511,13 +522,13 @@ can rewrite a log, its chain and the index together. Copy
   the search line ↑/↓ move, Enter shows the selected one and F2 renames
   it. A double-click or *Show* shows it; *Rename*, *Hide* and *Close* act
   on the selected one (also in its right-click menu).
-- **Rename** (Session › Rename terminal…, *Rename…* in the terminal's
+- **Rename** (Window › Rename session…, *Rename…* in the terminal's
   and the tab's right-click menu) edits the name in place, in the
   session manager's list: Enter keeps it, Escape cancels. The name is
   shown in the tab instead of the title the server sets; clear it to get
   that back. Names are not kept after
   the terminal closes (workspaces, coming next, will keep them).
-- **Session › Hide terminal** (Ctrl+Shift+H, ⇧⌘H on macOS; *Hide* in the
+- **Window › Hide pane** (Ctrl+Shift+H, ⇧⌘H on macOS; *Hide* in the
   right-click menus) takes a terminal out of view; it keeps running,
   output and all. In a split, the other panes take its room; hiding a
   tab's only terminal (or *Hide* on the tab) hides the tab. The tab bar
@@ -556,11 +567,11 @@ and it opens at once. The status line says *shared connection*.
 
 A tab can hold up to 16 terminals side by side, each its own shell (on a
 shared connection, see above, unless that is turned off).
-**Session › Split right / Split below** (Ctrl+Shift+E / Ctrl+Shift+O) opens
+**Window › Split right / Split down** (Alt+Shift+= / Alt+Shift+-) opens
 the current session again next to it; **Connect in split** in a session's
-context menu (side pane) opens another server there; right-click a folder
+context menu (Connection manager) opens another server there; right-click a folder
 in the session list and choose **Open all in one tab** to get its sessions
-in a grid. Click a pane or use Ctrl+Shift+arrows to move between panes,
+in a grid. Click a pane or use Alt+arrows to move between panes,
 drag the single-line dividers to resize (the grab area reaches a few
 points into the panes on both sides; the pointer turns into a resize
 arrow and the line lights up), and close a
@@ -572,24 +583,24 @@ another pane to put it on that side, onto the middle of one to swap the
 two, onto another tab to move it into that tab, or onto an empty part of
 the tab bar to give it a tab of its own. Holding it over a tab for a
 moment shows that tab, so you can drop it beside one of its panes.
-Escape cancels. The pane's right-click menu has the same moves (*Move to
-new tab*, *Move to tab*). A tab in the tab bar can be dragged onto another
+Escape cancels. The pane's right-click menu has the same moves (*Move pane
+to its own tab*, *Move to tab*). A tab in the tab bar can be dragged onto another
 tab to bring all its panes there, and its right-click menu has *Move into
 tab* and *Split into separate tabs*. A moved pane keeps its connection.
 Each pane reconnects, transfers files and forwards ports on its own; the
 side pane's Files and Forwards pages follow the focused pane.
 
 Each terminal has its own font size: Ctrl+mouse wheel (Cmd+wheel on
-macOS) over a pane changes that pane, Ctrl+Shift+Plus / Minus change the
-pane (or single-pane tab) you are typing in, Ctrl+Shift+0 puts it back to
+macOS) over a pane changes that pane, Ctrl+= / Ctrl+- change the
+pane (or single-pane tab) you are typing in, Ctrl+0 puts it back to
 the default from the settings. In a split, a pane's right-click menu
-also has *Larger font*, *Smaller font* and *Default font size*; a split starts at the size of the pane
-it came from. **View › Use this font size everywhere** makes the current
+also has *Larger text*, *Smaller text* and *Reset text size*; a split starts at the size of the pane
+it came from. **Settings › Use this text size everywhere** makes the current
 size the default for all terminals.
 
-**Broadcast input** (Ctrl+Shift+I, or **Session › Broadcast input**) types
-what you type into every pane of the tab, or with *All terminals in all
-tabs* into every open terminal. A red banner says how many terminals
+**Broadcast input** (Ctrl+Shift+B, or **Window › Broadcast input to this
+tab's panes**) types what you type into every pane of the tab, or with
+*Broadcast input to all tabs* into every open terminal. A red banner says how many terminals
 receive it, and receiving panes have a red outline. Untick *Receive
 broadcast input* in a pane's right-click menu to leave that pane out. Keys such as the arrows are sent
 the way each terminal expects (a shell and `vim` next to each other both
@@ -598,7 +609,7 @@ typed while broadcasting go to every receiving terminal, too.
 
 ## Files (SFTP)
 
-View › Files (Ctrl+Shift+F) browses the current tab's server over SFTP, on
+Tools › File transfer (Ctrl+Shift+E) browses the current tab's server over SFTP, on
 the same connection (no second login). Double-click a file to download it to
 the download folder (Settings › Files; by default your Downloads folder).
 Use Upload… or drop files onto the window to upload them into the folder
@@ -684,7 +695,7 @@ Forwards run over a session's connection (and its jump hosts):
   at it and its connections go out from the server.
 
 Save forwards with a session (Edit… › Advanced › Port forwards); they start
-on connect. View › Port forwards (Ctrl+Shift+P) shows the current tab's
+on connect. Tools › Port forwards (Ctrl+Shift+P) shows the current tab's
 forwards: where each listens, connections and bytes, the last error, and
 Stop / Start. Forwards added there belong to that tab only; they come back
 after a reconnect unless you stopped them.
@@ -707,8 +718,8 @@ so tmux 3.0 or later is needed on the server.
   that session on connect, creating it if needed.
 
 The tab you started from shows the connection (`· tmux`); its windows follow
-it in the tab bar. Click a pane to type in it. Split with Ctrl+Shift+E (right)
-or Ctrl+Shift+O (below), open windows with the `+` next to them, and find
+it in the tab bar. Click a pane to type in it. Split with Alt+Shift+= (right)
+or Alt+Shift+- (down), open windows with the `+` next to them, and find
 the rest under Session › tmux. tmux's own key bindings (Ctrl+B …) work too.
 
 **Detach** (Session › tmux) leaves the tmux session running on the server.

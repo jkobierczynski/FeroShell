@@ -28,18 +28,6 @@ pub enum Scope {
     All,
 }
 
-impl Scope {
-    /// For menus and the banner.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Scope::Off => "Off",
-            Scope::Tab => "Terminals in this tab",
-            Scope::All => "All terminals in all tabs",
-        }
-    }
-}
-
 /// The focused terminal plus the others that receive its input.
 pub struct Fanout<'a> {
     /// Drawn, resized and typed into.

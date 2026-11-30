@@ -440,8 +440,8 @@ mod tests {
 
     fn entries() -> Vec<Entry> {
         vec![
-            cmd(Command::SplitRight, "Ctrl+Shift+E"),
-            cmd(Command::SplitDown, "Ctrl+Shift+O"),
+            cmd(Command::SplitRight, "Alt+Shift+="),
+            cmd(Command::SplitDown, "Alt+Shift+-"),
             cmd(Command::Find, "Ctrl+Shift+F"),
             cmd(Command::ShowForwards, "Ctrl+Shift+P"),
             Entry {
@@ -477,7 +477,7 @@ mod tests {
     fn ranking() {
         let e = entries();
         assert_eq!(titles(&rank(&e, "splr", &[]))[0], "Split right");
-        assert_eq!(titles(&rank(&e, "splb", &[]))[0], "Split below");
+        assert_eq!(titles(&rank(&e, "spld", &[]))[0], "Split down");
         assert_eq!(titles(&rank(&e, "core", &[]))[0], "core-switch");
         // The detail and the keys are searched too.
         assert_eq!(titles(&rank(&e, "10.0.0", &[]))[0], "core-switch");

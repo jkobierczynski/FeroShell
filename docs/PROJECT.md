@@ -394,6 +394,74 @@ none for macOS; cargo-fuzz (libFuzzer, needs C++) only in its CI job.
 - Full screen (F11), hide the menu bar, a test pattern page. S
 - Images in the terminal (Sixel, kitty, iTerm2) behind an option. L (later in the order)
 
+**Phase L: look and feel as FeroSSH (priority, before 15c; asked 2026-11-30)**
+
+Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
+`tabstrip.rs`, `toolpane.rs`, `live_panel.rs`) and its screenshots.
+
+- **L1 Window colours.** FeroSSH paints menu bar, tab strip, rail and
+  tools pane from the focused pane's theme by default (background, text,
+  cursor as accent; strip = 8% toward the text, dim text kept at 4.5:1),
+  with fixed looks under Settings › Window colours (Light, Soft grey,
+  Silver, Mid grey, Steel, Graphite, Dark, Black, Sand, Sage, Mist,
+  Taupe, Slate, Moss, Espresso, Heather). FeroShell: egui's fixed dark.
+  Port the colour logic, apply it to egui's visuals each frame. M
+- **L2+L3 done (branch `hermes/look-menus`, stacked on 15b):** File · Edit · Settings · Tools · Window · Session · Help with FeroSSH's wording; Settings menu ticks (tools rail, keep tools open, tab strip, notifications, bell; copy on select in Edit; log timestamps, highlight, shared connections in Session); FeroSSH's default keys (keys.rs `defaults`), menus show the first key as FeroSSH does; new commands Close tab (Ctrl+F4), Move tab left/right, Join tab, Move pane to its own tab, Show last hidden pane, Open download folder. Not yet: Disconnect, Recent connections (15d), Grow pane (Alt+Shift+arrows), Upload files…, Right-click pastes, Stop following at a match…/Follow new output/Clear scrollback as menu items, Side pane on the right.
+- **L2 Menus.** FeroSSH: File · Edit · Settings · Tools · Window ·
+  Session · Help. FeroShell: Session · Edit · View · Help. Regroup to
+  FeroSSH's menus and wording:
+  - File: Connect to…, Reconnect, Disconnect, Reconnect automatically,
+    Recent connections, Upload files…, Open download folder, Exit.
+  - Edit: Copy, Paste, Find in scrollback, Stop following at a match…,
+    Follow new output, Clear scrollback, Previous/Next command, Select
+    command output, Copy last command's output, Copy on select,
+    Right-click pastes.
+  - Settings: File transfer follows cd, Side pane on the right, Tools
+    rail, Keep tools open, Tab strip, Server status bar, Desktop
+    notifications, Notify on the bell too, Larger/Smaller/Reset text,
+    Font (this pane), Theme (this pane), Window colours, Show test
+    pattern, Hide menu bar, Full screen, Key bindings…, Open links.
+  - Tools: Connection manager, Session manager, File transfer, Port
+    forwards, (Known hosts, Connection log, Theme manager… as they
+    come), Command palette.
+  - Window: New tab, Rename session…, Next/Previous tab, Move tab
+    left/right, Split right, Split down, Move pane to its own tab, Hide
+    pane, Show last hidden pane, Join tab into the tab before it,
+    Broadcast…, Focus pane/Grow pane, Workspaces, Close pane, Close tab.
+  - Session: Logs and recordings, tmux, Highlight keywords, Start new
+    tabs and panes in this directory, …
+  - Help: About FeroShell (FeroSSH also: Check for updates).
+  The settings that FeroSSH has as menu ticks move out of the Settings
+  page into the Settings menu (the page stays for the rest). M
+- **L3 Shortcuts as FeroSSH** (needs Jurgen's yes: it changes keys users
+  know): Ctrl+Shift+N connect to, T new tab, S connection manager, L
+  session manager, E file transfer, P forwards, A command palette, H hide
+  pane, J join tab, B broadcast, M menu bar, F find, U upload, Ctrl+F4
+  close tab, Alt+Shift+= / Alt+Shift+- split, Alt+arrows focus pane,
+  Alt+Shift+arrows grow pane, Ctrl+Shift+Up/Down previous/next command,
+  Ctrl+Shift+End follow output. Logging (FeroShell's Ctrl+Shift+L) loses
+  its key. S
+- **L4 Tab strip.** FeroSSH: flat cells in the strip colour, active tab
+  in the pane's background with an accent line, a state dot (green,
+  amber, grey), title, forwarding badge, close mark, `+`; shown only with
+  two or more tabs. FeroShell: rounded pills, blue active fill. S
+- **L5 Tools pane as FeroSSH.** Heading with a count at the right, a
+  search line with a cue, lists as tables with column headers (Session
+  manager: Session · Kind · Tab · State · Details; Connection manager:
+  folders, favourites first), the action buttons along the bottom (Show,
+  Rename, Close…). Command palette as a tool of the pane (Name · Shortcut
+  or details · From; Run, Close) with a search icon on the rail above the
+  pin; Settings leaves the rail (it is a menu in FeroSSH). Key bindings
+  as a table (Action · Shortcut · Default; Change, Add key, No shortcut,
+  Reset). M
+- **L6 Server status bar** at the bottom: host, CPU, memory, disk,
+  network rates (read over an exec channel), Settings › Server status
+  bar. M
+- **L7 UI font**: the system UI font where present (Segoe UI on
+  Windows, read from the system, not bundled) at FeroSSH's size. S
+- File transfer as two panes (local and remote) with a transfer list is
+  already phase 17; it follows FeroSSH's layout then.
+
 **Phase 15: sessions and layout**
 - **15a done (branch `hermes/phase15a-shared-connection`):** `connections.rs` pool keyed by host/port/user/auth/algorithm switches/keepalive/jump chain; new terminals join a live connection (lease counting, last one disconnects), profile forwards only in the first, setting `share_connections` (on). No fero-core change was needed: the app's `Remote` already opens several channels.
 - New tabs and splits on a host already connected open another channel on the same connection (no second login). M (fero-core: channel API, additive)

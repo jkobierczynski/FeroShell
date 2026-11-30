@@ -127,6 +127,20 @@ enum Modal {
     ConfirmLink(crate::render::Link),
 }
 
+/// The settings ticked in the menus.
+#[allow(clippy::struct_excessive_bools)]
+struct MenuTicks {
+    copy_on_select: bool,
+    tools_rail: bool,
+    tools_pinned: bool,
+    tab_strip: bool,
+    notifications: bool,
+    bell: bool,
+    timestamps: bool,
+    highlight: bool,
+    share: bool,
+}
+
 /// Amber: a dropped connection, maybe coming back.
 const LOST: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x40);
 
@@ -325,6 +339,11 @@ enum ShellCmd {
 
 enum Action {
     Shell(ShellCmd),
+    /// Move the active tab this many places along the tab bar.
+    MoveTabBy(isize),
+    /// Join the active tab into the tab before it.
+    JoinTab,
+    OpenDownloadFolder,
     /// Ask for a new name for terminal `id`.
     Rename(u64),
     /// Name terminal `id` (`None`: back to what the server or profile says).
@@ -1171,6 +1190,41 @@ impl App {
         }
     }
 
+    /// The tabs in the tab bar, in order (by group).
+    fn tab_groups(&self) -> Vec<u64> {
+        let mut order = Vec::new();
+        for t in &self.tabs {
+            if !order.contains(&t.group) {
+                order.push(t.group);
+            }
+        }
+        order
+    }
+
+    /// Move the active tab `d` places along the tab bar (its panes stay
+    /// together).
+    fn move_tab_by(&mut self, d: isize) {
+        let Some(active) = self.tabs.get(self.active).map(|t| (t.id, t.group)) else {
+            return;
+        };
+        let mut order = self.tab_groups();
+        let Some(i) = order.iter().position(|g| *g == active.1) else {
+            return;
+        };
+        let Some(j) = i.checked_add_signed(d).filter(|j| *j < order.len()) else {
+            return;
+        };
+        order.swap(i, j);
+        let mut tabs = std::mem::take(&mut self.tabs);
+        for g in order {
+            let (mine, rest): (Vec<Tab>, Vec<Tab>) = tabs.into_iter().partition(|t| t.group == g);
+            self.tabs.extend(mine);
+            tabs = rest;
+        }
+        self.tabs.extend(tabs);
+        self.focus(active.0);
+    }
+
     /// Terminal `id`, shown or hidden.
     fn any_tab(&self, id: u64) -> Option<&Tab> {
         self.tabs.iter().chain(&self.hidden).find(|t| t.id == id)
@@ -1812,13 +1866,32 @@ impl App {
             }
             Command::ShowShortcuts => Action::ShowModal(Modal::Shortcuts),
             Command::About => Action::ShowModal(Modal::About),
+            Command::CloseTab => Action::CloseTab(id?),
+            Command::MoveTabLeft | Command::MoveTabRight => {
+                if self.tab_groups().len() < 2 {
+                    return None;
+                }
+                Action::MoveTabBy(if cmd == Command::MoveTabLeft { -1 } else { 1 })
+            }
+            Command::JoinTab => {
+                tab?;
+                Action::JoinTab
+            }
+            Command::MovePaneToTab => {
+                if !split {
+                    return None;
+                }
+                Action::MovePane(id?, Drop::NewTab)
+            }
+            Command::ShowLastHidden => Action::Show(self.hidden.last()?.id),
+            Command::OpenDownloadFolder => Action::OpenDownloadFolder,
         })
     }
 
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         // Every shortcut shown comes from the key table.
         let keymap = self.keymap.clone();
-        let k = |c: Command| keymap.label(c);
+        let k = |c: Command| keymap.menu_label(c);
         let has_tab = !self.tabs.is_empty();
         let mut chosen_scope = None;
         let mut log_click = false;
@@ -1851,6 +1924,23 @@ impl App {
         let mut theme_menu_open = false;
         let mut preview = None;
         let mut theme_action = None;
+        // The settings the menus tick (as FeroSSH's Settings menu), copied
+        // out and written back after, since the menus borrow `self`.
+        let st = &self.settings.settings;
+        let mut ticks = MenuTicks {
+            copy_on_select: st.copy_on_select,
+            tools_rail: st.tools_rail,
+            tools_pinned: st.tools_pinned,
+            tab_strip: st.tab_bar == crate::settings::TabBar::Always,
+            notifications: st.desktop_notifications,
+            bell: st.bell_notifies,
+            timestamps: st.log_timestamps,
+            highlight: st.highlight,
+            share: st.share_connections,
+        };
+        let tab_count = self.tab_groups().len();
+        // Actions the menus add themselves (not through `act`).
+        let mut pushed: Vec<Action> = Vec::new();
         let mut act =
             |ui: &mut egui::Ui, label: &str, shortcut: Option<String>, enabled: bool, a: Action| {
                 let mut b = egui::Button::new(label);
@@ -1863,10 +1953,12 @@ impl App {
                 }
             };
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("Session", |ui| {
+            let active = self.tabs.get(self.active).map(|t| t.id);
+            let id = active.unwrap_or(0);
+            ui.menu_button("File", |ui| {
                 act(
                     ui,
-                    "Quick connect…",
+                    "Connect to…",
                     k(Command::QuickConnect),
                     true,
                     Action::QuickConnect,
@@ -1878,221 +1970,48 @@ impl App {
                     true,
                     Action::NewProfile,
                 );
-                ui.separator();
-                let active = self.tabs.get(self.active).map(|t| t.id);
                 act(
                     ui,
                     "Reconnect",
                     k(Command::Reconnect),
                     has_tab,
-                    Action::Reconnect(active.unwrap_or(0)),
+                    Action::Reconnect(id),
                 );
+                ui.separator();
                 act(
                     ui,
-                    "Rename terminal…",
-                    k(Command::RenameTerminal),
-                    has_tab,
-                    Action::Rename(active.unwrap_or(0)),
-                );
-                act(
-                    ui,
-                    "Hide terminal",
-                    k(Command::HideTerminal),
-                    has_tab,
-                    Action::Hide(active.unwrap_or(0)),
-                );
-                act(
-                    ui,
-                    &if self.hidden.is_empty() {
-                        "Session manager".to_owned()
-                    } else {
-                        format!("Session manager ({} hidden)", self.hidden.len())
-                    },
-                    k(Command::Sessions),
+                    "Open download folder",
+                    k(Command::OpenDownloadFolder),
                     true,
-                    Action::ShowSessions,
-                );
-                act(
-                    ui,
-                    "Close tab",
-                    if split { None } else { k(Command::Close) },
-                    has_tab,
-                    Action::CloseTab(active.unwrap_or(0)),
+                    Action::OpenDownloadFolder,
                 );
                 ui.separator();
-                act(
-                    ui,
-                    if logging {
-                        "Stop logging"
-                    } else {
-                        "Start logging"
-                    },
-                    k(Command::ToggleLog),
-                    has_tab,
-                    Action::ToggleLog(active.unwrap_or(0)),
-                );
-                ui.menu_button("Logs and recordings", |ui| {
-                    act(
-                        ui,
-                        if recording {
-                            "Stop recording"
-                        } else {
-                            "Record this terminal"
-                        },
-                        k(Command::ToggleRecording),
-                        has_tab,
-                        Action::ToggleRecording(active.unwrap_or(0)),
-                    );
-                    act(
-                        ui,
-                        "Save this terminal's output to a log",
-                        k(Command::SaveOutput),
-                        has_tab,
-                        Action::SaveOutput(active.unwrap_or(0)),
-                    );
-                    act(
-                        ui,
-                        "Save output of all terminals to logs",
-                        k(Command::SaveAllOutput),
-                        has_tab,
-                        Action::SaveAllOutput,
-                    );
-                    ui.separator();
-                    act(
-                        ui,
-                        "Logs… (check, play)",
-                        k(Command::ShowLogs),
-                        true,
-                        Action::ShowLogs,
-                    );
-                    act(
-                        ui,
-                        "Open log folder",
-                        k(Command::OpenLogFolder),
-                        true,
-                        Action::OpenLogFolder,
-                    );
-                });
-                ui.separator();
-                act(
-                    ui,
-                    "Duplicate tab",
-                    k(Command::DuplicateTab),
-                    has_tab,
-                    Action::DuplicateTab,
-                );
-                if !in_tmux {
-                    act(
-                        ui,
-                        "Split right",
-                        k(Command::SplitRight),
-                        has_tab,
-                        Action::Split(Split::Right),
-                    );
-                    act(
-                        ui,
-                        "Split below",
-                        k(Command::SplitDown),
-                        has_tab,
-                        Action::Split(Split::Down),
-                    );
-                    act(
-                        ui,
-                        "Close pane",
-                        k(Command::Close),
-                        split,
-                        Action::ClosePane(active.unwrap_or(0)),
-                    );
-                }
-                ui.separator();
-                let current = self.broadcast;
-                ui.menu_button("Broadcast input", |ui| {
-                    for (scope, shortcut) in [
-                        (Scope::Off, k(Command::BroadcastOff)),
-                        (
-                            Scope::Tab,
-                            k(Command::BroadcastTab).or_else(|| k(Command::Broadcast)),
-                        ),
-                        (Scope::All, k(Command::BroadcastAll)),
-                    ] {
-                        let mut b = egui::Button::selectable(current == scope, scope.label());
-                        if let Some(s) = shortcut {
-                            b = b.shortcut_text(s);
-                        }
-                        if ui.add(b).clicked() {
-                            chosen_scope = Some(scope);
-                            ui.close();
-                        }
-                    }
-                });
-                let tmux_tab = self
-                    .tabs
-                    .get(self.active)
-                    .filter(|t| t.tmux.active)
-                    .map(|t| (t.id, t.tmux_focus()));
-                if let Some((id, focus)) = tmux_tab {
-                    ui.separator();
-                    ui.menu_button("tmux", |ui| {
-                        act(
-                            ui,
-                            "New window",
-                            None,
-                            true,
-                            Action::Tmux(id, TmuxCmd::NewWindow),
-                        );
-                        act(
-                            ui,
-                            "Split right",
-                            k(Command::SplitRight),
-                            focus.is_some(),
-                            Action::Split(Split::Right),
-                        );
-                        act(
-                            ui,
-                            "Split below",
-                            k(Command::SplitDown),
-                            focus.is_some(),
-                            Action::Split(Split::Down),
-                        );
-                        if let Some((w, p)) = focus {
-                            act(
-                                ui,
-                                "Close pane…",
-                                k(Command::Close),
-                                true,
-                                Action::ShowModal(Modal::ConfirmKillPane(id, p)),
-                            );
-                            act(
-                                ui,
-                                "Close window…",
-                                None,
-                                true,
-                                Action::ShowModal(Modal::ConfirmKillWindow(id, w)),
-                            );
-                        }
-                        ui.separator();
-                        act(
-                            ui,
-                            "Show control-mode panel",
-                            None,
-                            true,
-                            Action::TmuxShow(id, None),
-                        );
-                        act(ui, "Detach", None, true, Action::Tmux(id, TmuxCmd::Detach));
-                    });
-                }
-                ui.separator();
-                act(ui, "Quit", k(Command::Quit), true, Action::Quit);
+                act(ui, "Exit", k(Command::Quit), true, Action::Quit);
             });
             ui.menu_button("Edit", |ui| {
                 act(ui, "Copy", k(Command::Copy), has_tab, Action::Copy);
                 act(ui, "Paste", k(Command::Paste), has_tab, Action::Paste);
                 act(
                     ui,
-                    "Select all",
-                    k(Command::SelectAll),
+                    "Find in scrollback",
+                    k(Command::Find),
                     has_tab,
-                    Action::SelectAll,
+                    Action::Find,
+                );
+                ui.separator();
+                act(
+                    ui,
+                    "Previous command",
+                    k(Command::PreviousPrompt),
+                    has_tab,
+                    Action::Shell(ShellCmd::Jump(true)),
+                );
+                act(
+                    ui,
+                    "Next command",
+                    k(Command::NextPrompt),
+                    has_tab,
+                    Action::Shell(ShellCmd::Jump(false)),
                 );
                 act(
                     ui,
@@ -2109,112 +2028,53 @@ impl App {
                     Action::Shell(ShellCmd::CopyLastOutput),
                 );
                 ui.separator();
-                act(ui, "Find…", k(Command::Find), has_tab, Action::Find);
                 act(
                     ui,
-                    "Command palette…",
-                    k(Command::Palette),
-                    true,
-                    Action::Palette,
+                    "Select all",
+                    k(Command::SelectAll),
+                    has_tab,
+                    Action::SelectAll,
                 );
-                act(
-                    ui,
-                    "Key bindings…",
-                    k(Command::KeyBindings),
-                    true,
-                    Action::KeyBindings,
-                );
+                ui.checkbox(&mut ticks.copy_on_select, "Copy on select");
             });
-            ui.menu_button("View", |ui| {
-                act(
-                    ui,
-                    if self.side_pane_open {
-                        "Hide side pane"
-                    } else {
-                        "Show side pane"
-                    },
-                    k(Command::ToggleSidePane),
-                    true,
-                    Action::ToggleSidePane,
-                );
-                act(
-                    ui,
-                    if self.fullscreen {
-                        "Leave full screen"
-                    } else {
-                        "Full screen"
-                    },
-                    k(Command::FullScreen),
-                    true,
-                    Action::ToggleFullScreen,
-                );
-                act(
-                    ui,
-                    "Hide menu bar",
-                    k(Command::ToggleMenuBar),
-                    true,
-                    Action::ToggleMenuBar,
-                );
-                act(
-                    ui,
-                    "Sessions",
-                    k(Command::ShowSessions),
-                    true,
-                    Action::ShowPage(Page::Sessions),
-                );
-                act(
-                    ui,
-                    "Files (SFTP)",
-                    k(Command::ShowFiles),
-                    has_tab,
-                    Action::ShowFiles,
-                );
-                act(
-                    ui,
-                    "Port forwards",
-                    k(Command::ShowForwards),
-                    has_tab,
-                    Action::ShowForwards,
-                );
-                act(
-                    ui,
-                    "Settings",
-                    k(Command::ShowSettings),
-                    true,
-                    Action::ShowPage(Page::Settings),
-                );
+            ui.menu_button("Settings", |ui| {
+                ui.checkbox(&mut ticks.tools_rail, "Tools rail");
+                ui.checkbox(&mut ticks.tools_pinned, "Keep tools open");
+                ui.checkbox(&mut ticks.tab_strip, "Tab strip")
+                    .on_hover_text("Off: shown only with two or more tabs");
+                ui.checkbox(&mut ticks.notifications, "Desktop notifications");
+                ui.checkbox(&mut ticks.bell, "Notify on the bell too");
                 ui.separator();
                 act(
                     ui,
-                    "Larger font",
+                    "Larger text",
                     k(Command::ZoomIn),
                     true,
                     Action::Zoom(1.0),
                 );
                 act(
                     ui,
-                    "Smaller font",
+                    "Smaller text",
                     k(Command::ZoomOut),
                     true,
                     Action::Zoom(-1.0),
                 );
                 act(
                     ui,
-                    "Default font size",
+                    "Reset text size",
                     k(Command::ZoomReset),
                     true,
                     Action::ZoomReset,
                 );
                 act(
                     ui,
-                    "Use this font size everywhere",
+                    "Use this text size everywhere",
                     k(Command::ZoomForAll),
                     own_size,
                     Action::ZoomForAll,
                 );
-                ui.separator();
                 ui.add_enabled_ui(has_tab, |ui| {
-                    ui.menu_button("Theme", |ui| {
+                    ui.menu_button("Theme (this pane)", |ui| {
                         theme_menu_open = true;
                         theme_menu(
                             ui,
@@ -2230,33 +2090,364 @@ impl App {
                 ui.separator();
                 act(
                     ui,
-                    "Previous command",
-                    k(Command::PreviousPrompt),
-                    has_tab,
-                    Action::Shell(ShellCmd::Jump(true)),
+                    "Show test pattern",
+                    k(Command::TestPattern),
+                    true,
+                    Action::TestPattern,
                 );
                 act(
                     ui,
-                    "Next command",
-                    k(Command::NextPrompt),
-                    has_tab,
-                    Action::Shell(ShellCmd::Jump(false)),
+                    "Hide menu bar",
+                    k(Command::ToggleMenuBar),
+                    true,
+                    Action::ToggleMenuBar,
+                );
+                act(
+                    ui,
+                    if self.fullscreen {
+                        "Leave full screen"
+                    } else {
+                        "Full screen"
+                    },
+                    k(Command::FullScreen),
+                    true,
+                    Action::ToggleFullScreen,
                 );
                 ui.separator();
                 act(
                     ui,
+                    "Key bindings…",
+                    k(Command::KeyBindings),
+                    true,
+                    Action::KeyBindings,
+                );
+                act(
+                    ui,
+                    "All settings…",
+                    k(Command::ShowSettings),
+                    true,
+                    Action::ShowPage(Page::Settings),
+                );
+            });
+            ui.menu_button("Tools", |ui| {
+                act(
+                    ui,
+                    "Connection manager",
+                    k(Command::ShowSessions),
+                    true,
+                    Action::ShowPage(Page::Sessions),
+                );
+                act(
+                    ui,
+                    &if self.hidden.is_empty() {
+                        "Session manager".to_owned()
+                    } else {
+                        format!("Session manager ({} hidden)", self.hidden.len())
+                    },
+                    k(Command::Sessions),
+                    true,
+                    Action::ShowSessions,
+                );
+                act(
+                    ui,
+                    "File transfer",
+                    k(Command::ShowFiles),
+                    has_tab,
+                    Action::ShowFiles,
+                );
+                act(
+                    ui,
+                    "Port forwards",
+                    k(Command::ShowForwards),
+                    has_tab,
+                    Action::ShowForwards,
+                );
+                act(
+                    ui,
+                    "Logs and recordings",
+                    k(Command::ShowLogs),
+                    true,
+                    Action::ShowLogs,
+                );
+                ui.separator();
+                act(
+                    ui,
+                    "Command palette",
+                    k(Command::Palette),
+                    true,
+                    Action::Palette,
+                );
+                act(
+                    ui,
+                    if self.side_pane_open {
+                        "Hide the tools"
+                    } else {
+                        "Show the tools"
+                    },
+                    k(Command::ToggleSidePane),
+                    true,
+                    Action::ToggleSidePane,
+                );
+            });
+            ui.menu_button("Window", |ui| {
+                let tabs = tab_count;
+                act(
+                    ui,
+                    "New tab",
+                    k(Command::DuplicateTab),
+                    has_tab,
+                    Action::DuplicateTab,
+                );
+                act(
+                    ui,
+                    "Rename session…",
+                    k(Command::RenameTerminal),
+                    has_tab,
+                    Action::Rename(id),
+                );
+                act(
+                    ui,
                     "Next tab",
                     k(Command::NextTab),
-                    self.tabs.len() > 1,
+                    tabs > 1,
                     Action::NextTab(1),
                 );
                 act(
                     ui,
                     "Previous tab",
                     k(Command::PreviousTab),
-                    self.tabs.len() > 1,
+                    tabs > 1,
                     Action::NextTab(-1),
                 );
+                act(
+                    ui,
+                    "Move tab left",
+                    k(Command::MoveTabLeft),
+                    tabs > 1,
+                    Action::MoveTabBy(-1),
+                );
+                act(
+                    ui,
+                    "Move tab right",
+                    k(Command::MoveTabRight),
+                    tabs > 1,
+                    Action::MoveTabBy(1),
+                );
+                ui.separator();
+                act(
+                    ui,
+                    "Split right",
+                    k(Command::SplitRight),
+                    has_tab,
+                    Action::Split(Split::Right),
+                );
+                act(
+                    ui,
+                    "Split down",
+                    k(Command::SplitDown),
+                    has_tab,
+                    Action::Split(Split::Down),
+                );
+                act(
+                    ui,
+                    "Move pane to its own tab",
+                    k(Command::MovePaneToTab),
+                    split && !in_tmux,
+                    Action::MovePane(id, Drop::NewTab),
+                );
+                act(
+                    ui,
+                    "Hide pane (keeps running)",
+                    k(Command::HideTerminal),
+                    has_tab,
+                    Action::Hide(id),
+                );
+                act(
+                    ui,
+                    "Show last hidden pane",
+                    k(Command::ShowLastHidden),
+                    !self.hidden.is_empty(),
+                    Action::Show(self.hidden.last().map_or(0, |t| t.id)),
+                );
+                act(
+                    ui,
+                    "Join tab into the tab before it",
+                    k(Command::JoinTab),
+                    tabs > 1,
+                    Action::JoinTab,
+                );
+                ui.separator();
+                let current = self.broadcast;
+                for (scope, label, shortcut) in [
+                    (
+                        Scope::Tab,
+                        "Broadcast input to this tab's panes",
+                        k(Command::Broadcast).or_else(|| k(Command::BroadcastTab)),
+                    ),
+                    (
+                        Scope::All,
+                        "Broadcast input to all tabs",
+                        k(Command::BroadcastAll),
+                    ),
+                ] {
+                    let on = current == scope;
+                    let mut b = egui::Button::selectable(on, label);
+                    if let Some(s) = shortcut {
+                        b = b.shortcut_text(s);
+                    }
+                    if ui.add(b).clicked() {
+                        chosen_scope = Some(if on { Scope::Off } else { scope });
+                        ui.close();
+                    }
+                }
+                let receives = self.tabs.get(self.active).is_some_and(|t| !t.no_broadcast);
+                let mut b = egui::Button::selectable(!receives, "Leave this pane out of broadcast");
+                b = b.shortcut_text("");
+                if ui
+                    .add_enabled(has_tab && current != Scope::Off, b)
+                    .clicked()
+                {
+                    pushed.push(Action::ToggleReceive(id));
+                    ui.close();
+                }
+                ui.separator();
+                for (cmd, label, toward) in [
+                    (Command::FocusLeft, "Focus pane left", Toward::Left),
+                    (Command::FocusRight, "Focus pane right", Toward::Right),
+                    (Command::FocusUp, "Focus pane up", Toward::Up),
+                    (Command::FocusDown, "Focus pane down", Toward::Down),
+                ] {
+                    act(ui, label, k(cmd), split, Action::FocusMove(toward));
+                }
+                ui.separator();
+                act(
+                    ui,
+                    "Close pane",
+                    k(Command::Close),
+                    has_tab,
+                    if split {
+                        Action::ClosePane(id)
+                    } else {
+                        Action::CloseTab(id)
+                    },
+                );
+                act(
+                    ui,
+                    "Close tab",
+                    k(Command::CloseTab),
+                    has_tab,
+                    Action::CloseTab(id),
+                );
+            });
+            ui.menu_button("Session", |ui| {
+                ui.menu_button("Logs and recordings", |ui| {
+                    let mut b = egui::Button::selectable(logging, "Log to file");
+                    if let Some(s) = k(Command::ToggleLog) {
+                        b = b.shortcut_text(s);
+                    }
+                    if ui.add_enabled(has_tab, b).clicked() {
+                        pushed.push(Action::ToggleLog(id));
+                        ui.close();
+                    }
+                    ui.checkbox(&mut ticks.timestamps, "Timestamp each log line");
+                    ui.separator();
+                    act(
+                        ui,
+                        "Save this pane's output to a log",
+                        k(Command::SaveOutput),
+                        has_tab,
+                        Action::SaveOutput(id),
+                    );
+                    act(
+                        ui,
+                        "Save output of all panes to logs",
+                        k(Command::SaveAllOutput),
+                        has_tab,
+                        Action::SaveAllOutput,
+                    );
+                    let mut b = egui::Button::selectable(recording, "Record this pane (asciicast)");
+                    if let Some(s) = k(Command::ToggleRecording) {
+                        b = b.shortcut_text(s);
+                    }
+                    if ui.add_enabled(has_tab, b).clicked() {
+                        pushed.push(Action::ToggleRecording(id));
+                        ui.close();
+                    }
+                    ui.separator();
+                    act(ui, "Play a recording…", None, true, Action::ShowLogs);
+                    act(
+                        ui,
+                        "Open log folder",
+                        k(Command::OpenLogFolder),
+                        true,
+                        Action::OpenLogFolder,
+                    );
+                    act(ui, "Check a log for changes…", None, true, Action::ShowLogs);
+                });
+                let tmux_tab = self
+                    .tabs
+                    .get(self.active)
+                    .filter(|t| t.tmux.active)
+                    .map(|t| (t.id, t.tmux_focus()));
+                if let Some((tid, focus)) = tmux_tab {
+                    ui.menu_button("tmux", |ui| {
+                        act(
+                            ui,
+                            "New window",
+                            None,
+                            true,
+                            Action::Tmux(tid, TmuxCmd::NewWindow),
+                        );
+                        act(
+                            ui,
+                            "Split right",
+                            k(Command::SplitRight),
+                            focus.is_some(),
+                            Action::Split(Split::Right),
+                        );
+                        act(
+                            ui,
+                            "Split down",
+                            k(Command::SplitDown),
+                            focus.is_some(),
+                            Action::Split(Split::Down),
+                        );
+                        if let Some((w, p)) = focus {
+                            act(
+                                ui,
+                                "Close pane…",
+                                k(Command::Close),
+                                true,
+                                Action::ShowModal(Modal::ConfirmKillPane(tid, p)),
+                            );
+                            act(
+                                ui,
+                                "Close window…",
+                                None,
+                                true,
+                                Action::ShowModal(Modal::ConfirmKillWindow(tid, w)),
+                            );
+                        }
+                        ui.separator();
+                        act(
+                            ui,
+                            "Show control-mode panel",
+                            None,
+                            true,
+                            Action::TmuxShow(tid, None),
+                        );
+                        act(
+                            ui,
+                            "Detach tmux",
+                            None,
+                            true,
+                            Action::Tmux(tid, TmuxCmd::Detach),
+                        );
+                    });
+                }
+                ui.separator();
+                ui.checkbox(&mut ticks.highlight, "Highlight keywords");
+                ui.checkbox(&mut ticks.share, "New tabs and panes share the connection");
             });
             ui.menu_button("Help", |ui| {
                 act(
@@ -2265,13 +2456,6 @@ impl App {
                     k(Command::ShowShortcuts),
                     true,
                     Action::ShowModal(Modal::Shortcuts),
-                );
-                act(
-                    ui,
-                    "Test pattern",
-                    k(Command::TestPattern),
-                    true,
-                    Action::TestPattern,
                 );
                 act(
                     ui,
@@ -2354,6 +2538,21 @@ impl App {
         if let Some(s) = chosen_scope {
             self.actions.push(Action::Broadcast(s));
         }
+        self.actions.append(&mut pushed);
+        let st = &mut self.settings.settings;
+        st.copy_on_select = ticks.copy_on_select;
+        st.tools_rail = ticks.tools_rail;
+        st.tools_pinned = ticks.tools_pinned;
+        st.tab_bar = if ticks.tab_strip {
+            crate::settings::TabBar::Always
+        } else {
+            crate::settings::TabBar::Auto
+        };
+        st.desktop_notifications = ticks.notifications;
+        st.bell_notifies = ticks.bell;
+        st.log_timestamps = ticks.timestamps;
+        st.highlight = ticks.highlight;
+        st.share_connections = ticks.share;
         if log_click && let Some(t) = self.active_tab() {
             self.actions.push(Action::ToggleLog(t.id));
         }
@@ -2586,7 +2785,7 @@ impl App {
                         .min_size(Vec2::new(TAB_HEIGHT, TAB_HEIGHT - 4.0))
                         .frame(false),
                 )
-                .on_hover_text("Quick connect")
+                .on_hover_text("Connect to…")
                 .clicked()
             {
                 self.actions.push(Action::QuickConnect);
@@ -2624,7 +2823,7 @@ impl App {
             ui.horizontal(|ui| {
                 let w = 3.0 * 130.0;
                 ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
-                if ui.button("Quick connect…").clicked() {
+                if ui.button("Connect to…").clicked() {
                     self.actions.push(Action::QuickConnect);
                 }
                 if ui.button("New saved session…").clicked() {
@@ -2703,7 +2902,7 @@ impl App {
                 }
             } else {
                 let mut menu = vec![
-                    MenuItem::Button("Rename…".into(), PANE_RENAME),
+                    MenuItem::Button("Rename session…".into(), PANE_RENAME),
                     MenuItem::Button("Hide".into(), PANE_HIDE),
                 ];
                 let window = self.window_menu();
@@ -2785,7 +2984,7 @@ impl App {
     fn pane_menu(&self, i: usize, focused: bool, receives: bool) -> Vec<MenuItem> {
         let t = &self.tabs[i];
         let mut items = vec![
-            MenuItem::Button("Move to new tab".into(), PANE_NEW_TAB),
+            MenuItem::Button("Move pane to its own tab".into(), PANE_NEW_TAB),
             MenuItem::Sub(
                 "Move to tab".into(),
                 self.pane_menu_targets
@@ -2797,12 +2996,12 @@ impl App {
                     .collect(),
             ),
             MenuItem::Separator,
-            MenuItem::Button("Larger font".into(), PANE_LARGER),
-            MenuItem::Button("Smaller font".into(), PANE_SMALLER),
+            MenuItem::Button("Larger text".into(), PANE_LARGER),
+            MenuItem::Button("Smaller text".into(), PANE_SMALLER),
         ];
         if let Some(size) = t.font_size {
             items.push(MenuItem::Button(
-                format!("Default font size (now {size:.0} pt)"),
+                format!("Reset text size (now {size:.0} pt)"),
                 PANE_DEFAULT_FONT,
             ));
         }
@@ -2814,7 +3013,7 @@ impl App {
             ));
         }
         items.push(MenuItem::Separator);
-        items.push(MenuItem::Button("Rename…".into(), PANE_RENAME));
+        items.push(MenuItem::Button("Rename session…".into(), PANE_RENAME));
         items.push(MenuItem::Button("Hide pane".into(), PANE_HIDE));
         items.push(MenuItem::Button("Close pane".into(), PANE_CLOSE));
         let window = self.window_menu();
@@ -3412,7 +3611,7 @@ impl App {
                             }
                         });
                     });
-                ui.weak("Edit → Key bindings… changes them.");
+                ui.weak("Settings › Key bindings… changes them.");
             }),
             Modal::ConfirmQuit => {
                 let n = self
@@ -3989,6 +4188,28 @@ impl App {
                     self.palette = Some(PaletteState::new(self.palette_entries()));
                 }
                 Action::KeyBindings => self.key_editor = Some(KeyEditor::default()),
+                Action::OpenDownloadFolder => {
+                    let dir = self.settings.settings.download_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = feroshell_platform::open_in_file_manager(&dir) {
+                        self.toast(format!("Cannot open {}: {e}", dir.display()));
+                    }
+                }
+                Action::MoveTabBy(d) => self.move_tab_by(d),
+                Action::JoinTab => {
+                    let groups = self.tab_groups();
+                    let group = self.tabs.get(self.active).map(|t| t.group);
+                    match groups.iter().position(|g| Some(*g) == group) {
+                        Some(i) if i > 0 => {
+                            if let Some(g) = group {
+                                self.actions
+                                    .push(Action::MoveTab(g, Drop::IntoTab(groups[i - 1])));
+                                ctx.request_repaint();
+                            }
+                        }
+                        _ => self.toast("There is no tab before this one to join"),
+                    }
+                }
                 Action::OpenLogFolder => {
                     let s = &self.settings.settings;
                     let dir = s.log_dir().unwrap_or_else(|| self.paths.log_dir.clone());
