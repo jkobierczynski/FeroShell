@@ -496,8 +496,8 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
 - **16e done (branch `hermes/phase16e-legacy-algorithms`, stacked on 16d; fero-core `hermes/legacy-algorithms`, stacked on `hermes/agent-forwarding`):** per-session older algorithms, as FeroSSH's `LegacyAlgorithms`: ECDH-NIST, DH 14/16/18 (SHA-2), AES-CTR, plain HMAC-SHA2, after the modern set; never SHA-1, CBC, DSA or `ssh-rsa`. `Profile.legacy_algorithms` (also from older names in ssh_config `KexAlgorithms`/`Ciphers`/`MACs`), a status bar warning when used, a hint when a negotiation fails for want of it.
 
 **Phase 17: files**
-- Two-pane Local/Remote browser, sort, filter, bookmarks, sync browsing. M
-- Rename, delete, new folder, permissions; overwrite/skip/keep-both on conflicts; safe local names. M
+- **17a done (branch `hermes/phase17a-two-pane-files`, stacked on `hermes/connection-log`):** two-pane Local/Remote browser, sort, filter, bookmarks, sync browsing. M
+- **17b done (branch `hermes/phase17b-file-ops`, stacked on 17a; fero-core `hermes/sftp-set-permissions`, stacked on `hermes/host-key-accessor`):** whole folders both ways (walked first, made on the way, links inside not followed, at most 20 000 files and 32 levels; server names become local names one component at a time through `sanitize::local_file_name`), overwrite / skip / keep both for files that are there already, with "For all", Permissions (octal, `rwxr-x---` or chmod clauses such as `u+x,go-w`, as FeroSSH's `parse_mode`; fero-core `Sftp::set_permissions`, new `SftpOp::SetPermissions`), Delete of several entries and whole folders on the server, Rename (F2) and New folder in the Local list (no Delete there: the file manager does that), and at most four transfers at a time (the others wait). M
 - Download by dragging out to the desktop (platform drag-out support permitting). M
 - Transfer queue with pause, resume, retry, cancel; SHA-256 verify option. M
 - "Edit locally": open a remote file in the local editor and upload on save. M

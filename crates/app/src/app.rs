@@ -5655,10 +5655,28 @@ impl eframe::App for App {
                                 .cwd(t.tmux_focus().map(|(_, p)| p))
                                 .map(|c| c.path),
                         });
+                        // Drawn in a child of the room there is, which is then
+                        // taken whole: the pane's width is the user's (dragged),
+                        // never what the lists ask for. Otherwise a widget a
+                        // point too wide makes the resizable pane grow a little
+                        // every time something changes.
+                        let room = ui.available_rect_before_wrap();
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(room)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        child.set_clip_rect(room.intersect(ui.clip_rect()));
                         file_toasts = self
                             .files
-                            .show(ui, self.runtime.handle(), tab, &mut self.settings.settings)
+                            .show(
+                                &mut child,
+                                self.runtime.handle(),
+                                tab,
+                                &mut self.settings.settings,
+                            )
                             .toasts;
+                        ui.allocate_rect(room, egui::Sense::hover());
                     }
                     if self.side_pane.page == Page::ConnectionLog {
                         connlog_pick = self.connlog_page.show(ui, &self.connlog);

@@ -946,6 +946,11 @@ async fn sftp_op(
         SftpOp::RemoveFile(p) => s.remove_file(&p).await.wire().map(|()| Reply::Done),
         SftpOp::RemoveDir(p) => s.remove_dir(&p).await.wire().map(|()| Reply::Done),
         SftpOp::Rename { from, to } => s.rename(&from, &to).await.wire().map(|()| Reply::Done),
+        SftpOp::SetPermissions { path, mode } => s
+            .set_permissions(&path, mode)
+            .await
+            .wire()
+            .map(|()| Reply::Done),
         SftpOp::Close => {
             lock(&w.sftp).remove(&id);
             s.close().await.wire().map(|()| Reply::Done)

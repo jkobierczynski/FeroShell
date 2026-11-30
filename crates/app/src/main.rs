@@ -25,6 +25,7 @@ mod dns;
 mod escape;
 mod fido_devices;
 mod filelist;
+mod fileops;
 mod files;
 mod find;
 mod fonts;
