@@ -135,20 +135,53 @@ impl SshConfig {
         profile: &Profile,
         saved: &ProfileList,
     ) -> Result<ProfileList, String> {
+        // A ProxyCommand that FeroShell can run (after asking) is no
+        // reason to refuse; one that needs a shell is.
         if let Some(dest) = profile.id.strip_prefix(ssh_config::ID_PREFIX)
             && let Some(h) = self.resolve(dest)
             && let Some(why) = h.blocked
+            && h.profile.proxy_command.is_empty()
         {
             return Err(format!("{}: {why}", profile.name));
         }
         let mut list = saved.clone();
         for hop in ssh_config::route(&self.text, profile, &self.includes, &self.ctx()) {
-            if let Some(why) = &hop.blocked {
+            if let Some(why) = &hop.blocked
+                && hop.profile.proxy_command.is_empty()
+            {
                 return Err(format!("jump host {}: {why}", hop.profile.name));
             }
             list.upsert(hop.profile);
         }
         Ok(list)
+    }
+}
+
+impl SshConfig {
+    /// Why the config host `id` cannot become a saved session, if so: it
+    /// (or a jump host on its way) goes through a `ProxyCommand`, which a
+    /// saved session cannot hold, or a jump host has a proxy, which a
+    /// typed jump host loses. Saving it anyway would connect around them.
+    #[must_use]
+    pub fn unsaveable(&self, id: &str) -> Option<String> {
+        let h = self.get(id)?;
+        if !h.profile.proxy_command.is_empty() {
+            return Some(format!(
+                "{} goes through a ProxyCommand, which only ~/.ssh/config can hold; \
+                 connect it from there",
+                h.profile.name
+            ));
+        }
+        ssh_config::route(&self.text, &h.profile, &self.includes, &self.ctx())
+            .into_iter()
+            .find(|hop| hop.profile.proxy.is_some() || !hop.profile.proxy_command.is_empty())
+            .map(|hop| {
+                format!(
+                    "{}'s jump host {} goes through a proxy, which a saved session's \
+                     jump hosts cannot hold; connect it from ~/.ssh/config",
+                    h.profile.name, hop.profile.name
+                )
+            })
     }
 }
 
@@ -168,7 +201,7 @@ mod tests {
         std::fs::create_dir_all(ssh.join("conf.d")).unwrap();
         std::fs::write(
             ssh.join("config"),
-            "Include conf.d/*\nHost app\n  HostName 10.0.0.5\n  ProxyJump bastion\nHost piped\n  ProxyCommand nc %h %p\nHost *.lan\n  User lanuser\n",
+            "Include conf.d/*\nHost app\n  HostName 10.0.0.5\n  ProxyJump bastion\nHost piped\n  ProxyCommand nc %h %p\nHost shelled\n  ProxyCommand nc %h %p | tee x\nHost *.lan\n  User lanuser\n",
         )
         .unwrap();
         std::fs::write(
@@ -182,7 +215,15 @@ mod tests {
             .iter()
             .map(|h| (h.profile.name.as_str(), h.profile.group.as_str()))
             .collect();
-        assert_eq!(names, [("bastion", "work"), ("app", ""), ("piped", "")]);
+        assert_eq!(
+            names,
+            [
+                ("bastion", "work"),
+                ("app", ""),
+                ("piped", ""),
+                ("shelled", "")
+            ]
+        );
         let app = c.get("ssh-config:app").unwrap().profile.clone();
         let list = c.route_list(&app, &ProfileList::new()).unwrap();
         let chain = list.jump_chain(&app).unwrap();
@@ -192,11 +233,22 @@ mod tests {
         let nas = c.resolve("nas.lan").unwrap();
         assert_eq!(nas.profile.user, "lanuser");
         assert!(c.resolve("-oProxyCommand=x").is_none());
+        // A ProxyCommand FeroShell can run (after asking) routes, but
+        // cannot become a saved session; one that needs a shell is refused.
         let piped = c.get("ssh-config:piped").unwrap().profile.clone();
+        assert_eq!(piped.proxy_command, ["nc", "%h", "%p"]);
+        assert!(c.route_list(&piped, &ProfileList::new()).is_ok());
         assert!(
-            c.route_list(&piped, &ProfileList::new())
-                .unwrap_err()
+            c.unsaveable("ssh-config:piped")
+                .unwrap()
                 .contains("ProxyCommand")
+        );
+        assert_eq!(c.unsaveable("ssh-config:bastion"), None);
+        let shelled = c.get("ssh-config:shelled").unwrap().profile.clone();
+        assert!(
+            c.route_list(&shelled, &ProfileList::new())
+                .unwrap_err()
+                .contains("shell")
         );
         assert!(is_from_config(&app));
         let _ = std::fs::remove_dir_all(&dir);

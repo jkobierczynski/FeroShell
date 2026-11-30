@@ -29,6 +29,7 @@ mod links;
 mod logging;
 mod palette;
 mod profiles;
+mod proxycmd;
 mod rail;
 mod reconnect;
 mod remote;

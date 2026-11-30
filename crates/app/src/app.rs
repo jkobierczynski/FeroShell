@@ -989,6 +989,7 @@ impl App {
             mark_reconnect: false,
             start_dir: None,
             share: s.share_connections,
+            proxy_approvals: crate::proxycmd::approvals_path(&self.paths.config_dir),
             log: SessionLog::default(),
         }
     }
@@ -5450,7 +5451,9 @@ impl eframe::App for App {
                     self.actions.push(Action::ConnectGroup(list));
                 }
                 Some(PaneAction::SaveConfigCopy(id)) => {
-                    if let Some(h) = self.ssh_config.get(&id) {
+                    if let Some(why) = self.ssh_config.unsaveable(&id) {
+                        self.toast(why);
+                    } else if let Some(h) = self.ssh_config.get(&id) {
                         let mut copy = h.profile.clone();
                         copy.id = Profile::new_id();
                         // Jump hosts from the config are not saved

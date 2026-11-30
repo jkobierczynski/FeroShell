@@ -85,6 +85,8 @@ pub struct SessionConfig {
     /// Open a channel on a connection to the same host that is already
     /// up, instead of logging in again ([`crate::connections`]).
     pub share: bool,
+    /// The file of allowed `ProxyCommand` lines ([`crate::proxycmd`]).
+    pub proxy_approvals: PathBuf,
     /// The terminal's log (shared with the sessions before and after a
     /// reconnect, so one log covers them all).
     pub log: SessionLog,
@@ -316,6 +318,12 @@ pub enum Prompt {
     },
     /// Keyboard-interactive challenge (text already sanitised by fero-core).
     KeyboardInteractive(KbdRequest),
+    /// Run this `ProxyCommand` (its line, tokens not filled in)? Allowed
+    /// lines are remembered.
+    ProxyCommand {
+        /// The command line.
+        line: String,
+    },
     /// The password of a proxy's user (kept in memory, never stored).
     ProxyPassword {
         /// The proxy, as its URL.
@@ -339,6 +347,8 @@ pub enum Answer {
     },
     /// One answer per keyboard-interactive prompt.
     Responses(Vec<Zeroizing<String>>),
+    /// Allowed (`true`) or not, for a yes-or-no prompt.
+    Allow(bool),
     /// Dialog cancelled.
     Cancel,
 }
@@ -1741,44 +1751,67 @@ async fn connect_one(
     let policy = Arc::new(UiHostKeys(shared.clone()));
     // Each connection (each hop) runs in its own worker process; a hop
     // after the first gets its transport through the one before.
+    let mut command_errors = None;
     let (transport, via_name) = match via {
         None => match &profile.proxy {
+            None if !profile.proxy_command.is_empty() => {
+                let (t, errors) = through_command(profile, cfg, shared).await?;
+                command_errors = Some(errors);
+                (t, None)
+            }
             None => (Transport::Tcp, None),
             Some(server) => (through_proxy(profile, server, shared).await?, None),
         },
         Some((via, name)) => (Transport::Via(via), Some(name)),
     };
     let connected = Session::connect(&options, transport, &cfg.known_hosts, policy).await;
-    let session = connected.map_err(|e| match e {
-        // The previous jump host could not reach this one.
-        e @ RemoteError::Remote(ErrorInfo::TunnelRefused { .. }) => match &via_name {
-            Some(name) => Failure::Unreachable(format!("jump host {name}: {e}")),
-            None => Failure::Unreachable(e.to_string()),
-        },
-        RemoteError::Remote(ErrorInfo::HostKeyChanged {
-            host,
-            presented,
-            expected,
-        }) => Failure::HostKeyChanged {
-            host: fero_core::sanitize::single_line(&host),
-            presented: fero_core::sanitize::single_line(&presented),
-            expected: expected
-                .iter()
-                .map(|e| fero_core::sanitize::single_line(e))
-                .collect(),
-            known_hosts: cfg.known_hosts.clone(),
-            jump_host: None,
-        },
-        RemoteError::Remote(ErrorInfo::HostKeyRevoked { host, fingerprint }) => {
-            Failure::HostKeyRevoked {
+    if connected.is_err() && command_errors.is_some() {
+        // Its last words may still be on their way from its stderr.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    let command_said = connected
+        .is_err()
+        .then(|| command_errors.map(|e| e.text()))
+        .flatten()
+        .filter(|t| !t.is_empty());
+    let session = connected
+        .map_err(|e| match e {
+            // The previous jump host could not reach this one.
+            e @ RemoteError::Remote(ErrorInfo::TunnelRefused { .. }) => match &via_name {
+                Some(name) => Failure::Unreachable(format!("jump host {name}: {e}")),
+                None => Failure::Unreachable(e.to_string()),
+            },
+            RemoteError::Remote(ErrorInfo::HostKeyChanged {
+                host,
+                presented,
+                expected,
+            }) => Failure::HostKeyChanged {
                 host: fero_core::sanitize::single_line(&host),
-                fingerprint: fero_core::sanitize::single_line(&fingerprint),
+                presented: fero_core::sanitize::single_line(&presented),
+                expected: expected
+                    .iter()
+                    .map(|e| fero_core::sanitize::single_line(e))
+                    .collect(),
+                known_hosts: cfg.known_hosts.clone(),
                 jump_host: None,
+            },
+            RemoteError::Remote(ErrorInfo::HostKeyRevoked { host, fingerprint }) => {
+                Failure::HostKeyRevoked {
+                    host: fero_core::sanitize::single_line(&host),
+                    fingerprint: fero_core::sanitize::single_line(&fingerprint),
+                    jump_host: None,
+                }
             }
-        }
-        e if e.is_transient() => Failure::Unreachable(unreachable_text(&e)),
-        e => other(e),
-    })?;
+            e if e.is_transient() => Failure::Unreachable(unreachable_text(&e)),
+            e => other(e),
+        })
+        .map_err(|f| match (f, command_said.as_deref()) {
+            // What the ProxyCommand printed says more than the SSH error.
+            (Failure::Unreachable(m) | Failure::Other(m), Some(said)) => {
+                Failure::Unreachable(format!("{m}. The ProxyCommand said: {said}"))
+            }
+            (f, _) => f,
+        })?;
     for note in session.take_notes() {
         shared.notice(note);
     }
@@ -1851,6 +1884,47 @@ async fn authenticate(
     Err(Failure::Other(msg))
 }
 
+/// A connection to `profile`'s host through its `ProxyCommand`, once the
+/// user allowed the command's line.
+async fn through_command(
+    profile: &Profile,
+    cfg: &SessionConfig,
+    shared: &Arc<Shared>,
+) -> Result<(Transport, crate::proxycmd::Errors), Failure> {
+    let line = crate::proxycmd::line(&profile.proxy_command);
+    if !crate::proxycmd::approved(&cfg.proxy_approvals, &line) {
+        let answer = shared
+            .ask(Prompt::ProxyCommand { line: line.clone() })
+            .await;
+        if !matches!(answer, Answer::Allow(true)) {
+            return Err(Failure::Other("the ProxyCommand was not run".into()));
+        }
+        if let Err(e) = crate::proxycmd::approve(&cfg.proxy_approvals, &line) {
+            shared.notice(format!("Could not remember the allowed ProxyCommand: {e}"));
+        }
+    }
+    // The name as typed, for %n.
+    let alias = fero_core::ssh_config::parse_destination(&profile.name)
+        .map_or_else(|| profile.name.clone(), |(_, alias, _)| alias);
+    let (program, args) = fero_core::ssh_config::expand_proxy_command(
+        &profile.proxy_command,
+        &profile.host,
+        profile.port,
+        &profile.user,
+        &alias,
+    )
+    .ok_or_else(|| Failure::Other("the ProxyCommand is empty".into()))?;
+    let (stream, errors) = crate::proxycmd::spawn(&program, &args)
+        .map_err(|e| Failure::Unreachable(format!("ProxyCommand {program}: {e}")))?;
+    Ok((
+        Transport::Ready(Arc::new(Mutex::new(Some((
+            Box::new(stream) as Box<dyn crate::remote::AsyncStream>,
+            Vec::new(),
+        ))))),
+        errors,
+    ))
+}
+
 /// Proxy passwords typed this run, by proxy URL: asked once, kept in
 /// memory (zeroed when dropped), never written anywhere.
 static PROXY_PASSWORDS: std::sync::LazyLock<Mutex<HashMap<String, Zeroizing<String>>>> =
@@ -1907,7 +1981,10 @@ async fn through_proxy(
                 if let Some(p) = password {
                     lock(&PROXY_PASSWORDS).insert(url, p);
                 }
-                return Ok(Transport::Ready(Arc::new(Mutex::new(Some((tcp, rest))))));
+                return Ok(Transport::Ready(Arc::new(Mutex::new(Some((
+                    Box::new(tcp) as Box<dyn crate::remote::AsyncStream>,
+                    rest,
+                ))))));
             }
             Err(ProxyError::Auth(m)) if server.user.is_some() => {
                 lock(&PROXY_PASSWORDS).remove(&url);

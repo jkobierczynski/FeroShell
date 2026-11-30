@@ -160,6 +160,36 @@ pub fn prompt(
                     answer = Some(Answer::Cancel);
                 }
             }
+            Prompt::ProxyCommand { line } => {
+                ui.heading("Run a ProxyCommand?");
+                ui.add_space(4.0);
+                ui.label("The SSH config says to reach this host through a program (ProxyCommand):");
+                ui.add_space(4.0);
+                // No bidi controls: they could show one program while
+                // another runs.
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(fero_core::sanitize::single_line(line))
+                            .monospace()
+                            .strong(),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    "FeroShell runs it with your rights, outside the sandbox, without a shell \
+                     or a window, and sends the connection through its input and output. Only \
+                     allow a program you know.",
+                );
+                ui.weak("Allowed lines are remembered in approved-proxy-commands.txt.");
+                // No Enter shortcut: allowing must be a deliberate click.
+                let (ok, cancel) = buttons(ui, "Run it now and from now on", true);
+                if ok {
+                    answer = Some(Answer::Allow(true));
+                } else if cancel {
+                    answer = Some(Answer::Allow(false));
+                }
+            }
             Prompt::ProxyPassword { proxy, retry } => {
                 ui.heading("Proxy password");
                 ui.label(format!("Password for the proxy {proxy}"));

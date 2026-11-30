@@ -397,14 +397,15 @@ pub enum Transport {
     Tcp,
     /// A tunnel through the previous hop.
     Via(Arc<Remote>),
-    /// A connection already made (through a proxy), with any server bytes
+    /// A connection already made (through a proxy or a `ProxyCommand`),
+    /// with any server bytes
     /// that came with the proxy's reply; taken once.
     Ready(ReadyStream),
 }
 
-/// A connection made through a proxy and the server bytes that came with
-/// the proxy's reply, handed to the worker once.
-pub type ReadyStream = Arc<Mutex<Option<(tokio::net::TcpStream, Vec<u8>)>>>;
+/// A connection made through a proxy or a `ProxyCommand`, and the server
+/// bytes that came with a proxy's reply, handed to the worker once.
+pub type ReadyStream = Arc<Mutex<Option<(Box<dyn AsyncStream>, Vec<u8>)>>>;
 
 // ------------------------------------------------------------------ state
 
@@ -690,7 +691,7 @@ async fn open_transport(mux: &Mux, st: &State, req: u32, host: &str, port: u16, 
         Some(Transport::Ready(ready)) => match lock(&ready).take() {
             Some((s, early)) => {
                 rest = early;
-                Ok(Box::new(s) as Box<dyn AsyncStream>)
+                Ok(s)
             }
             None => Err(ErrorInfo::Other("transport refused".into())),
         },
@@ -711,7 +712,8 @@ async fn open_transport(mux: &Mux, st: &State, req: u32, host: &str, port: u16, 
     }
 }
 
-trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+/// A byte stream the worker's connection can run over.
+pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + ?Sized> AsyncStream for T {}
 
 fn auth_result(r: Reply) -> Result<AuthResult> {
