@@ -296,7 +296,7 @@ pub fn panel(ui: &mut egui::Ui, view: &TmuxView) -> Option<PanelAction> {
         });
         ui.add_space(8.0);
         ui.weak(RichText::new(
-            "Splits: Ctrl+Shift+E (right), Ctrl+Shift+O (below). tmux's own key bindings work too.",
+            "Splits: Alt+Shift+= (right), Alt+Shift+- (down). tmux's own key bindings work too.",
         ).small());
     });
     action

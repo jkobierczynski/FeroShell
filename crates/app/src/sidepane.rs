@@ -173,7 +173,7 @@ impl SidePane {
         });
         ui.weak(dir.display().to_string());
         if p.files.is_empty() {
-            ui.weak("No logs yet. Session › Start logging (Ctrl+Shift+L) starts one.");
+            ui.weak("No logs yet. Session › Logs and recordings › Log to file starts one.");
             return action;
         }
         let needle = p.filter.to_lowercase();
@@ -351,7 +351,7 @@ impl SidePane {
             {
                 action = Some(PaneAction::New);
             }
-            if ui.button("Quick connect…").clicked() {
+            if ui.button("Connect to…").clicked() {
                 action = Some(PaneAction::QuickConnect);
             }
         });

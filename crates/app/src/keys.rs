@@ -31,6 +31,13 @@ pub enum Command {
     ShowLogs,
     OpenLogFolder,
     DuplicateTab,
+    CloseTab,
+    MoveTabLeft,
+    MoveTabRight,
+    JoinTab,
+    MovePaneToTab,
+    ShowLastHidden,
+    OpenDownloadFolder,
     SplitRight,
     SplitDown,
     Broadcast,
@@ -83,142 +90,153 @@ pub struct CommandInfo {
 }
 
 impl Command {
-    /// Every command, in menu order.
+    /// Every command, in menu order (FeroSSH's menus: File, Edit,
+    /// Settings, Tools, Window, Session, Help).
     pub const ALL: &'static [Command] = &[
+        // File
         Command::QuickConnect,
         Command::NewProfile,
         Command::Reconnect,
-        Command::RenameTerminal,
-        Command::HideTerminal,
-        Command::Sessions,
-        Command::Close,
-        Command::ToggleLog,
-        Command::ToggleRecording,
-        Command::SaveOutput,
-        Command::SaveAllOutput,
-        Command::ShowLogs,
-        Command::OpenLogFolder,
-        Command::DuplicateTab,
-        Command::SplitRight,
-        Command::SplitDown,
-        Command::Broadcast,
-        Command::BroadcastOff,
-        Command::BroadcastTab,
-        Command::BroadcastAll,
+        Command::OpenDownloadFolder,
         Command::Quit,
+        // Edit
         Command::Copy,
         Command::Paste,
-        Command::SelectAll,
-        Command::SelectOutput,
-        Command::CopyLastOutput,
         Command::Find,
         Command::FindNext,
         Command::FindPrevious,
-        Command::Palette,
-        Command::KeyBindings,
-        Command::ToggleSidePane,
-        Command::FullScreen,
-        Command::ToggleMenuBar,
-        Command::TestPattern,
-        Command::ShowSessions,
-        Command::ShowFiles,
-        Command::ShowForwards,
-        Command::ShowSettings,
+        Command::PreviousPrompt,
+        Command::NextPrompt,
+        Command::SelectOutput,
+        Command::CopyLastOutput,
+        Command::SelectAll,
+        // Settings
         Command::ZoomIn,
         Command::ZoomOut,
         Command::ZoomReset,
         Command::ZoomForAll,
+        Command::TestPattern,
+        Command::ToggleMenuBar,
+        Command::FullScreen,
+        Command::KeyBindings,
+        Command::ShowSettings,
+        // Tools
+        Command::ShowSessions,
+        Command::Sessions,
+        Command::ShowFiles,
+        Command::ShowForwards,
+        Command::ShowLogs,
+        Command::Palette,
+        Command::ToggleSidePane,
+        // Window
+        Command::DuplicateTab,
+        Command::RenameTerminal,
         Command::NextTab,
         Command::PreviousTab,
+        Command::MoveTabLeft,
+        Command::MoveTabRight,
+        Command::SplitRight,
+        Command::SplitDown,
+        Command::MovePaneToTab,
+        Command::HideTerminal,
+        Command::ShowLastHidden,
+        Command::JoinTab,
+        Command::Broadcast,
+        Command::BroadcastOff,
+        Command::BroadcastTab,
+        Command::BroadcastAll,
         Command::FocusLeft,
         Command::FocusRight,
         Command::FocusUp,
         Command::FocusDown,
-        Command::PreviousPrompt,
-        Command::NextPrompt,
+        Command::Close,
+        Command::CloseTab,
+        // Session
+        Command::ToggleLog,
+        Command::ToggleRecording,
+        Command::SaveOutput,
+        Command::SaveAllOutput,
+        Command::OpenLogFolder,
+        // Help
         Command::ShowShortcuts,
         Command::About,
     ];
 
-    /// Its name, title and menu.
+    /// Its name, title and menu (titles as in FeroSSH where it has the
+    /// command).
     #[must_use]
     pub fn info(self) -> CommandInfo {
         let (id, title, menu) = match self {
-            Command::QuickConnect => ("quick-connect", "Quick connect…", "Session"),
-            Command::NewProfile => ("new-session", "New saved session…", "Session"),
-            Command::Reconnect => ("reconnect", "Reconnect", "Session"),
-            Command::RenameTerminal => ("rename", "Rename terminal…", "Session"),
-            Command::HideTerminal => ("hide", "Hide terminal", "Session"),
-            Command::Sessions => ("sessions", "Session manager", "Session"),
-            Command::Close => ("close", "Close pane or tab", "Session"),
-            Command::ToggleLog => ("toggle-log", "Start or stop logging", "Session"),
-            Command::ToggleRecording => (
-                "toggle-recording",
-                "Record this terminal, or stop",
-                "Session",
-            ),
-            Command::SaveOutput => (
-                "save-output",
-                "Save this terminal's output to a log",
-                "Session",
-            ),
-            Command::SaveAllOutput => (
-                "save-all-output",
-                "Save output of all terminals to logs",
-                "Session",
-            ),
-            Command::ShowLogs => ("show-logs", "Logs and recordings", "Session"),
-            Command::OpenLogFolder => ("open-log-folder", "Open log folder", "Session"),
-            Command::DuplicateTab => ("duplicate-tab", "Duplicate tab", "Session"),
-            Command::SplitRight => ("split-right", "Split right", "Session"),
-            Command::SplitDown => ("split-down", "Split below", "Session"),
-            Command::Broadcast => (
-                "broadcast",
-                "Broadcast input to this tab, or stop",
-                "Session",
-            ),
-            Command::BroadcastOff => ("broadcast-off", "Broadcast input: off", "Session"),
-            Command::BroadcastTab => (
-                "broadcast-tab",
-                "Broadcast input: terminals in this tab",
-                "Session",
-            ),
-            Command::BroadcastAll => (
-                "broadcast-all",
-                "Broadcast input: all terminals in all tabs",
-                "Session",
-            ),
-            Command::Quit => ("quit", "Quit", "Session"),
+            Command::QuickConnect => ("quick-connect", "Connect to…", "File"),
+            Command::NewProfile => ("new-session", "New saved session…", "File"),
+            Command::Reconnect => ("reconnect", "Reconnect", "File"),
+            Command::OpenDownloadFolder => ("open-download-folder", "Open download folder", "File"),
+            Command::Quit => ("quit", "Exit", "File"),
             Command::Copy => ("copy", "Copy", "Edit"),
             Command::Paste => ("paste", "Paste", "Edit"),
-            Command::SelectAll => ("select-all", "Select all", "Edit"),
-            Command::SelectOutput => ("select-output", "Select command output", "Edit"),
-            Command::CopyLastOutput => ("copy-last-output", "Copy last command's output", "Edit"),
             Command::Find => ("find", "Find in scrollback", "Edit"),
             Command::FindNext => ("find-next", "Find older match", "Edit"),
             Command::FindPrevious => ("find-previous", "Find newer match", "Edit"),
-            Command::Palette => ("command-palette", "Command palette", "Edit"),
-            Command::KeyBindings => ("key-bindings", "Key bindings…", "Edit"),
-            Command::ToggleSidePane => ("side-pane", "Show or hide the side pane", "View"),
-            Command::FullScreen => ("full-screen", "Full screen", "View"),
-            Command::ToggleMenuBar => ("menu-bar", "Show or hide the menu bar", "View"),
-            Command::TestPattern => ("test-pattern", "Test pattern", "Help"),
-            Command::ShowSessions => ("show-sessions", "Sessions", "View"),
-            Command::ShowFiles => ("show-files", "Files (SFTP)", "View"),
-            Command::ShowForwards => ("show-forwards", "Port forwards", "View"),
-            Command::ShowSettings => ("show-settings", "Settings", "View"),
-            Command::ZoomIn => ("zoom-in", "Larger font (this terminal)", "View"),
-            Command::ZoomOut => ("zoom-out", "Smaller font (this terminal)", "View"),
-            Command::ZoomReset => ("zoom-reset", "Default font size (this terminal)", "View"),
-            Command::ZoomForAll => ("zoom-for-all", "Use this font size everywhere", "View"),
-            Command::NextTab => ("next-tab", "Next tab", "View"),
-            Command::PreviousTab => ("previous-tab", "Previous tab", "View"),
-            Command::FocusLeft => ("focus-left", "Pane to the left (split tabs)", "View"),
-            Command::FocusRight => ("focus-right", "Pane to the right (split tabs)", "View"),
-            Command::FocusUp => ("focus-up", "Pane above (split tabs)", "View"),
-            Command::FocusDown => ("focus-down", "Pane below (split tabs)", "View"),
-            Command::PreviousPrompt => ("previous-command", "Previous command", "View"),
-            Command::NextPrompt => ("next-command", "Next command", "View"),
+            Command::PreviousPrompt => ("previous-command", "Previous command", "Edit"),
+            Command::NextPrompt => ("next-command", "Next command", "Edit"),
+            Command::SelectOutput => ("select-output", "Select command output", "Edit"),
+            Command::CopyLastOutput => ("copy-last-output", "Copy last command's output", "Edit"),
+            Command::SelectAll => ("select-all", "Select all", "Edit"),
+            Command::ZoomIn => ("zoom-in", "Larger text", "Settings"),
+            Command::ZoomOut => ("zoom-out", "Smaller text", "Settings"),
+            Command::ZoomReset => ("zoom-reset", "Reset text size", "Settings"),
+            Command::ZoomForAll => ("zoom-for-all", "Use this text size everywhere", "Settings"),
+            Command::TestPattern => ("test-pattern", "Show test pattern", "Settings"),
+            Command::ToggleMenuBar => ("menu-bar", "Hide menu bar", "Settings"),
+            Command::FullScreen => ("full-screen", "Full screen", "Settings"),
+            Command::KeyBindings => ("key-bindings", "Key bindings…", "Settings"),
+            Command::ShowSettings => ("show-settings", "All settings…", "Settings"),
+            Command::ShowSessions => ("show-sessions", "Connection manager", "Tools"),
+            Command::Sessions => ("sessions", "Session manager", "Tools"),
+            Command::ShowFiles => ("show-files", "File transfer", "Tools"),
+            Command::ShowForwards => ("show-forwards", "Port forwards", "Tools"),
+            Command::ShowLogs => ("show-logs", "Logs and recordings", "Tools"),
+            Command::Palette => ("command-palette", "Command palette", "Tools"),
+            Command::ToggleSidePane => ("side-pane", "Show or hide the tools", "Tools"),
+            Command::DuplicateTab => ("duplicate-tab", "New tab", "Window"),
+            Command::RenameTerminal => ("rename", "Rename session…", "Window"),
+            Command::NextTab => ("next-tab", "Next tab", "Window"),
+            Command::PreviousTab => ("previous-tab", "Previous tab", "Window"),
+            Command::MoveTabLeft => ("move-tab-left", "Move tab left", "Window"),
+            Command::MoveTabRight => ("move-tab-right", "Move tab right", "Window"),
+            Command::SplitRight => ("split-right", "Split right", "Window"),
+            Command::SplitDown => ("split-down", "Split down", "Window"),
+            Command::MovePaneToTab => ("move-pane-to-tab", "Move pane to its own tab", "Window"),
+            Command::HideTerminal => ("hide", "Hide pane (keeps running)", "Window"),
+            Command::ShowLastHidden => ("show-last-hidden", "Show last hidden pane", "Window"),
+            Command::JoinTab => ("join-tab", "Join tab into the tab before it", "Window"),
+            Command::Broadcast => ("broadcast", "Broadcast input to this tab's panes", "Window"),
+            Command::BroadcastOff => ("broadcast-off", "Broadcast input: off", "Window"),
+            Command::BroadcastTab => (
+                "broadcast-tab",
+                "Broadcast input: panes in this tab",
+                "Window",
+            ),
+            Command::BroadcastAll => ("broadcast-all", "Broadcast input to all tabs", "Window"),
+            Command::FocusLeft => ("focus-left", "Focus pane left", "Window"),
+            Command::FocusRight => ("focus-right", "Focus pane right", "Window"),
+            Command::FocusUp => ("focus-up", "Focus pane up", "Window"),
+            Command::FocusDown => ("focus-down", "Focus pane down", "Window"),
+            Command::Close => ("close", "Close pane", "Window"),
+            Command::CloseTab => ("close-tab", "Close tab", "Window"),
+            Command::ToggleLog => ("toggle-log", "Log to file", "Session"),
+            Command::ToggleRecording => (
+                "toggle-recording",
+                "Record this pane (asciicast)",
+                "Session",
+            ),
+            Command::SaveOutput => ("save-output", "Save this pane's output to a log", "Session"),
+            Command::SaveAllOutput => (
+                "save-all-output",
+                "Save output of all panes to logs",
+                "Session",
+            ),
+            Command::OpenLogFolder => ("open-log-folder", "Open log folder", "Session"),
             Command::ShowShortcuts => ("shortcuts", "Keyboard shortcuts", "Help"),
             Command::About => ("about", "About FeroShell", "Help"),
         };
@@ -231,51 +249,55 @@ impl Command {
         Command::ALL.iter().copied().find(|c| c.info().id == id)
     }
 
-    /// Its keys out of the box. `mac` picks the macOS keys (⌘ where the
-    /// others use Ctrl+Shift).
+    /// Its keys out of the box: FeroSSH's. `mac` picks the macOS keys
+    /// (⌘ where the others use Ctrl+Shift; FeroSSH has no macOS build, so
+    /// those follow the Mac's own conventions where ⌘ alone is taken).
     #[must_use]
     pub fn defaults(self, mac: bool) -> Vec<Chord> {
         let app = |k: Key| Chord::app(k, mac);
-        match self {
-            Command::QuickConnect => vec![app(Key::T)],
-            Command::NewProfile => vec![app(Key::N)],
-            Command::Reconnect => vec![app(Key::R)],
-            // No default: F2 belongs to programs (mc, htop).
-            Command::RenameTerminal => vec![],
-            // ⌘H and ⌘S are taken on macOS: with ⇧ there.
-            Command::HideTerminal | Command::Sessions => {
-                let key = if self == Command::HideTerminal {
-                    Key::H
-                } else {
-                    Key::S
-                };
-                vec![if mac {
-                    Chord::new(
-                        Mods {
-                            cmd: true,
-                            shift: true,
-                            ..Mods::NONE
-                        },
-                        key,
-                    )
-                } else {
-                    app(key)
-                }]
+        // ⌘⇧ on macOS, where ⌘ alone means something else there.
+        let shifted = |k: Key| {
+            if mac {
+                Chord::new(
+                    Mods {
+                        cmd: true,
+                        shift: true,
+                        ..Mods::NONE
+                    },
+                    k,
+                )
+            } else {
+                app(k)
             }
-            Command::Close => vec![app(Key::W)],
-            Command::ToggleLog => vec![app(Key::L)],
-            Command::DuplicateTab => vec![app(Key::D)],
-            Command::SplitRight => vec![app(Key::E)],
-            Command::SplitDown => vec![app(Key::O)],
-            Command::Broadcast => vec![app(Key::I)],
+        };
+        // Ctrl (⌘ on macOS) without Shift: the text size keys.
+        let plain = |k: Key| Chord::new(if mac { Mods::CMD } else { Mods::CTRL }, k);
+        let alt = |shift: bool, k: Key| {
+            Chord::new(
+                Mods {
+                    alt: true,
+                    shift,
+                    ..Mods::NONE
+                },
+                k,
+            )
+        };
+        match self {
+            Command::QuickConnect => vec![app(Key::N)],
+            Command::Reconnect => vec![app(Key::R)],
             Command::Quit if mac => vec![app(Key::Q)],
-            Command::Copy => vec![app(Key::C)],
-            Command::Paste => vec![app(Key::V)],
-            Command::SelectAll => vec![app(Key::A)],
+            Command::Copy if mac => vec![app(Key::C)],
+            Command::Copy => vec![app(Key::C), Chord::new(Mods::CTRL, Key::Insert)],
+            Command::Paste if mac => vec![app(Key::V)],
+            Command::Paste => vec![app(Key::V), Chord::new(Mods::SHIFT, Key::Insert)],
             Command::Find => vec![app(Key::F)],
-            Command::Palette => vec![app(Key::K)],
-            Command::KeyBindings => vec![app(Key::J)],
-            Command::ToggleSidePane => vec![app(Key::B)],
+            Command::PreviousPrompt => vec![app(Key::ArrowUp)],
+            Command::NextPrompt => vec![app(Key::ArrowDown)],
+            Command::ZoomIn => vec![plain(Key::Equals), plain(Key::Plus)],
+            Command::ZoomOut => vec![plain(Key::Minus)],
+            Command::ZoomReset => vec![plain(Key::Num0)],
+            // ⌘M minimizes on macOS: ⇧⌘M there.
+            Command::ToggleMenuBar => vec![shifted(Key::M)],
             // F11; ⌃⌘F on macOS, its own full-screen key.
             Command::FullScreen if mac => vec![Chord::new(
                 Mods {
@@ -286,30 +308,38 @@ impl Command {
                 Key::F,
             )],
             Command::FullScreen => vec![Chord::new(Mods::NONE, Key::F11)],
-            // ⌘M minimizes on macOS: ⇧⌘M there.
-            Command::ToggleMenuBar if mac => vec![Chord::new(
-                Mods {
-                    cmd: true,
-                    shift: true,
-                    ..Mods::NONE
-                },
-                Key::M,
-            )],
-            Command::ToggleMenuBar => vec![app(Key::M)],
-            Command::TestPattern => vec![],
-            Command::ShowFiles => vec![app(Key::U)],
+            // ⌘S saves on macOS: ⇧⌘S there.
+            Command::ShowSessions => vec![shifted(Key::S)],
+            Command::Sessions => vec![app(Key::L)],
+            Command::ShowFiles => vec![app(Key::E)],
             Command::ShowForwards => vec![app(Key::P)],
-            Command::ZoomIn => vec![app(Key::Plus), app(Key::Equals)],
-            Command::ZoomOut => vec![app(Key::Minus)],
-            Command::ZoomReset => vec![app(Key::Num0)],
+            Command::Palette => vec![app(Key::A)],
+            Command::DuplicateTab => vec![app(Key::T)],
             Command::NextTab => vec![Chord::new(Mods::CTRL, Key::Tab)],
             Command::PreviousTab => vec![Chord::new(Mods::CTRL_SHIFT, Key::Tab)],
-            Command::FocusLeft => vec![Chord::pane(Key::ArrowLeft, mac)],
-            Command::FocusRight => vec![Chord::pane(Key::ArrowRight, mac)],
-            Command::FocusUp => vec![Chord::pane(Key::ArrowUp, mac)],
-            Command::FocusDown => vec![Chord::pane(Key::ArrowDown, mac)],
-            Command::PreviousPrompt => vec![app(Key::PageUp)],
-            Command::NextPrompt => vec![app(Key::PageDown)],
+            Command::MoveTabLeft => vec![app(Key::PageUp)],
+            Command::MoveTabRight => vec![app(Key::PageDown)],
+            // Alt+Shift+= and Alt+Shift+- (as Windows Terminal); ⌘D and
+            // ⇧⌘D on macOS (as iTerm2).
+            Command::SplitRight if mac => vec![app(Key::D)],
+            Command::SplitRight => vec![alt(true, Key::Equals), alt(true, Key::Plus)],
+            Command::SplitDown if mac => vec![shifted(Key::D)],
+            Command::SplitDown => vec![alt(true, Key::Minus)],
+            // ⌘H hides the app on macOS: ⇧⌘H there.
+            Command::HideTerminal => vec![shifted(Key::H)],
+            Command::JoinTab => vec![app(Key::J)],
+            Command::Broadcast => vec![app(Key::B)],
+            Command::FocusLeft if mac => vec![Chord::pane(Key::ArrowLeft, mac)],
+            Command::FocusRight if mac => vec![Chord::pane(Key::ArrowRight, mac)],
+            Command::FocusUp if mac => vec![Chord::pane(Key::ArrowUp, mac)],
+            Command::FocusDown if mac => vec![Chord::pane(Key::ArrowDown, mac)],
+            Command::FocusLeft => vec![alt(false, Key::ArrowLeft)],
+            Command::FocusRight => vec![alt(false, Key::ArrowRight)],
+            Command::FocusUp => vec![alt(false, Key::ArrowUp)],
+            Command::FocusDown => vec![alt(false, Key::ArrowDown)],
+            Command::Close => vec![app(Key::W)],
+            Command::CloseTab if mac => vec![shifted(Key::W)],
+            Command::CloseTab => vec![Chord::new(Mods::CTRL, Key::F4)],
             _ => Vec::new(),
         }
     }
@@ -348,6 +378,10 @@ impl Mods {
     };
     pub const CTRL_SHIFT: Mods = Mods {
         ctrl: true,
+        shift: true,
+        ..Mods::NONE
+    };
+    pub const SHIFT: Mods = Mods {
         shift: true,
         ..Mods::NONE
     };
@@ -458,7 +492,8 @@ impl Chord {
     #[must_use]
     pub fn stops_typing(self) -> bool {
         let m = self.mods;
-        !(m.ctrl || m.alt || m.cmd) && !is_function_key(self.key)
+        // Shift+Insert (the old paste key) types nothing either.
+        !(m.ctrl || m.alt || m.cmd) && !is_function_key(self.key) && self.key != Key::Insert
     }
 }
 
@@ -520,10 +555,10 @@ fn is_function_key(k: Key) -> bool {
 
 fn key_label(k: Key) -> String {
     match k {
-        // Words, as "Ctrl+Shift++" is hard to read.
+        // "Plus" as a word: "Ctrl+Shift++" is hard to read.
         Key::Plus => "Plus".into(),
         Key::Equals => "=".into(),
-        Key::Minus => "Minus".into(),
+        Key::Minus => "-".into(),
         Key::ArrowLeft => "←".into(),
         Key::ArrowRight => "→".into(),
         Key::ArrowUp => "↑".into(),
@@ -624,6 +659,12 @@ impl Keymap {
     pub fn label(&self, cmd: Command) -> Option<String> {
         let all = self.labels(cmd);
         (!all.is_empty()).then_some(all)
+    }
+
+    /// The first key of `cmd`, as FeroSSH's menus show one, or `None`.
+    #[must_use]
+    pub fn menu_label(&self, cmd: Command) -> Option<String> {
+        self.chords(cmd).first().map(|c| c.label(self.mac))
     }
 
     /// All keys of `cmd`, joined, as lists show them.
@@ -805,12 +846,12 @@ mod tests {
         assert!(map.chords(Command::Find).is_empty());
         let saved = map.overrides();
         assert_eq!(saved["find"], Vec::<String>::new());
-        assert_eq!(saved["command-palette"], ["Ctrl+Shift+K", "Ctrl+Shift+F"]);
+        assert_eq!(saved["command-palette"], ["Ctrl+Shift+A", "Ctrl+Shift+F"]);
         let (back, problems) = Keymap::with_overrides_for(false, &saved);
         assert!(problems.is_empty());
         assert_eq!(
             back.label(Command::Palette).unwrap(),
-            "Ctrl+Shift+K, Ctrl+Shift+F"
+            "Ctrl+Shift+A, Ctrl+Shift+F"
         );
         assert_eq!(back.label(Command::Find), None);
         assert_eq!(
