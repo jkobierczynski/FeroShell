@@ -5547,6 +5547,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.menu_bar(ui));
         }
         self.drag_and_drop(&ctx);
+        self.files.tick(self.runtime.handle(), &ctx);
         // The Remote selection dragged out of the window: the system's
         // drag (Windows: until it is let go; macOS: it runs on).
         if let Some(out) = self.files.take_drag_out() {

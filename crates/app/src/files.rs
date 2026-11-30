@@ -28,7 +28,7 @@ use tokio::sync::oneshot;
 
 use crate::filelist::{Item, Kind, List, Selection};
 use crate::remote::{DirEntry, RemoteSftp as Sftp};
-use crate::session::{SessionHandle, SftpResult};
+use crate::session::{ExecOpener, SessionHandle, SftpResult};
 
 const PART_SUFFIX: &str = ".feroshell-part";
 const WARN: Color32 = Color32::from_rgb(0xe0, 0x60, 0x50);
@@ -251,6 +251,11 @@ impl feroshell_dragout::Fetch for RemoteFetch {
                             Arc::new(AtomicU64::new(0)),
                             cancel.clone(),
                             ctx.clone(),
+                            Arc::new(Mutex::new(TState::Running)),
+                            Check {
+                                exec: None,
+                                always: false,
+                            },
                         )
                         .await?;
                         files += 1;
@@ -355,9 +360,43 @@ enum TState {
     /// Waiting for a free slot.
     Queued,
     Running,
-    Done,
+    /// Comparing SHA-256 sums on both ends.
+    Verifying,
+    /// Stopped where it was, to carry on later. `lost`: by a dropped
+    /// connection; it carries on when the tab's files connect again.
+    Paused {
+        lost: bool,
+    },
+    /// With what the check said, if one ran.
+    Done(Option<String>),
     Failed(String),
     Cancelled,
+}
+
+impl TState {
+    /// Will not move again by itself.
+    fn finished(&self) -> bool {
+        matches!(self, Self::Done(_) | Self::Failed(_) | Self::Cancelled)
+    }
+}
+
+/// What the user does to a transfer in the queue (FeroSSH's `JobOp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobOp {
+    Pause,
+    Resume,
+    Cancel,
+    Retry,
+}
+
+/// What a transfer checks when its bytes are across.
+#[derive(Clone)]
+struct Check {
+    /// Opens the exec channel the server's `sha256sum` runs on.
+    exec: Option<ExecOpener>,
+    /// Compare sums after every file (the Verify setting). A resumed
+    /// transfer is compared regardless.
+    always: bool,
 }
 
 struct Transfer {
@@ -376,8 +415,15 @@ struct Transfer {
     /// Where this run started (resume offset), for the rate.
     base: Arc<AtomicU64>,
     finished: Option<Duration>,
-    /// While queued: how to start it.
-    waiting: Option<(Arc<Sftp>, bool, bool)>,
+    sftp: Arc<Sftp>,
+    exec: Option<ExecOpener>,
+    /// The next start carries on from what is there (it ran before).
+    resume: bool,
+    overwrite: bool,
+    /// Compare SHA-256 sums after it (the setting when it was queued).
+    verify: bool,
+    /// Set with `cancel` to pause: the run stops but stays resumable.
+    pause: Arc<AtomicBool>,
 }
 
 impl Transfer {
@@ -404,7 +450,9 @@ async fn run_transfer(
     done: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     ctx: egui::Context,
-) -> Result<(), String> {
+    state: Arc<Mutex<TState>>,
+    check: Check,
+) -> Result<Option<String>, String> {
     let offset = if resume {
         match direction {
             Direction::Download => tokio::fs::metadata(part_path(&local))
@@ -422,6 +470,8 @@ async fn run_transfer(
     };
     base.store(offset, Ordering::Relaxed);
     done.store(offset, Ordering::Relaxed);
+    let resumed = offset > 0;
+    let wake = ctx.clone();
     let mut last_wake = Instant::now();
     let mut progress = move |n: u64| {
         done.store(offset + n, Ordering::Relaxed);
@@ -451,6 +501,22 @@ async fn run_transfer(
                 .await
                 .map_err(|e| e.to_string())?;
             drop(file);
+            let note = match compare(&check, resumed, &remote, &part, &state, &wake).await {
+                Compared::Same(note) => note,
+                Compared::Differ => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err(
+                        "the SHA-256 sums differ: the partial file was deleted, download it again"
+                            .into(),
+                    );
+                }
+                Compared::Unknown(why) => {
+                    return Err(format!(
+                        "the resumed file could not be checked ({why}); the partial file {} is kept: delete it to start over",
+                        part.display()
+                    ));
+                }
+            };
             // Don't replace a file that appeared meanwhile, unless asked to.
             let target = if local.exists() && !overwrite {
                 let dir = local.parent().unwrap_or(Path::new("."));
@@ -461,7 +527,8 @@ async fn run_transfer(
             };
             tokio::fs::rename(&part, &target)
                 .await
-                .map_err(|e| format!("cannot rename to {}: {e}", target.display()))
+                .map_err(|e| format!("cannot rename to {}: {e}", target.display()))?;
+            Ok(note)
         }
         Direction::Upload => {
             let mut file = tokio::fs::File::open(&local)
@@ -474,9 +541,54 @@ async fn run_transfer(
             }
             sftp.upload(&mut file, &remote, offset, &mut progress)
                 .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            drop(file);
+            match compare(&check, resumed, &remote, &local, &state, &wake).await {
+                Compared::Same(note) => Ok(note),
+                Compared::Differ => Err("the SHA-256 sums differ: upload it again".into()),
+                Compared::Unknown(why) => {
+                    Err(format!("the resumed upload could not be checked ({why})"))
+                }
+            }
         }
+    }
+}
+
+/// How a transfer's sums compared.
+enum Compared {
+    /// Alike, or not compared (with why, when the server cannot say).
+    Same(Option<String>),
+    Differ,
+    /// A resumed transfer the server cannot give a sum for.
+    Unknown(String),
+}
+
+/// Compare the SHA-256 of `remote` and `local` when asked to or when the
+/// transfer was resumed.
+async fn compare(
+    check: &Check,
+    resumed: bool,
+    remote: &str,
+    local: &Path,
+    state: &Mutex<TState>,
+    ctx: &egui::Context,
+) -> Compared {
+    if !check.always && !resumed {
+        return Compared::Same(None);
+    }
+    *state.lock().unwrap_or_else(PoisonError::into_inner) = TState::Verifying;
+    ctx.request_repaint();
+    let size = tokio::fs::metadata(local).await.map_or(0, |m| m.len());
+    let theirs = match &check.exec {
+        Some(exec) => crate::checksum::remote(exec, remote, size).await,
+        None => Err("no connection to run sha256sum on".into()),
+    };
+    let ours = crate::checksum::local(local).await;
+    match (theirs, ours) {
+        (Ok(a), Ok(b)) if a == b => Compared::Same(Some("SHA-256 checked".into())),
+        (Ok(_), Ok(_)) => Compared::Differ,
+        (Err(why), _) | (_, Err(why)) if resumed => Compared::Unknown(why),
+        (Err(why), _) | (_, Err(why)) => Compared::Same(Some(format!("not checked: {why}"))),
     }
 }
 
@@ -540,6 +652,8 @@ struct Browser {
     followed: Option<String>,
     /// The folder to show first, instead of the home folder.
     start: Option<String>,
+    /// Opens exec channels on the tab's connection (SHA-256 checks).
+    exec: Option<ExecOpener>,
 }
 
 impl Browser {
@@ -569,6 +683,7 @@ impl Browser {
             follow: true,
             followed: None,
             start: None,
+            exec: None,
         }
     }
 
@@ -998,6 +1113,12 @@ pub struct Files {
     drag_reports: Arc<Mutex<Vec<(bool, String)>>>,
     transfers: Vec<Transfer>,
     next_id: u64,
+    /// Compare SHA-256 sums after each transfer (the setting).
+    verify: bool,
+    /// The transfer picked in the queue.
+    queue_sel: Option<u64>,
+    /// The queue has the keyboard (Delete cancels the picked transfer).
+    queue_focus: bool,
 }
 
 impl std::fmt::Debug for Files {
@@ -1037,12 +1158,13 @@ impl Files {
     /// A file list has the keyboard: keys must not go to the terminal.
     #[must_use]
     pub fn wants_keyboard(&self) -> bool {
-        self.focus.is_some()
+        self.focus.is_some() || self.queue_focus
     }
 
     /// Give the keyboard back to the terminal.
     pub fn release_keyboard(&mut self) {
         self.focus = None;
+        self.queue_focus = false;
     }
 
     /// Open `dir` in the Local list; `remember`: it becomes the download
@@ -1070,7 +1192,12 @@ impl Files {
     pub fn running(&self) -> usize {
         self.transfers
             .iter()
-            .filter(|t| matches!(t.state(), TState::Running | TState::Queued))
+            .filter(|t| {
+                matches!(
+                    t.state(),
+                    TState::Running | TState::Queued | TState::Verifying
+                )
+            })
             .count()
     }
 
@@ -1174,17 +1301,85 @@ impl Files {
             started: Instant::now(),
             base: Arc::new(AtomicU64::new(0)),
             finished: None,
-            waiting: Some((sftp, resume, overwrite)),
+            exec: self.browsers.get(&tab.0).and_then(|b| b.exec.clone()),
+            sftp,
+            resume,
+            overwrite,
+            verify: self.verify,
+            pause: Arc::new(AtomicBool::new(false)),
         });
+        self.pump(rt, ctx);
+    }
+
+    /// Keep the queue moving: start waiting transfers, and carry on with
+    /// those a dropped connection paused once their tab is back. Every
+    /// frame, File transfer shown or not.
+    pub fn tick(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+        if !self.transfers.is_empty() {
+            self.pump(rt, ctx);
+        }
+    }
+
+    /// Pause, resume, cancel or retry the transfer `id`.
+    fn job_op(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context, id: u64, op: JobOp) {
+        let browsers = &self.browsers;
+        let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        let state = t.state();
+        let set = |s: TState| *t.state.lock().unwrap_or_else(PoisonError::into_inner) = s;
+        match (op, &state) {
+            (JobOp::Pause, TState::Running | TState::Verifying) => {
+                t.pause.store(true, Ordering::Relaxed);
+                t.cancel.store(true, Ordering::Relaxed);
+            }
+            (JobOp::Pause, TState::Queued) => set(TState::Paused { lost: false }),
+            (JobOp::Cancel, TState::Running | TState::Verifying) => {
+                t.cancel.store(true, Ordering::Relaxed);
+            }
+            (JobOp::Cancel, TState::Queued | TState::Paused { .. }) => set(TState::Cancelled),
+            (JobOp::Resume, TState::Paused { .. })
+            | (JobOp::Retry, TState::Failed(_) | TState::Cancelled) => {
+                // On the tab's connection as it is now (it may have been
+                // made again since).
+                if let Some(b) = browsers.get(&t.tab) {
+                    if let Some(sftp) = b.sftp() {
+                        t.sftp = sftp;
+                    }
+                    if b.exec.is_some() {
+                        t.exec.clone_from(&b.exec);
+                    }
+                }
+                t.finished = None;
+                set(TState::Queued);
+            }
+            _ => return,
+        }
         self.pump(rt, ctx);
     }
 
     /// Start waiting transfers while fewer than [`MAX_RUNNING`] run.
     fn pump(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+        // Paused by a dropped connection: on again once the tab's files
+        // have a new one.
+        for t in &mut self.transfers {
+            if t.state() == (TState::Paused { lost: true })
+                && let Some(b) = self.browsers.get(&t.tab)
+                && let Some(sftp) = b.sftp()
+                && !Arc::ptr_eq(&sftp, &t.sftp)
+            {
+                t.sftp = sftp;
+                if b.exec.is_some() {
+                    t.exec.clone_from(&b.exec);
+                }
+                t.finished = None;
+                *t.state.lock().unwrap_or_else(PoisonError::into_inner) = TState::Queued;
+            }
+        }
         let mut running = self
             .transfers
             .iter()
-            .filter(|t| t.state() == TState::Running)
+            .filter(|t| matches!(t.state(), TState::Running | TState::Verifying))
             .count();
         for t in &mut self.transfers {
             if running >= MAX_RUNNING {
@@ -1193,15 +1388,23 @@ impl Files {
             if t.state() != TState::Queued {
                 continue;
             }
-            let Some((sftp, resume, overwrite)) = t.waiting.take() else {
-                continue;
-            };
             running += 1;
             *t.state.lock().unwrap_or_else(PoisonError::into_inner) = TState::Running;
             t.started = Instant::now();
-            let (d, c, s, bs) = (
+            t.cancel.store(false, Ordering::Relaxed);
+            t.pause.store(false, Ordering::Relaxed);
+            let (resume, overwrite) = (t.resume, t.overwrite);
+            // Any later start carries on from here.
+            t.resume = true;
+            let check = Check {
+                exec: t.exec.clone(),
+                always: t.verify,
+            };
+            let (sftp, d, c, p, s, bs) = (
+                t.sftp.clone(),
                 t.done.clone(),
                 t.cancel.clone(),
+                t.pause.clone(),
                 t.state.clone(),
                 t.base.clone(),
             );
@@ -1209,7 +1412,7 @@ impl Files {
                 (t.direction, t.remote.clone(), t.local.clone(), ctx.clone());
             rt.spawn(async move {
                 let result = run_transfer(
-                    sftp,
+                    sftp.clone(),
                     direction,
                     r,
                     l,
@@ -1219,60 +1422,31 @@ impl Files {
                     d,
                     c.clone(),
                     ctx2.clone(),
+                    s.clone(),
+                    check,
                 )
                 .await;
                 let new = match result {
-                    Ok(()) => TState::Done,
+                    Ok(note) => TState::Done(note),
+                    Err(_) if p.load(Ordering::Relaxed) => TState::Paused { lost: false },
                     Err(_) if c.load(Ordering::Relaxed) => TState::Cancelled,
-                    Err(e) => TState::Failed(e),
+                    Err(e) => {
+                        // The connection went: wait for it, not fail.
+                        let alive =
+                            tokio::time::timeout(Duration::from_secs(5), sftp.canonicalize("."))
+                                .await
+                                .is_ok_and(|r| r.is_ok());
+                        if alive {
+                            TState::Failed(e)
+                        } else {
+                            TState::Paused { lost: true }
+                        }
+                    }
                 };
                 *s.lock().unwrap_or_else(PoisonError::into_inner) = new;
                 ctx2.request_repaint();
             });
         }
-    }
-
-    fn resume(
-        &mut self,
-        rt: &tokio::runtime::Handle,
-        ctx: &egui::Context,
-        id: u64,
-        name: &str,
-    ) -> Result<(), String> {
-        let i = self
-            .transfers
-            .iter()
-            .position(|t| t.id == id)
-            .ok_or("transfer not found")?;
-        let t = &self.transfers[i];
-        let sftp = self
-            .browsers
-            .get(&t.tab)
-            .and_then(Browser::sftp)
-            .ok_or("reconnect the tab and open its files first")?;
-        let (tab, direction, remote, local, total) = (
-            t.tab,
-            t.direction,
-            t.remote.clone(),
-            t.local.clone(),
-            t.total,
-        );
-        self.transfers.remove(i);
-        self.start(
-            rt,
-            ctx,
-            sftp,
-            (tab, name),
-            Job {
-                direction,
-                remote,
-                local,
-                total,
-                resume: true,
-                overwrite: false,
-            },
-        );
-        Ok(())
     }
 
     /// Poll the browser's background work. Returns `true` if it changed.
@@ -1295,6 +1469,7 @@ impl Files {
         });
         if matches!(b.conn, Conn::None) {
             b.conn = Conn::Opening(tab.session.open_sftp());
+            b.exec = Some(tab.session.exec_opener());
         }
         if let Conn::Opening(rx) = &mut b.conn {
             match rx.try_recv() {
@@ -1429,12 +1604,12 @@ impl Files {
         // Refresh the listing when an upload into the shown folder finished.
         let mut refresh = false;
         for t in &mut self.transfers {
-            if t.finished.is_none() && t.state() != TState::Running {
+            if t.finished.is_none() && t.state().finished() {
                 t.finished = Some(t.started.elapsed());
                 if t.direction == Direction::Upload && t.tab == tab.id {
                     refresh = true;
                 }
-                if t.direction == Direction::Download && t.state() == TState::Done {
+                if t.direction == Direction::Download && matches!(t.state(), TState::Done(_)) {
                     self.local_refresh_pending = true;
                 }
                 if let TState::Failed(e) = t.state() {
@@ -1470,12 +1645,14 @@ impl Files {
     ) -> FilesOutput {
         let mut out = FilesOutput::default();
         let ctx = ui.ctx().clone();
+        self.verify = settings.transfer.verify;
         // A press anywhere outside the pane gives the keyboard back.
         let pane = ui.max_rect();
         if ui.input(|i| {
             i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !pane.contains(p))
         }) {
             self.focus = None;
+            self.queue_focus = false;
         }
         if !self.local.ready {
             self.local.ready = true;
@@ -1636,10 +1813,13 @@ impl Files {
 
         // The lists and the gap between them.
         let t = settings.transfer.clone();
+        // The queue: its heading line, and room for up to six rows.
+        let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        #[allow(clippy::cast_precision_loss)]
         let queue_h = if self.transfers.is_empty() {
-            0.0
+            row_h + 10.0
         } else {
-            (ui.available_height() * 0.22).clamp(70.0, 200.0)
+            row_h * (2 + self.transfers.len().min(6)) as f32 + 14.0
         };
         let note_h = 22.0;
         let full = ui.available_rect_before_wrap();
@@ -1780,7 +1960,6 @@ impl Files {
         });
 
         let tab_id = tab.as_ref().map(|t| t.id);
-        let name = tab.as_ref().map_or("", |t| t.name);
         for act in acts {
             self.act(act, rt, &ctx, tab_id, settings, &host);
         }
@@ -1789,7 +1968,7 @@ impl Files {
             self.confirmations(rt, &ctx, id);
         }
         ui.separator();
-        self.transfers_ui(ui, rt, &ctx, name, &mut out);
+        self.transfers_ui(ui, rt, &ctx, settings);
         self.drag_frame(rt, &ctx, pane, tab_id);
         out
     }
@@ -2895,106 +3074,225 @@ impl Files {
         }
     }
 
+    /// The queue under the lists, as FeroSSH's: one row per transfer
+    /// (Transfer, Direction, Progress, Status); right-click a row to pause,
+    /// resume, cancel (Delete too) or retry it, or to clear the finished.
+    #[allow(clippy::too_many_lines)]
     fn transfers_ui(
         &mut self,
         ui: &mut egui::Ui,
         rt: &tokio::runtime::Handle,
         ctx: &egui::Context,
-        tab_name: &str,
-        out: &mut FilesOutput,
+        settings: &mut crate::settings::Settings,
     ) {
+        if self.focus.is_some() {
+            self.queue_focus = false;
+        }
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            ui.strong("Transfers");
+            ui.checkbox(&mut settings.transfer.verify, "Verify (SHA-256)")
+                .on_hover_text(
+                    "Compare SHA-256 sums on both ends after each file (the server needs sha256sum and xargs). A resumed transfer is always checked.",
+                );
+            if !self.transfers.is_empty() && ui.small_button("Clear finished").clicked() {
+                clear = true;
+            }
+        });
+        self.verify = settings.transfer.verify;
         if self.transfers.is_empty() {
             return;
         }
+        let mut op: Option<(u64, JobOp)> = None;
         let mut remove = None;
-        let mut resume = None;
-        ui.horizontal(|ui| {
-            ui.strong("Transfers");
-            if ui.small_button("Clear finished").clicked() {
-                self.transfers
-                    .retain(|t| matches!(t.state(), TState::Running | TState::Queued));
-            }
-        });
+        let sel = self.queue_sel;
+        let mut picked = None;
+        let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        // The name gets what the other columns leave, a third at least.
+        let name_w = (ui.available_width() - 440.0).max(ui.available_width() / 3.0);
         egui::ScrollArea::vertical()
             .id_salt("transfers")
             .auto_shrink([false, true])
+            .max_height(row_h * 6.0)
             .show(ui, |ui| {
-                for t in self.transfers.iter().rev() {
-                    let state = t.state();
-                    let done = t.done.load(Ordering::Relaxed);
-                    let arrow = match t.direction {
-                        Direction::Download => "⬇",
-                        Direction::Upload => "⬆",
-                    };
-                    ui.label(format!("{arrow} {}", t.label))
-                        .on_hover_text(format!("{}\n{}", t.remote, t.local.display()));
-                    #[allow(clippy::cast_precision_loss)]
-                    let frac = t
-                        .total
-                        .filter(|&n| n > 0)
-                        .map_or(0.0, |n| done as f32 / n as f32);
-                    let elapsed = t
-                        .finished
-                        .unwrap_or_else(|| t.started.elapsed())
-                        .as_secs_f64()
-                        .max(0.001);
-                    #[allow(
-                        clippy::cast_precision_loss,
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss
-                    )]
-                    let rate = ((done.saturating_sub(t.base.load(Ordering::Relaxed))) as f64
-                        / elapsed) as u64;
-                    let size = match t.total {
-                        Some(n) => format!("{} / {}", human_size(done), human_size(n)),
-                        None => human_size(done),
-                    };
-                    let text = match &state {
-                        TState::Queued => "waiting".to_owned(),
-                        TState::Running => format!("{size} · {}/s", human_size(rate)),
-                        TState::Done => format!("done · {size}"),
-                        TState::Failed(e) => format!("failed: {e}"),
-                        TState::Cancelled => format!("cancelled · {size}"),
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(if state == TState::Done { 1.0 } else { frac })
-                            .text(RichText::new(text).small()),
-                    );
-                    ui.horizontal(|ui| match state {
-                        TState::Queued | TState::Running => {
-                            if ui.small_button("Cancel").clicked() {
-                                t.cancel.store(true, Ordering::Relaxed);
-                            }
+                egui::Grid::new("transfers-grid")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([12.0, 2.0])
+                    .show(ui, |ui| {
+                        for h in ["Transfer", "Direction", "Progress", "Status"] {
+                            ui.label(RichText::new(h).small().strong());
                         }
-                        TState::Failed(_) | TState::Cancelled => {
-                            if ui.small_button("Resume").clicked() {
-                                resume = Some(t.id);
+                        ui.end_row();
+                        for t in self.transfers.iter().rev() {
+                            let state = t.state();
+                            let done = t.done.load(Ordering::Relaxed);
+                            let name = ui
+                                .scope(|ui| {
+                                    ui.set_width(name_w);
+                                    ui.add(
+                                        egui::Button::selectable(
+                                            sel == Some(t.id),
+                                            t.label.as_str(),
+                                        )
+                                        .truncate(),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(format!("{}\n{}", t.remote, t.local.display()));
+                            let dir = ui.add(
+                                egui::Label::new(match t.direction {
+                                    Direction::Download => "⬇ Download",
+                                    Direction::Upload => "⬆ Upload",
+                                })
+                                .sense(egui::Sense::click()),
+                            );
+                            #[allow(clippy::cast_precision_loss)]
+                            let frac = if matches!(state, TState::Done(_)) {
+                                1.0
+                            } else {
+                                t.total
+                                    .filter(|&n| n > 0)
+                                    .map_or(0.0, |n| done as f32 / n as f32)
+                            };
+                            let bar = ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(110.0)
+                                    .show_percentage(),
+                            );
+                            let elapsed = t
+                                .finished
+                                .unwrap_or_else(|| t.started.elapsed())
+                                .as_secs_f64()
+                                .max(0.001);
+                            #[allow(
+                                clippy::cast_precision_loss,
+                                clippy::cast_possible_truncation,
+                                clippy::cast_sign_loss
+                            )]
+                            let rate = ((done.saturating_sub(t.base.load(Ordering::Relaxed)))
+                                as f64
+                                / elapsed) as u64;
+                            let size = match t.total {
+                                Some(n) => format!("{} / {}", human_size(done), human_size(n)),
+                                None => human_size(done),
+                            };
+                            let (text, bad) = match &state {
+                                TState::Queued => ("Waiting".to_owned(), false),
+                                TState::Running => {
+                                    (format!("{size} · {}/s", human_size(rate)), false)
+                                }
+                                TState::Verifying => ("Checking SHA-256…".to_owned(), false),
+                                TState::Paused { lost: false } => {
+                                    (format!("Paused · {size}"), false)
+                                }
+                                TState::Paused { lost: true } => {
+                                    ("Paused: the connection went".to_owned(), true)
+                                }
+                                TState::Done(None) => {
+                                    (format!("Done · {}", human_size(done)), false)
+                                }
+                                TState::Done(Some(n)) => (
+                                    format!("Done · {} · {n}", human_size(done)),
+                                    n.starts_with("not"),
+                                ),
+                                TState::Failed(e) => (format!("Failed: {e}"), true),
+                                TState::Cancelled => (format!("Cancelled · {size}"), false),
+                            };
+                            let mut status = RichText::new(&text);
+                            if bad {
+                                status = status.color(ui.visuals().warn_fg_color);
                             }
-                            if ui.small_button("Remove").clicked() {
-                                remove = Some(t.id);
+                            // A cut text shows whole on hover by itself.
+                            let status = ui.add(
+                                egui::Label::new(status)
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                            );
+                            ui.end_row();
+                            let row = name.union(dir).union(bar).union(status);
+                            if row.clicked() || row.secondary_clicked() {
+                                picked = Some(t.id);
                             }
-                        }
-                        TState::Done => {
-                            if ui.small_button("Remove").clicked() {
-                                remove = Some(t.id);
-                            }
-                            if t.direction == Direction::Download
-                                && ui.small_button("Copy path").clicked()
-                            {
-                                ui.ctx().copy_text(t.local.display().to_string());
-                            }
+                            row.context_menu(|ui| {
+                                picked = Some(t.id);
+                                let running = matches!(
+                                    state,
+                                    TState::Queued | TState::Running | TState::Verifying
+                                );
+                                let paused = matches!(state, TState::Paused { .. });
+                                let items = [
+                                    (JobOp::Pause, "Pause", running),
+                                    (JobOp::Resume, "Resume", paused),
+                                    (JobOp::Cancel, "Cancel\tDel", !state.finished()),
+                                    (
+                                        JobOp::Retry,
+                                        "Retry",
+                                        matches!(state, TState::Failed(_) | TState::Cancelled),
+                                    ),
+                                ];
+                                for (o, label, on) in items {
+                                    if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                                        op = Some((t.id, o));
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if t.direction == Direction::Download
+                                    && matches!(state, TState::Done(_))
+                                    && ui.button("Copy path").clicked()
+                                {
+                                    ui.ctx().copy_text(t.local.display().to_string());
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(state.finished(), egui::Button::new("Remove"))
+                                    .clicked()
+                                {
+                                    remove = Some(t.id);
+                                    ui.close();
+                                }
+                                if ui.button("Clear finished").clicked() {
+                                    clear = true;
+                                    ui.close();
+                                }
+                            });
                         }
                     });
-                    ui.add_space(4.0);
-                }
             });
+        if let Some(id) = picked {
+            self.queue_sel = Some(id);
+            self.queue_focus = true;
+            self.focus = None;
+        }
+        if self.queue_focus {
+            let (del, esc) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Delete),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if del && let Some(id) = self.queue_sel {
+                op = Some((id, JobOp::Cancel));
+            }
+            if esc {
+                self.queue_focus = false;
+            }
+        }
+        if let Some((id, o)) = op {
+            self.job_op(rt, ctx, id, o);
+        }
         if let Some(id) = remove {
             self.transfers.retain(|t| t.id != id);
         }
-        if let Some(id) = resume
-            && let Err(e) = self.resume(rt, ctx, id, tab_name)
+        if clear {
+            self.transfers.retain(|t| !t.state().finished());
+        }
+        if self
+            .queue_sel
+            .is_some_and(|id| !self.transfers.iter().any(|t| t.id == id))
         {
-            out.toasts.push(e);
+            self.queue_sel = None;
         }
     }
 }
