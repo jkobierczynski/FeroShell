@@ -992,8 +992,9 @@ Platforms:
   choose ECDSA P-256 if Windows says it is not supported. Windows also
   offers "iPhone, iPad or Android device" (QR code and Bluetooth); whether
   a phone makes usable SSH keys has not been tried.
-- **macOS:** not yet (it needs IOKit). FeroShell says so when you use a
-  security key there.
+- **macOS:** USB security keys through IOKit, with FeroShell's own PIN
+  and touch prompts as on Linux. No permission or driver is needed.
+  Not yet tried with a real key on a Mac.
 
 Security keys in an SSH agent (`ssh-add` of an `sk-` key, with the agent
 as the session's authentication) are passed to the agent like any other
