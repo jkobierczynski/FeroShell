@@ -190,6 +190,34 @@ pub fn prompt(
                     answer = Some(Answer::Allow(false));
                 }
             }
+            Prompt::AgentSign(q) => {
+                ui.heading("Agent forwarding: sign?");
+                ui.add_space(4.0);
+                ui.label(crate::agent_fwd::question_text(q));
+                ui.add_space(4.0);
+                ui.label(
+                    "Only allow this if you just started something there that needs your key. \
+                     A server you do not trust can use a forwarded agent to log in elsewhere \
+                     as you.",
+                );
+                ui.add_space(8.0);
+                // No Enter shortcut: signing must be a deliberate click.
+                ui.horizontal(|ui| {
+                    if ui.button("Sign once").clicked() {
+                        answer = Some(Answer::Sign(crate::agent_fwd::Decision::Allow));
+                    }
+                    if ui.button("Refuse").clicked() {
+                        answer = Some(Answer::Sign(crate::agent_fwd::Decision::Refuse));
+                    }
+                    if ui
+                        .button("Refuse all from this connection")
+                        .on_hover_text("Until it is closed; reconnecting asks again")
+                        .clicked()
+                    {
+                        answer = Some(Answer::Sign(crate::agent_fwd::Decision::RefuseAll));
+                    }
+                });
+            }
             Prompt::ProxyPassword { proxy, retry } => {
                 ui.heading("Proxy password");
                 ui.label(format!("Password for the proxy {proxy}"));
@@ -678,6 +706,15 @@ impl Editor {
                         "Allow RSA keys (rsa-sha2-256/512)",
                     );
                     ui.weak("Only for older servers that have no Ed25519 or ECDSA key. ssh-rsa with SHA-1 is never used.");
+                    ui.checkbox(
+                        &mut self.profile.forward_agent,
+                        "Forward the SSH agent (asks before every signature)",
+                    )
+                    .on_hover_text(
+                        "Programs on this host may use the keys in your agent (ssh-add) to log in \
+                         elsewhere or sign git commits. FeroShell asks you each time, and never \
+                         forwards key files.",
+                    );
                     ui.horizontal(|ui| {
                         ui.label("tmux session");
                         ui.add(

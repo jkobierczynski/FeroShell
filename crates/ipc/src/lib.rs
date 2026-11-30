@@ -342,12 +342,15 @@ pub enum Message {
     AuthAgent {
         req: u32,
     },
-    /// A shell (`command` empty) or a command, as stream `chan`.
+    /// A shell (`command` empty) or a command, as stream `chan`. With
+    /// `agent`, the server is asked to forward the agent;
+    /// its agent channels then come as [`Message::AgentChannel`].
     OpenShell {
         req: u32,
         chan: u32,
         command: Option<String>,
         pty: Option<Pty>,
+        agent: bool,
     },
     /// A TCP connection from the server to `host:port`, as stream `chan`.
     OpenTunnel {
@@ -422,6 +425,11 @@ pub enum Message {
     },
     /// A stream to the agent the window serves.
     OpenAgent {
+        chan: u32,
+    },
+    /// A program on the server opened the forwarded agent: its agent
+    /// protocol, as stream `chan`. The window decides what to answer.
+    AgentChannel {
         chan: u32,
     },
     /// A connection to remote forward `fwd`, as stream `chan`.
@@ -501,6 +509,7 @@ impl Message {
             | M::KnownHostsWrite { .. }
             | M::KbdPrompt { .. }
             | M::OpenAgent { .. }
+            | M::AgentChannel { .. }
             | M::Incoming { .. }
             | M::Ended { .. } => side == Side::Worker,
             M::Reply { .. }
@@ -1103,12 +1112,14 @@ impl Message {
                 chan,
                 command,
                 pty,
+                agent,
             } => {
                 w.u8(6);
                 w.u32(*req);
                 w.u32(*chan);
                 w.opt(command.as_ref(), |w, s| w.str(s));
                 w.opt(pty.as_ref(), w_pty);
+                w.bool(*agent);
             }
             M::OpenTunnel {
                 req,
@@ -1227,6 +1238,10 @@ impl Message {
                 w.u8(45);
                 w.u32(*chan);
             }
+            M::AgentChannel { chan } => {
+                w.u8(48);
+                w.u32(*chan);
+            }
             M::Incoming {
                 chan,
                 fwd,
@@ -1322,6 +1337,7 @@ impl Message {
                 chan: r.u32()?,
                 command: r.opt(R::str)?,
                 pty: r.opt(r_pty)?,
+                agent: r.bool()?,
             },
             7 => M::OpenTunnel {
                 req: r.u32()?,
@@ -1390,6 +1406,7 @@ impl Message {
                 })?,
             },
             45 => M::OpenAgent { chan: r.u32()? },
+            48 => M::AgentChannel { chan: r.u32()? },
             46 => M::Incoming {
                 chan: r.u32()?,
                 fwd: r.u32()?,

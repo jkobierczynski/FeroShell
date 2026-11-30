@@ -43,12 +43,14 @@ pub(crate) fn samples() -> Vec<Message> {
                 pixel_width: 0,
                 pixel_height: 0,
             }),
+            agent: true,
         },
         Message::OpenShell {
             req: 6,
             chan: 8,
             command: Some("tmux -CC new".into()),
             pty: None,
+            agent: false,
         },
         Message::OpenTunnel {
             req: 9,
@@ -125,6 +127,9 @@ pub(crate) fn samples() -> Vec<Message> {
         },
         Message::OpenAgent {
             chan: WORKER_IDS + 1,
+        },
+        Message::AgentChannel {
+            chan: WORKER_IDS + 3,
         },
         Message::Incoming {
             chan: WORKER_IDS + 2,

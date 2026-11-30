@@ -421,6 +421,9 @@ struct State {
     approved: Mutex<Vec<String>>,
     /// While an agent login runs: what signs.
     agent: Mutex<Option<agent::Policy>>,
+    /// Agent forwarding, once a terminal asked for it: what answers the
+    /// server's agent channels. Without it they close at once.
+    forwarding: Mutex<Option<Arc<crate::agent_fwd::Forwarding>>>,
     /// While keyboard-interactive runs: who answers.
     kbd: Mutex<Option<Arc<dyn KbdInteractivePrompter>>>,
     forwards: Mutex<HashMap<u32, mpsc::UnboundedSender<Forwarded>>>,
@@ -640,6 +643,12 @@ async fn dispatch(mux: Mux, state: Arc<State>, mut inbound: mpsc::UnboundedRecei
                 }
                 // Otherwise the stream closes at once: no agent now.
             }
+            Message::AgentChannel { .. } => {
+                let f = lock(&st.forwarding).clone();
+                if let (Some(f), Some(stream)) = (f, stream) {
+                    tokio::spawn(crate::agent_fwd::serve(stream.into_io(), f));
+                }
+            }
             Message::Incoming { fwd, .. } => {
                 let tx = lock(&st.forwards).get(&fwd).cloned();
                 if let (Some(tx), Some(stream)) = (tx, stream) {
@@ -808,6 +817,7 @@ impl Remote {
             transport: Mutex::new(Some(transport)),
             approved: Mutex::new(Vec::new()),
             agent: Mutex::new(None),
+            forwarding: Mutex::new(None),
             kbd: Mutex::new(None),
             forwards: Mutex::new(HashMap::new()),
             ended: Mutex::new(None),
@@ -952,12 +962,30 @@ impl Remote {
         self.authenticate_with(KeySource::System(agent)).await
     }
 
-    /// A shell with a terminal.
+    /// The agent forwarding of this connection, made by the first terminal
+    /// that forwards it (with `make`); later ones share it.
+    pub fn agent_forwarding(
+        &self,
+        make: impl FnOnce() -> crate::agent_fwd::Forwarding,
+    ) -> Arc<crate::agent_fwd::Forwarding> {
+        lock(&self.state.forwarding)
+            .get_or_insert_with(|| Arc::new(make()))
+            .clone()
+    }
+
+    /// A shell (or `command`) with a terminal, asking the server to forward
+    /// the agent when `agent` is set. Set up [`Remote::agent_forwarding`]
+    /// first: the server's agent channels are refused without it.
     ///
     /// # Errors
     /// The server refused, or the worker failed.
-    pub async fn open_shell(&self, p: &PtyRequest) -> Result<Channel> {
-        self.open(None, Some(p)).await
+    pub async fn open_with_agent(
+        &self,
+        command: Option<&str>,
+        p: &PtyRequest,
+        agent: bool,
+    ) -> Result<Channel> {
+        self.open(command.map(str::to_owned), Some(p), agent).await
     }
 
     /// A command, with a terminal if `p` is given.
@@ -965,10 +993,15 @@ impl Remote {
     /// # Errors
     /// The server refused, or the worker failed.
     pub async fn open_exec(&self, command: &str, p: Option<&PtyRequest>) -> Result<Channel> {
-        self.open(Some(command.to_owned()), p).await
+        self.open(Some(command.to_owned()), p, false).await
     }
 
-    async fn open(&self, command: Option<String>, p: Option<&PtyRequest>) -> Result<Channel> {
+    async fn open(
+        &self,
+        command: Option<String>,
+        p: Option<&PtyRequest>,
+        agent: bool,
+    ) -> Result<Channel> {
         let stream = self.mux.open_stream();
         let chan = stream.id();
         let pty = p.map(pty);
@@ -979,6 +1012,7 @@ impl Remote {
                 chan,
                 command,
                 pty,
+                agent,
             })
             .await
             .map_err(|e| gone(&e))?;

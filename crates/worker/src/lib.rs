@@ -95,6 +95,8 @@ struct Worker {
     sftp: Mutex<HashMap<u32, Arc<Sftp>>>,
     /// Remote forwards: stopping one cancels it on the server.
     forwards: Mutex<HashMap<u32, oneshot::Sender<()>>>,
+    /// The server's agent channels are passed to the window (once asked).
+    agent_forwarding: std::sync::atomic::AtomicBool,
 }
 
 /// Serve the window until it goes. Public for tests that run a worker in
@@ -176,9 +178,13 @@ async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
             chan,
             command,
             pty,
+            agent,
         } => {
             if let Some(stream) = stream {
-                open_shell(w, mux, req, chan, command, pty, stream).await;
+                if agent {
+                    pass_agent_channels(w, mux).await;
+                }
+                open_shell(w, mux, req, chan, command, pty, agent, stream).await;
             }
         }
         Message::OpenTunnel {
@@ -585,6 +591,38 @@ async fn watch_end(w: Arc<Worker>, mux: Mux) {
 
 // ------------------------------------------------------------ channels
 
+/// From now on, hand the server's agent channels to the window, which
+/// decides what to answer: the worker reads nothing on them and has no
+/// agent of its own.
+async fn pass_agent_channels(w: &Arc<Worker>, mux: &Mux) {
+    if w.agent_forwarding
+        .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut channels = match w.session.read().await.as_ref() {
+        Some(s) => s.accept_agent_forwarding(),
+        None => return,
+    };
+    let mux = mux.clone();
+    tokio::spawn(async move {
+        while let Some(mut agent) = channels.recv().await {
+            let stream = mux.open_stream();
+            if mux
+                .send(&Message::AgentChannel { chan: stream.id() })
+                .is_err()
+            {
+                break;
+            }
+            tokio::spawn(async move {
+                let mut io = stream.into_io();
+                let _ = fero_core::forward::pump(&mut io, &mut agent).await;
+            });
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn open_shell(
     w: &Arc<Worker>,
     mux: &Mux,
@@ -592,6 +630,7 @@ async fn open_shell(
     chan: u32,
     command: Option<String>,
     pty: Option<Pty>,
+    agent: bool,
     mut stream: MuxStream,
 ) {
     let pty = pty.map(|p| {
@@ -604,9 +643,12 @@ async fn open_shell(
     let r = match g.as_ref() {
         None => Err(not_connected()),
         Some(s) => match (&command, &pty) {
-            (Some(cmd), pty) => s.open_exec(cmd, pty.as_ref()).await.wire(),
-            (None, Some(pty)) => s.open_shell(pty).await.wire(),
-            (None, None) => s.open_shell(&PtyRequest::new(80, 24)).await.wire(),
+            (Some(cmd), pty) => s.open_exec_with(cmd, pty.as_ref(), agent).await.wire(),
+            (None, Some(pty)) => s.open_shell_with(pty, agent).await.wire(),
+            (None, None) => s
+                .open_shell_with(&PtyRequest::new(80, 24), agent)
+                .await
+                .wire(),
         },
     };
     drop(g);
