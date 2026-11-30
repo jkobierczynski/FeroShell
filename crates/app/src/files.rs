@@ -173,6 +173,119 @@ fn part_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// The Remote selection dragged out of the window, ready for the system
+/// drag.
+pub struct DragOut {
+    pub items: Vec<feroshell_dragout::Item>,
+    pub fetch: Arc<dyn feroshell_dragout::Fetch>,
+}
+
+/// Downloads what is dragged out, when and where the drop's target says.
+struct RemoteFetch {
+    rt: tokio::runtime::Handle,
+    ctx: egui::Context,
+    sftp: Arc<Sftp>,
+    cwd: String,
+    /// In the order of the drag's items.
+    entries: Vec<DirEntry>,
+    reports: Arc<Mutex<Vec<(bool, String)>>>,
+}
+
+impl RemoteFetch {
+    fn report(&self, problem: bool, m: String) {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((problem, m));
+        self.ctx.request_repaint();
+    }
+}
+
+impl feroshell_dragout::Fetch for RemoteFetch {
+    fn fetch(&self, jobs: &[(usize, PathBuf)], cancel: &Arc<AtomicBool>) -> Result<(), String> {
+        let mut work: Vec<(DirEntry, PathBuf)> = Vec::new();
+        for (i, to) in jobs {
+            let e = self.entries.get(*i).ok_or("nothing to download")?;
+            work.push((e.clone(), to.clone()));
+        }
+        let (sftp, cwd, ctx, cancel) = (
+            self.sftp.clone(),
+            self.cwd.clone(),
+            self.ctx.clone(),
+            cancel.clone(),
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        // On the runtime: this thread (the window's, on Windows) only waits.
+        self.rt.spawn(async move {
+            let r = async {
+                let mut files = 0usize;
+                for (e, to) in work {
+                    let dir = to
+                        .parent()
+                        .ok_or("no folder to download into")?
+                        .to_path_buf();
+                    let plan = crate::fileops::plan_download(&sftp, &cwd, vec![e], &dir).await;
+                    if let Some(n) = plan.notes.first() {
+                        return Err(n.clone());
+                    }
+                    // The target may have chosen another name than the
+                    // one the drag offered (macOS): the top item is renamed.
+                    let top = plan
+                        .files
+                        .first()
+                        .and_then(|f| f.local.strip_prefix(&dir).ok())
+                        .and_then(|rel| rel.components().next())
+                        .map(|c| dir.join(c));
+                    for f in plan.files {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("Cancelled.".to_owned());
+                        }
+                        run_transfer(
+                            sftp.clone(),
+                            Direction::Download,
+                            f.remote,
+                            f.local,
+                            false,
+                            false,
+                            Arc::new(AtomicU64::new(0)),
+                            Arc::new(AtomicU64::new(0)),
+                            cancel.clone(),
+                            ctx.clone(),
+                        )
+                        .await?;
+                        files += 1;
+                    }
+                    match top {
+                        Some(top) if top != to => tokio::fs::rename(&top, &to)
+                            .await
+                            .map_err(|err| format!("{}: {err}", to.display()))?,
+                        // An empty folder: nothing walked, so make it.
+                        None if !to.exists() => tokio::fs::create_dir(&to)
+                            .await
+                            .map_err(|err| format!("{}: {err}", to.display()))?,
+                        _ => {}
+                    }
+                }
+                Ok::<usize, String>(files)
+            }
+            .await;
+            let _ = tx.send(r);
+        });
+        match rx.recv() {
+            Ok(Ok(n)) => {
+                self.report(false, format!("Downloaded {n} file(s) for the drop."));
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let e = format!("Drag out: {e}");
+                self.report(true, e.clone());
+                Err(e)
+            }
+            Err(_) => Err("The download for the drop stopped.".into()),
+        }
+    }
+}
+
 /// The transfer for a walked file; `choice` for one that is there already.
 fn job_of(f: crate::fileops::Planned, choice: Option<crate::fileops::Choice>) -> Job {
     use crate::fileops::Choice;
@@ -418,7 +531,9 @@ struct Browser {
     rename: Option<(String, String)>,
     confirm: Option<Confirm>,
     /// Dropped files waiting for the connection.
-    queued_uploads: Vec<PathBuf>,
+    /// Files to upload, and the server folder they go to (`None`: the
+    /// folder shown when they are walked).
+    queued_uploads: Vec<(Option<String>, PathBuf)>,
     /// Go where the terminal's shell is (`cd` in the shell, OSC 7).
     follow: bool,
     /// The shell folder last followed.
@@ -538,7 +653,7 @@ impl Browser {
                 Some(true) => {
                     let p = feroshell_platform::expand_home(path.trim());
                     if p.exists() {
-                        self.queued_uploads.push(p);
+                        self.queued_uploads.push((None, p));
                         self.upload_path = None;
                     } else {
                         self.error = Some(format!("{} is not there", p.display()));
@@ -667,6 +782,7 @@ impl Browser {
     }
 
     /// Walk a send in the background.
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         &mut self,
         rt: &tokio::runtime::Handle,
@@ -675,12 +791,13 @@ impl Browser {
         paths: Vec<PathBuf>,
         entries: Vec<DirEntry>,
         local_dir: PathBuf,
+        remote_dir: String,
     ) {
         let Some(sftp) = self.sftp() else { return };
         let cwd = self.cwd.clone();
         self.plans.push(spawn(rt, ctx, async move {
             let plan = if upload {
-                crate::fileops::plan_upload(&sftp, &cwd, paths).await
+                crate::fileops::plan_upload(&sftp, &remote_dir, paths).await
             } else {
                 crate::fileops::plan_download(&sftp, &cwd, entries, &local_dir).await
             };
@@ -830,6 +947,9 @@ enum Act {
     Permissions(String),
     LocalRename(String),
     LocalNewFolder,
+    /// The other list's selection was dropped on this list: into this
+    /// folder row (`..`: the one above) or the list's folder.
+    DropOn(Side, Option<String>),
     Escape,
 }
 
@@ -866,6 +986,16 @@ pub struct Files {
     /// Folders to open first, by tab (`sftp://` links), until its browser
     /// connects.
     starts: HashMap<u64, String>,
+    /// The selection of this list is being dragged.
+    drag: Option<Side>,
+    /// The Local selection was let go outside the pane: (where, paths),
+    /// for the app (a terminal pane takes it).
+    outside_drop: Option<(egui::Pos2, Vec<PathBuf>)>,
+    /// The Remote selection dragged out of the window: for the app, which
+    /// has the window handle the system drag needs.
+    drag_out: Option<DragOut>,
+    /// What drags out reported (from other threads): (problem, message).
+    drag_reports: Arc<Mutex<Vec<(bool, String)>>>,
     transfers: Vec<Transfer>,
     next_id: u64,
 }
@@ -957,7 +1087,55 @@ impl Files {
     /// remote directory. Folders are skipped.
     pub fn upload_paths(&mut self, tab: u64, paths: Vec<PathBuf>) {
         let b = self.browsers.entry(tab).or_insert_with(Browser::new);
-        b.queued_uploads.extend(paths);
+        b.queued_uploads
+            .extend(paths.into_iter().map(|p| (None, p)));
+    }
+
+    /// Upload `paths` into the server folder `dir` of `tab`.
+    pub fn upload_to(&mut self, tab: u64, paths: Vec<PathBuf>, dir: String) {
+        let b = self.browsers.entry(tab).or_insert_with(Browser::new);
+        b.queued_uploads
+            .extend(paths.into_iter().map(|p| (Some(dir.clone()), p)));
+    }
+
+    /// The Remote selection was dragged out of the window this frame.
+    pub fn take_drag_out(&mut self) -> Option<DragOut> {
+        self.drag_out.take()
+    }
+
+    /// How a drag out ended (from the app).
+    pub fn drag_out_ended(&mut self, r: Result<feroshell_dragout::Outcome, String>) {
+        use feroshell_dragout::Outcome;
+        match r {
+            Ok(Outcome::Dropped { files, left_out }) => {
+                let mut m = format!("Dragged out {files} item(s).");
+                if left_out > 0 {
+                    m.push_str(&format!(
+                        " {left_out} left out: Windows cannot hold their names next to the others."
+                    ));
+                }
+                self.info = Some(m);
+            }
+            Ok(Outcome::Started | Outcome::Cancelled) => {}
+            Ok(Outcome::Unsupported) => {
+                self.note = Some(
+                    "Dragging files out of FeroShell does not work on this system: drop them on the Local list.".into(),
+                );
+            }
+            Err(e) => self.note = Some(e),
+        }
+    }
+
+    /// The Local selection let go outside the pane this frame: where, and
+    /// the paths.
+    pub fn take_outside_drop(&mut self) -> Option<(egui::Pos2, Vec<PathBuf>)> {
+        self.outside_drop.take()
+    }
+
+    /// The Local selection is being dragged (a terminal pane can take it).
+    #[must_use]
+    pub fn dragging_local(&self) -> bool {
+        self.drag == Some(Side::Local)
     }
 
     fn start(
@@ -1191,8 +1369,18 @@ impl Files {
         }
         // Files to upload (dropped, typed, picked): walk them first.
         if b.sftp().is_some() && !b.queued_uploads.is_empty() && b.loading.is_none() {
-            let paths = std::mem::take(&mut b.queued_uploads);
-            b.plan(rt, ctx, true, paths, Vec::new(), PathBuf::new());
+            // One walk per target folder, in the order asked.
+            let mut batches: Vec<(Option<String>, Vec<PathBuf>)> = Vec::new();
+            for (dir, p) in std::mem::take(&mut b.queued_uploads) {
+                match batches.last_mut() {
+                    Some((d, ps)) if *d == dir => ps.push(p),
+                    _ => batches.push((dir, vec![p])),
+                }
+            }
+            for (dir, paths) in batches {
+                let dir = dir.unwrap_or_else(|| b.cwd.clone());
+                b.plan(rt, ctx, true, paths, Vec::new(), PathBuf::new(), dir);
+            }
         }
         // Walked sends: start what is free, ask about what is there.
         let mut ready = Vec::new();
@@ -1602,7 +1790,208 @@ impl Files {
         }
         ui.separator();
         self.transfers_ui(ui, rt, &ctx, name, &mut out);
+        self.drag_frame(rt, &ctx, pane, tab_id);
         out
+    }
+
+    /// While the selection is dragged: a label at the pointer; Escape
+    /// cancels; let go outside the pane, the Local selection is offered to
+    /// the app (a terminal pane uploads it to its shell's folder).
+    fn drag_frame(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        pane: Rect,
+        tab: Option<u64>,
+    ) {
+        for (problem, m) in std::mem::take(
+            &mut *self
+                .drag_reports
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        ) {
+            if problem {
+                self.note = Some(m);
+            } else {
+                self.info = Some(m);
+            }
+        }
+        let Some(from) = self.drag else { return };
+        let (pos, released, escape) = ctx.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_released() || !i.pointer.primary_down(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if escape {
+            self.drag = None;
+            return;
+        }
+        let names: Vec<String> = match from {
+            Side::Local => self
+                .local
+                .listing
+                .items
+                .iter()
+                .filter(|i| self.local.sel.names.contains(&i.name))
+                .map(|i| i.display.clone())
+                .collect(),
+            Side::Remote => tab
+                .and_then(|id| self.browsers.get(&id))
+                .map(|b| b.selected().into_iter().map(|e| e.display_name).collect())
+                .unwrap_or_default(),
+        };
+        // The Remote selection taken out of the window, button still held:
+        // the system drag takes over (Windows, macOS).
+        let out_of_window = pos.is_none_or(|p| !ctx.content_rect().contains(p));
+        if from == Side::Remote
+            && !released
+            && out_of_window
+            && feroshell_dragout::supported()
+            && let Some(id) = tab
+            && let Some(b) = self.browsers.get(&id)
+            && let Some(sftp) = b.sftp()
+        {
+            self.drag = None;
+            let entries = b.selected();
+            let mut items = Vec::new();
+            let mut kept = Vec::new();
+            for e in entries {
+                if let Some(name) = fero_core::sanitize::local_file_name(&e.name) {
+                    items.push(feroshell_dragout::Item {
+                        name,
+                        dir: e.kind == EntryKind::Dir,
+                    });
+                    kept.push(e);
+                }
+            }
+            if !items.is_empty() {
+                self.drag_out = Some(DragOut {
+                    items,
+                    fetch: Arc::new(RemoteFetch {
+                        rt: rt.clone(),
+                        ctx: ctx.clone(),
+                        sftp,
+                        cwd: b.cwd.clone(),
+                        entries: kept,
+                        reports: self.drag_reports.clone(),
+                    }),
+                });
+            }
+            return;
+        }
+        if released {
+            self.drag = None;
+            if let Some(p) = pos.filter(|p| !pane.contains(*p)) {
+                match from {
+                    Side::Local => {
+                        let paths: Vec<PathBuf> = self
+                            .local
+                            .listing
+                            .items
+                            .iter()
+                            .filter(|i| self.local.sel.names.contains(&i.name))
+                            .map(|i| self.local.listing.path(&self.local.dir, &i.name))
+                            .collect();
+                        if !paths.is_empty() {
+                            self.outside_drop = Some((p, paths));
+                        }
+                    }
+                    Side::Remote => {
+                        if !feroshell_dragout::supported() {
+                            self.note = Some(
+                                "Dragging files out of FeroShell does not work on Linux: drop them on the Local list.".into(),
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if names.is_empty() {
+            return;
+        }
+        let Some(p) = pos else { return };
+        let first = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        let label = if names.len() > 3 {
+            format!("{first} and {} more", names.len() - 3)
+        } else {
+            first
+        };
+        let (arrow, hint) = match from {
+            Side::Local => (
+                "\u{2b06}",
+                "Drop on the Remote list, a folder in it, or a terminal",
+            ),
+            Side::Remote => ("\u{2b07}", "Drop on the Local list or a folder in it"),
+        };
+        egui::Area::new(egui::Id::unique("files-drag"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(p + egui::vec2(14.0, 14.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(format!("{arrow} {label}"));
+                    ui.weak(hint);
+                });
+            });
+        ctx.request_repaint();
+    }
+
+    /// The other list's selection dropped on `side`'s list.
+    fn drop_on(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        tab: Option<u64>,
+        side: Side,
+        target: Option<String>,
+    ) {
+        let Some(id) = tab else {
+            self.note = Some("Connect a session to move files to and from it.".into());
+            return;
+        };
+        match side {
+            // Local selection onto the Remote list.
+            Side::Remote => {
+                let paths: Vec<PathBuf> = self
+                    .local
+                    .listing
+                    .items
+                    .iter()
+                    .filter(|i| self.local.sel.names.contains(&i.name))
+                    .map(|i| self.local.listing.path(&self.local.dir, &i.name))
+                    .collect();
+                let Some(b) = self.browsers.get(&id) else {
+                    return;
+                };
+                let dir = match target.as_deref() {
+                    None => b.cwd.clone(),
+                    Some("..") => parent(&b.cwd),
+                    Some(n) => join(&b.cwd, n),
+                };
+                if !paths.is_empty() {
+                    self.upload_to(id, paths, dir);
+                }
+            }
+            // Remote selection onto the Local list.
+            Side::Local => {
+                let dir = match target.as_deref() {
+                    None => self.local.dir.clone(),
+                    Some("..") => crate::localfs::parent(&self.local.dir),
+                    Some(n) => self.local.listing.path(&self.local.dir, n),
+                };
+                let entries = self
+                    .browsers
+                    .get(&id)
+                    .map(Browser::selected)
+                    .unwrap_or_default();
+                if !entries.is_empty() {
+                    self.download_into(rt, ctx, id, &entries, dir);
+                }
+            }
+        }
     }
 
     /// The name box for a new or renamed bookmark.
@@ -1758,6 +2147,7 @@ impl Files {
                 "Nothing here matches the filter."
             },
             up_row: local_dir.parent().is_some(),
+            drop_target: self.drag == Some(Side::Remote),
         }
         .show(ui, &mut menu);
         if sort != t.local_sort {
@@ -1776,6 +2166,7 @@ impl Files {
     ) {
         let filter = self.filter.clone();
         let focused = self.focus == Some(Side::Remote);
+        let drop_target = self.drag == Some(Side::Local);
         let Some(b) = self.browsers.get_mut(&tab) else {
             return;
         };
@@ -1895,6 +2286,7 @@ impl Files {
                 "Nothing here matches the filter."
             },
             up_row: b.cwd != "/",
+            drop_target,
         }
         .show(ui, &mut menu);
         if sort != t.remote_sort {
@@ -1916,6 +2308,16 @@ impl Files {
                 Event::Focused => {
                     self.focus = Some(side);
                     self.note = None;
+                }
+                Event::DragStart => {
+                    self.drag = Some(side);
+                    self.focus = Some(side);
+                }
+                Event::Dropped(target) => {
+                    if self.drag.is_some_and(|d| d != side) {
+                        acts.push(Act::DropOn(side, target));
+                    }
+                    self.drag = None;
                 }
                 Event::Open(n) => acts.push(Act::Open(side, n)),
                 Event::Send => acts.push(Act::Send(side)),
@@ -2003,6 +2405,7 @@ impl Files {
         let remote_ready = tab
             .and_then(|id| self.browsers.get(&id))
             .is_some_and(|b| matches!(b.conn, Conn::Ready(_)));
+
         match act {
             Act::Sort(Side::Local, s) => settings.transfer.local_sort = s,
             Act::Sort(Side::Remote, s) => settings.transfer.remote_sort = s,
@@ -2271,6 +2674,9 @@ impl Files {
                 reset_inline_field(ctx, "local-rename");
                 self.local.rename = Some((name.clone(), name));
             }
+            Act::DropOn(side, target) => {
+                self.drop_on(rt, ctx, tab.filter(|_| remote_ready), side, target);
+            }
             Act::LocalNewFolder => {
                 reset_inline_field(ctx, "local-mkdir");
                 self.local.new_folder = Some(String::new());
@@ -2300,8 +2706,28 @@ impl Files {
         entries: &[DirEntry],
     ) {
         let dir = self.local.dir.clone();
+        self.download_into(rt, ctx, tab, entries, dir);
+    }
+
+    /// Download server entries into the local folder `dir`.
+    fn download_into(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        tab: u64,
+        entries: &[DirEntry],
+        dir: PathBuf,
+    ) {
         if let Some(b) = self.browsers.get_mut(&tab) {
-            b.plan(rt, ctx, false, Vec::new(), entries.to_vec(), dir);
+            b.plan(
+                rt,
+                ctx,
+                false,
+                Vec::new(),
+                entries.to_vec(),
+                dir,
+                String::new(),
+            );
         }
     }
 

@@ -5349,6 +5349,46 @@ impl App {
                         .show(ui, |ui| ui.heading(text));
                 });
         }
+        // The File transfer's Local selection over a terminal pane: show
+        // where it would go.
+        if self.files.dragging_local()
+            && let Some(p) = ctx.pointer_latest_pos()
+            && let Some(&(id, rect)) = self.pane_rects.iter().find(|(_, r)| r.contains(p))
+            && let Some(t) = self.tabs.iter().find(|t| t.id == id)
+        {
+            let text = if matches!(t.session.status(), Status::Connected(_)) {
+                let cwd = t
+                    .session
+                    .cwd(t.tmux_focus().map(|(_, p)| p))
+                    .map(|c| c.path);
+                format!("Upload to {}", cwd.as_deref().unwrap_or("the home folder"))
+            } else {
+                "Not connected".to_owned()
+            };
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("pane-drop"),
+            ));
+            let accent = ctx.global_style().visuals.selection.stroke.color;
+            painter.rect_stroke(
+                rect.shrink(2.0),
+                3.0,
+                egui::Stroke::new(2.0, accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center_top() + egui::vec2(0.0, 18.0),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(15.0),
+                accent,
+            );
+        }
+        // The File transfer's Local selection let go on a terminal pane:
+        // upload it to that shell's folder (FeroSSH does the same).
+        if let Some((pos, paths)) = self.files.take_outside_drop() {
+            self.drop_on_pane(pos, paths);
+        }
         if dropped.is_empty() {
             return;
         }
@@ -5360,6 +5400,39 @@ impl App {
             }
             None => self.toast("Connect a session first, then drop files to upload them."),
         }
+    }
+
+    /// Local files let go at `pos`: on a connected terminal pane they go
+    /// to its shell's folder (as it last reported it; its home folder when
+    /// not known).
+    fn drop_on_pane(&mut self, pos: egui::Pos2, paths: Vec<std::path::PathBuf>) {
+        let Some(&(id, _)) = self.pane_rects.iter().find(|(_, r)| r.contains(pos)) else {
+            return;
+        };
+        let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if !matches!(t.session.status(), Status::Connected(_)) {
+            self.toast("That pane is not connected: nothing was uploaded.");
+            return;
+        }
+        let cwd = t
+            .session
+            .cwd(t.tmux_focus().map(|(_, p)| p))
+            .map(|c| c.path);
+        // The pane's tab drives the transfer, so it becomes the active one.
+        self.focus(id);
+        match cwd {
+            Some(dir) => self.files.upload_to(id, paths, dir),
+            None => {
+                self.toast(
+                    "The shell has not said which folder it is in: uploading to the home folder.",
+                );
+                self.files.upload_to(id, paths, ".".into());
+            }
+        }
+        self.side_pane_open = true;
+        self.side_pane.page = Page::Files;
     }
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
@@ -5427,7 +5500,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Keyword rules changed in the settings: use them from now on.
         let s = &self.settings.settings;
@@ -5474,6 +5547,16 @@ impl eframe::App for App {
                 .show(ui, |ui| self.menu_bar(ui));
         }
         self.drag_and_drop(&ctx);
+        // The Remote selection dragged out of the window: the system's
+        // drag (Windows: until it is let go; macOS: it runs on).
+        if let Some(out) = self.files.take_drag_out() {
+            use raw_window_handle::HasWindowHandle;
+            let r = match frame.window_handle() {
+                Ok(h) => feroshell_dragout::drag(h.as_raw(), out.items, out.fetch),
+                Err(e) => Err(format!("Could not drag the files out: {e}")),
+            };
+            self.files.drag_out_ended(r);
+        }
         // A log that could not be written (disk full, folder gone) stops.
         let failed: Vec<(usize, (LogSlot, String))> = self
             .tabs

@@ -294,6 +294,12 @@ pub enum Event {
     Escape,
     /// The list took the keyboard (a click in it).
     Focused,
+    /// A drag of the selection started here (the row dragged is in it).
+    DragStart,
+    /// What is dragged from the other list was let go here: into the
+    /// folder row it was over (`..` for the folder above), or into the
+    /// list's own folder.
+    Dropped(Option<String>),
 }
 
 /// Column widths in points; Name takes the rest.
@@ -399,6 +405,8 @@ pub struct List<'a> {
     pub empty: &'a str,
     /// A `..` row at the top for the parent folder (not at the top).
     pub up_row: bool,
+    /// Something is dragged from elsewhere that this list can take.
+    pub drop_target: bool,
 }
 
 impl List<'_> {
@@ -419,7 +427,12 @@ impl List<'_> {
             rights,
             empty,
             up_row,
+            drop_target,
         } = self;
+        let pointer = ui.ctx().pointer_latest_pos();
+        let released = ui.input(|i| i.pointer.primary_released());
+        // The folder row a drop would go into.
+        let mut drop_row: Option<String> = None;
         let mut events = Vec::new();
         let shown: Vec<&str> = rows.iter().map(|&i| items[i].name.as_str()).collect();
         let visuals = ui.visuals().clone();
@@ -569,7 +582,12 @@ impl List<'_> {
                 for n in range {
                     if up_row && n == 0 {
                         let (r, resp) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
-                        if resp.hovered() {
+                        let over = drop_target
+                            && pointer.is_some_and(|p| r.contains(p) && ui.clip_rect().contains(p));
+                        if over {
+                            drop_row = Some("..".into());
+                            ui.painter().rect_filled(r, 0.0, visuals.selection.bg_fill);
+                        } else if resp.hovered() {
                             ui.painter()
                                 .rect_filled(r, 0.0, visuals.widgets.hovered.weak_bg_fill);
                         }
@@ -603,12 +621,27 @@ impl List<'_> {
                     }
                     let n = n - extra;
                     let item = &items[rows[n]];
-                    let (r, resp) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
+                    let (r, resp) =
+                        ui.allocate_exact_size(vec2(width, ROW), Sense::click_and_drag());
                     if focused && cursor.as_deref() == Some(item.name.as_str()) {
                         ui.scroll_to_rect(r, None);
                     }
+                    let over = drop_target
+                        && item.is_dir_like()
+                        && pointer.is_some_and(|p| r.contains(p) && ui.clip_rect().contains(p));
+                    if over {
+                        drop_row = Some(item.name.clone());
+                    }
                     let selected = selection.names.contains(&item.name);
-                    if selected {
+                    if over {
+                        ui.painter().rect_filled(r, 0.0, visuals.selection.bg_fill);
+                        ui.painter().rect_stroke(
+                            r.shrink(0.5),
+                            0.0,
+                            visuals.selection.stroke,
+                            StrokeKind::Inside,
+                        );
+                    } else if selected {
                         ui.painter().rect_filled(r, 0.0, visuals.selection.bg_fill);
                     } else if resp.hovered() {
                         ui.painter()
@@ -679,6 +712,13 @@ impl List<'_> {
                         selection.only(&item.name);
                         events.push(Event::Open(item.name.clone()));
                     }
+                    if resp.drag_started() {
+                        // Dragging a row outside the selection drags it alone.
+                        if !selected {
+                            selection.only(&item.name);
+                        }
+                        events.push(Event::DragStart);
+                    }
                     if resp.secondary_clicked() && !selected {
                         selection.only(&item.name);
                         events.push(Event::Focused);
@@ -687,6 +727,19 @@ impl List<'_> {
                 }
             });
         body.context_menu(|ui| menu(ui, None));
+        if drop_target && pointer.is_some_and(|p| outer.contains(p)) {
+            if drop_row.is_none() {
+                ui.painter().rect_stroke(
+                    outer.shrink(1.0),
+                    2.0,
+                    Stroke::new(2.0, visuals.selection.stroke.color),
+                    StrokeKind::Inside,
+                );
+            }
+            if released {
+                events.push(Event::Dropped(drop_row));
+            }
+        }
         events
     }
 }

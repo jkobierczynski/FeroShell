@@ -21,6 +21,10 @@ name = "feroshell-worker"
 path = "src/bin/worker.rs"
 
 [dependencies]
+# Files dragged out to the desktop (Windows, macOS); the window handle
+# for it comes through raw-window-handle, already in the tree via winit.
+feroshell-dragout.workspace = true
+raw-window-handle = "0.6"
 # Keyword highlighting patterns (already in the tree through alacritty_terminal).
 regex-automata = "0.4"
 fero-core.workspace = true
