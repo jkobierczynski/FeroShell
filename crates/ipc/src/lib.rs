@@ -123,6 +123,39 @@ pub struct Connect {
     /// The lines of `known_hosts` that concern this host (and every
     /// `@revoked` line); the rest of the file stays with the window.
     pub known_hosts: Vec<u8>,
+    /// After the login, propose `known_hosts` changes from the server's
+    /// list of its host keys ([`Message::HostKeysUpdate`]).
+    pub update_host_keys: bool,
+    /// Look unknown host keys up in DNS (SSHFP).
+    pub verify_dns: VerifyDns,
+}
+
+/// Whether to look host keys up in DNS (fero-core's `VerifyHostKeyDns`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerifyDns {
+    #[default]
+    No,
+    /// Look and show the result when asking.
+    Ask,
+    /// A DNSSEC-validated match is enough for an unknown key.
+    Yes,
+}
+
+/// What DNS says about an unknown host key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DnsVerdict {
+    /// Not looked up.
+    #[default]
+    NotChecked,
+    /// An SSHFP record holds the key's fingerprint; `validated`: the DNS
+    /// server says it checked the answer with DNSSEC.
+    Match { validated: bool },
+    /// SSHFP records for this kind of key name another key.
+    Mismatch { validated: bool },
+    /// No SSHFP record for this kind of key.
+    NotListed,
+    /// The lookup failed: why.
+    Failed(String),
 }
 
 /// A pseudo-terminal: size in characters and pixels.
@@ -229,6 +262,9 @@ pub struct Negotiated {
     pub cipher: String,
     /// `none` with an AEAD cipher.
     pub mac: String,
+    /// The host certificate the server proved itself with ("CA SHA256:…,
+    /// key ID …"); empty when it showed a plain key.
+    pub host_cert: String,
 }
 
 /// Why a connection ended.
@@ -326,6 +362,11 @@ pub enum Reply {
     Accept(bool),
     /// Keyboard-interactive answers; `None` when the user cancelled.
     Answers(Option<Vec<Secret>>),
+    /// A DNS server's answer to the SSHFP query with this id.
+    DnsAnswer {
+        id: u16,
+        answer: Vec<u8>,
+    },
 }
 
 /// One keyboard-interactive question.
@@ -432,6 +473,23 @@ pub enum Message {
         port: u16,
         algorithm: String,
         fingerprint: String,
+        /// The key, `type base64`.
+        key: String,
+        /// What DNS (SSHFP) says about it.
+        dns: DnsVerdict,
+    },
+    /// Ask a DNS server for `host`'s SSHFP records (the window sends the
+    /// query, the worker reads the answer): [`Reply::DnsAnswer`].
+    SshfpLookup {
+        req: u32,
+        host: String,
+    },
+    /// The server's own list of its host keys (after the login) would
+    /// change `known_hosts` for the host connected to: keys to add (proven:
+    /// the server signed with each) and keys to remove, as `type base64`.
+    HostKeysUpdate {
+        added: Vec<String>,
+        removed: Vec<String>,
     },
     /// The worker's `known_hosts` after adding a key the user accepted:
     /// what the window sent plus one line. The window checks that line
@@ -535,6 +593,8 @@ impl Message {
             M::Ready { .. }
             | M::OpenTransport { .. }
             | M::HostKeyUnknown { .. }
+            | M::SshfpLookup { .. }
+            | M::HostKeysUpdate { .. }
             | M::KnownHostsWrite { .. }
             | M::KbdPrompt { .. }
             | M::OpenAgent { .. }
@@ -924,6 +984,7 @@ fn w_reply(w: &mut W, reply: &Reply) {
             w.str(&n.host_key);
             w.str(&n.cipher);
             w.str(&n.mac);
+            w.str(&n.host_cert);
         }
         Reply::Auth(a) => {
             w.u8(3);
@@ -968,6 +1029,11 @@ fn w_reply(w: &mut W, reply: &Reply) {
             w.u8(11);
             w.opt(a.as_ref(), |w, v| w.list(v, |w, s| w.str(s.as_str())));
         }
+        Reply::DnsAnswer { id, answer } => {
+            w.u8(12);
+            w.u16(*id);
+            w.bytes(answer);
+        }
     }
 }
 
@@ -980,6 +1046,7 @@ fn r_reply(r: &mut R<'_>) -> Res<Reply> {
             host_key: r.str()?,
             cipher: r.str()?,
             mac: r.str()?,
+            host_cert: r.str()?,
         }),
         3 => Reply::Auth(match r.u8()? {
             0 => AuthResult::Success,
@@ -999,6 +1066,10 @@ fn r_reply(r: &mut R<'_>) -> Res<Reply> {
         8 => Reply::Count(r.u64()?),
         10 => Reply::Accept(r.bool()?),
         11 => Reply::Answers(r.opt(|r| r.list(R::secret))?),
+        12 => Reply::DnsAnswer {
+            id: r.u16()?,
+            answer: r.bytes_capped(64 * 1024)?,
+        },
         _ => return Err(DecodeError("bad reply kind")),
     })
 }
@@ -1122,6 +1193,12 @@ impl Message {
                 w.u32(c.keepalive_max);
                 w.u32(c.timeout_secs);
                 w.bytes(&c.known_hosts);
+                w.bool(c.update_host_keys);
+                w.u8(match c.verify_dns {
+                    VerifyDns::No => 0,
+                    VerifyDns::Ask => 1,
+                    VerifyDns::Yes => 2,
+                });
             }
             M::AuthNone { req } => {
                 w.u8(2);
@@ -1245,6 +1322,8 @@ impl Message {
                 port,
                 algorithm,
                 fingerprint,
+                key,
+                dns,
             } => {
                 w.u8(42);
                 w.u32(*req);
@@ -1252,6 +1331,33 @@ impl Message {
                 w.u16(*port);
                 w.str(algorithm);
                 w.str(fingerprint);
+                w.str(key);
+                match dns {
+                    DnsVerdict::NotChecked => w.u8(0),
+                    DnsVerdict::Match { validated } => {
+                        w.u8(1);
+                        w.bool(*validated);
+                    }
+                    DnsVerdict::Mismatch { validated } => {
+                        w.u8(2);
+                        w.bool(*validated);
+                    }
+                    DnsVerdict::NotListed => w.u8(3),
+                    DnsVerdict::Failed(why) => {
+                        w.u8(4);
+                        w.str(why);
+                    }
+                }
+            }
+            M::SshfpLookup { req, host } => {
+                w.u8(50);
+                w.u32(*req);
+                w.str(host);
+            }
+            M::HostKeysUpdate { added, removed } => {
+                w.u8(51);
+                w.list(added, |w, k| w.str(k));
+                w.list(removed, |w, k| w.str(k));
             }
             M::KnownHostsWrite { data } => {
                 w.u8(43);
@@ -1367,6 +1473,13 @@ impl Message {
                     keepalive_max: r.u32()?,
                     timeout_secs: r.u32()?,
                     known_hosts: r.bytes()?,
+                    update_host_keys: r.bool()?,
+                    verify_dns: match r.u8()? {
+                        0 => VerifyDns::No,
+                        1 => VerifyDns::Ask,
+                        2 => VerifyDns::Yes,
+                        _ => return Err(DecodeError("bad VerifyHostKeyDNS")),
+                    },
                 },
             },
             2 => M::AuthNone { req: r.u32()? },
@@ -1442,6 +1555,27 @@ impl Message {
                 port: r.u16()?,
                 algorithm: r.str()?,
                 fingerprint: r.str()?,
+                key: r.str()?,
+                dns: match r.u8()? {
+                    0 => DnsVerdict::NotChecked,
+                    1 => DnsVerdict::Match {
+                        validated: r.bool()?,
+                    },
+                    2 => DnsVerdict::Mismatch {
+                        validated: r.bool()?,
+                    },
+                    3 => DnsVerdict::NotListed,
+                    4 => DnsVerdict::Failed(r.str()?),
+                    _ => return Err(DecodeError("bad DNS verdict")),
+                },
+            },
+            50 => M::SshfpLookup {
+                req: r.u32()?,
+                host: r.str()?,
+            },
+            51 => M::HostKeysUpdate {
+                added: r.list(R::str)?,
+                removed: r.list(R::str)?,
             },
             43 => M::KnownHostsWrite { data: r.bytes()? },
             44 => M::KbdPrompt {

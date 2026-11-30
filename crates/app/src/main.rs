@@ -19,6 +19,7 @@ mod broadcast;
 mod cast;
 mod connections;
 mod dialogs;
+mod dns;
 mod escape;
 mod files;
 mod find;

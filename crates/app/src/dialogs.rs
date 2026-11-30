@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::forwards::{AddForward, exposure_warning};
 use crate::session::{Answer, Failure, Prompt, jump_note};
+use feroshell_ipc::DnsVerdict;
 
 const WARN: Color32 = Color32::from_rgb(0xe0, 0x60, 0x50);
 const DIALOG_WIDTH: f32 = 460.0;
@@ -89,7 +90,7 @@ pub fn prompt(
         ui.set_width(DIALOG_WIDTH);
         ui.weak(tab_title);
         match prompt {
-            Prompt::HostKey(k) => {
+            Prompt::HostKey(k, dns) => {
                 ui.heading("Unknown host key");
                 ui.add_space(4.0);
                 let target = if k.port == 22 {
@@ -104,6 +105,38 @@ pub fn prompt(
                 ui.add_space(4.0);
                 ui.label(&k.algorithm);
                 ui.add(egui::Label::new(RichText::new(&k.fingerprint).monospace().strong()).selectable(true));
+                ui.add_space(4.0);
+                match dns {
+                    DnsVerdict::NotChecked => {}
+                    DnsVerdict::Match { validated: true } => {
+                        ui.label("DNS lists this key (SSHFP records, validated with DNSSEC).");
+                    }
+                    DnsVerdict::Match { validated: false } => {
+                        ui.label(
+                            "DNS lists this key, but the answer was not validated with DNSSEC, \
+                             so it could have been forged.",
+                        );
+                    }
+                    DnsVerdict::Mismatch { validated } => {
+                        ui.colored_label(
+                            crate::ui_colours::on(ui, WARN),
+                            if *validated {
+                                "⚠ DNS lists a different key for this host (validated with \
+                                 DNSSEC). Someone may be impersonating it."
+                            } else {
+                                "⚠ DNS lists a different key for this host (not validated with \
+                                 DNSSEC). Someone may be impersonating it, or the records are out \
+                                 of date."
+                            },
+                        );
+                    }
+                    DnsVerdict::NotListed => {
+                        ui.weak("DNS has no SSHFP record for this kind of key.");
+                    }
+                    DnsVerdict::Failed(why) => {
+                        ui.weak(format!("The DNS lookup failed: {why}"));
+                    }
+                }
                 ui.add_space(4.0);
                 ui.weak("If you accept, the key is saved in known_hosts and checked on every connection.");
                 // No Enter shortcut: accepting must be a deliberate click.
@@ -275,7 +308,7 @@ pub fn prompt(
     });
     if answer.is_none() && modal.should_close() {
         answer = Some(match prompt {
-            Prompt::HostKey(_) => Answer::HostKey(false),
+            Prompt::HostKey(..) => Answer::HostKey(false),
             _ => Answer::Cancel,
         });
     }
@@ -724,6 +757,42 @@ impl Editor {
                          see and type into other windows of this display. Needs a local X server \
                          (DISPLAY) and X11Forwarding on the server.",
                     );
+                    ui.checkbox(
+                        &mut self.profile.update_host_keys,
+                        "Update known_hosts with the server's host keys",
+                    )
+                    .on_hover_text(
+                        "Like UpdateHostKeys: after the login the server lists its host keys. New \
+                         ones are saved once the server proves it holds them, and saved keys it \
+                         no longer has are removed. Only for hosts saved on lines of their own.",
+                    );
+                    ui.horizontal(|ui| {
+                        use fero_core::config::VerifyHostKeyDns as V;
+                        ui.label("Check new host keys in DNS (SSHFP)");
+                        egui::ComboBox::from_id_salt("verify_dns")
+                            .selected_text(match self.profile.verify_host_key_dns {
+                                V::Ask => "show",
+                                V::Yes => "trust if DNSSEC",
+                                _ => "no",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.profile.verify_host_key_dns, V::No, "no");
+                                ui.selectable_value(&mut self.profile.verify_host_key_dns, V::Ask, "show");
+                                ui.selectable_value(
+                                    &mut self.profile.verify_host_key_dns,
+                                    V::Yes,
+                                    "trust if DNSSEC",
+                                );
+                            })
+                            .response
+                            .on_hover_text(
+                                "Like VerifyHostKeyDNS. Show: what DNS says appears when you are \
+                                 asked about an unknown key. Trust if DNSSEC: a key DNS lists, in \
+                                 an answer your DNS server validated with DNSSEC, is accepted \
+                                 without asking. Only use that with a validating resolver you \
+                                 trust on a network path you trust.",
+                            );
+                    });
                     ui.checkbox(
                         &mut self.profile.forward_agent,
                         "Forward the SSH agent (asks before every signature)",

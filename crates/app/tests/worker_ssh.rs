@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use feroshell_ipc::mux::StreamEvent;
 use feroshell_ipc::mux::{Inbound, Mux};
-use feroshell_ipc::{AuthMethod, AuthResult, Connect, Message, Reply, Sandbox, Side};
+use feroshell_ipc::{AuthMethod, AuthResult, Connect, Message, Reply, Sandbox, Side, VerifyDns};
 use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -110,7 +110,7 @@ fn start_sshd(sshd: &Path, d: &Path) -> (Kill, u16, PathBuf) {
         std::fs::write(
             &config,
             format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\n\
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nHostKey {d}/host2\n\
                  AuthorizedKeysFile {d}/user.pub\nPidFile {d}/sshd.pid\nStrictModes no\n\
                  {pam}PubkeyAuthentication yes\nPasswordAuthentication no\n\
                  KbdInteractiveAuthentication no\nAllowTcpForwarding yes\nLogLevel VERBOSE\n\
@@ -164,7 +164,7 @@ async fn a_whole_connection_through_the_sandboxed_worker() {
     let d = Dir(std::env::temp_dir().join(format!("feroshell-worker-ssh-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&d.0);
     std::fs::create_dir_all(&d.0).unwrap();
-    for (name, kind) in [("host", "ed25519"), ("user", "ed25519")] {
+    for (name, kind) in [("host", "ed25519"), ("host2", "ecdsa"), ("user", "ed25519")] {
         run(Command::new(tool(&sshd, "ssh-keygen"))
             .args(["-q", "-t", kind, "-N", "", "-C", name, "-f"])
             .arg(d.0.join(name)));
@@ -220,6 +220,8 @@ async fn a_whole_connection_through_the_sandboxed_worker() {
         keepalive_max: 3,
         timeout_secs: 20,
         known_hosts: Vec::new(),
+        update_host_keys: true,
+        verify_dns: VerifyDns::No,
     };
     let m = mux.clone();
     let mut connected =
@@ -341,6 +343,22 @@ async fn agent_shell_tunnel(
         }
     };
     assert_eq!(auth, Reply::Auth(AuthResult::Success), "{}", log());
+
+    // After the login the server lists its host keys: the ECDSA one, which
+    // known_hosts lacks, is proposed (proven), and nothing is removed.
+    let update = loop {
+        match next(inbound).await.msg {
+            Message::HostKeysUpdate { added, removed } => break (added, removed),
+            Message::KnownHostsWrite { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(update.0.len(), 1, "{update:?}");
+    assert!(
+        update.0[0].starts_with("ecdsa-sha2-nistp256 "),
+        "{update:?}"
+    );
+    assert!(update.1.is_empty(), "{update:?}");
 
     // A command, its output and exit status.
     let mut shell = mux.open_stream();

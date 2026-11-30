@@ -749,7 +749,8 @@ Used: `Host`, `Match` (`all`, `host`, `originalhost`, `user`, `localuser`,
 `User`, `Port`, the first `IdentityFile` (otherwise the SSH agent),
 `ServerAliveInterval`, `ForwardAgent`, `ForwardX11`, `ProxyJump` (each jump host is looked up in the
 config too), `ProxyCommand` (see [Proxies](#proxies)), `LocalForward`, `RemoteForward`, `DynamicForward`,
-`GatewayPorts` and `ClearAllForwardings`. `Match exec` never matches, so
+`GatewayPorts`, `ClearAllForwardings`, `UpdateHostKeys` and
+`VerifyHostKeyDNS` (see [Host keys](#host-keys)). `Match exec` never matches, so
 reading the config runs nothing.
 
 Not supported yet: a `ProxyCommand` that needs a shell (such hosts are
@@ -758,7 +759,8 @@ keywords such as
 `RemoteCommand`, `CertificateFile` or
 `StrictHostKeyChecking`; hovering a host lists the ones it sets that
 FeroShell does not use. Host keys are always checked against
-`known_hosts`, and an unknown key is always asked about.
+`known_hosts`; see [Host keys](#host-keys) for when an unknown key is not
+asked about.
 
 ## Jump hosts
 
@@ -953,6 +955,44 @@ display, like `ssh -Y`. Off by default.
 - The sandboxed worker passes the X connections to the window unread.
 - As with the agent, the host's display belongs to the connection: a session
   with X11 never shares a connection with one without it.
+
+## Host keys
+
+Host keys are checked against `known_hosts` (shared with OpenSSH). A
+changed or `@revoked` key blocks the connection; an unknown one is asked
+about. Three things work as in OpenSSH:
+
+- **Host certificates.** For a host that an `@cert-authority` line in
+  `known_hosts` covers, for example
+  `@cert-authority *.example.org ssh-ed25519 AAAA…`, FeroShell asks the
+  server for a host certificate and accepts it without asking when it is
+  signed by that CA, is a host certificate, is valid now, names the host
+  exactly as you connect to it, and neither the CA nor the key is
+  `@revoked`. Anything wrong blocks the connection with the reason. The
+  status bar says *host certificate*, and a notice names the CA and key ID.
+  Hosts without such a line are never offered certificates. RSA CA keys
+  count only when the session allows RSA, and never with SHA-1.
+- **The server's list of its host keys** (`UpdateHostKeys`; session editor,
+  Advanced; on by default). After the login, OpenSSH servers list all their
+  host keys. Keys `known_hosts` lacks are saved once the server proves it
+  holds each, and keys it no longer has are removed. A notice says what
+  changed. Nothing changes when the host proved itself with a certificate,
+  when the list lacks the key it used, or when the host is saved on a line
+  together with other names or patterns (only lines of its own, hashed or
+  not, are rewritten). The rest of the file stays as it was.
+- **DNS** (`VerifyHostKeyDNS`; session editor, Advanced: *Check new host
+  keys in DNS*; off by default). For an unknown key, FeroShell looks up the
+  host's SSHFP records and says in the question whether DNS lists the key,
+  lists a different one (a warning), or has none, and whether your DNS
+  server validated the answer with DNSSEC. With *trust if DNSSEC*
+  (`VerifyHostKeyDNS yes`) a key listed in a validated answer is accepted
+  without asking, and a notice says so. Only use that with a validating
+  resolver you trust, over a network path you trust: FeroShell relies on
+  its word (the AD bit), as OpenSSH does. Only keys not yet known are looked
+  up; IP addresses are not. The servers are those of `/etc/resolv.conf`.
+  **Windows: not supported yet**; the question then says the lookup
+  failed. The worker reads the DNS answer in its sandbox; the window only
+  sends the query.
 
 ## Escape sequences
 
