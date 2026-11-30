@@ -747,7 +747,7 @@ saved session (its jump hosts become typed `user@host:port` hops).
 Used: `Host`, `Match` (`all`, `host`, `originalhost`, `user`, `localuser`,
 `tagged`, `canonical`, `final`), `Include`, `HostName` (with `%h`),
 `User`, `Port`, the first `IdentityFile` (otherwise the SSH agent),
-`ServerAliveInterval`, `ProxyJump` (each jump host is looked up in the
+`ServerAliveInterval`, `ForwardAgent`, `ForwardX11`, `ProxyJump` (each jump host is looked up in the
 config too), `ProxyCommand` (see [Proxies](#proxies)), `LocalForward`, `RemoteForward`, `DynamicForward`,
 `GatewayPorts` and `ClearAllForwardings`. `Match exec` never matches, so
 reading the config runs nothing.
@@ -920,6 +920,39 @@ another server or to sign a git commit. Off by default.
   connections, every terminal on it sees `SSH_AUTH_SOCK`. A session without
   forwarding therefore never shares a connection with one that forwards.
 - A host that asks for an agent no session offered is refused.
+
+## X11 forwarding
+
+*Forward X11* (session editor, Advanced; or `ForwardX11 yes` in
+`~/.ssh/config`) shows X programs started on the host as windows on your
+display, like `ssh -Y`. Off by default.
+
+- **This is OpenSSH's trusted forwarding.** X programs on the host can see
+  and type into every other window of your display, so only turn it on for
+  hosts you trust. There is no untrusted mode (`ssh -X`); `ForwardX11Trusted`
+  is not read.
+- **You need a local X server**, which FeroShell finds through `DISPLAY`:
+  - Linux: the desktop's X server, or Xwayland under Wayland;
+  - macOS: XQuartz;
+  - Windows: an X server such as VcXsrv or Xming, with `DISPLAY` set to a
+    TCP display (for example `localhost:0.0`; `:0` alone means a Unix socket
+    and does not work there) before starting FeroShell. The real cookie is
+    read only from the file `XAUTHORITY` names; without it FeroShell sends
+    none, which suits an X server started with access control off (VcXsrv's
+    *Disable access control*). Not tested on Windows yet.
+
+  Without `DISPLAY` the shell still starts, without X11, and a notice says why.
+- **The host needs** `X11Forwarding yes` in its `sshd_config` and `xauth`
+  installed. Then `echo $DISPLAY` there shows something like
+  `localhost:10.0`.
+- **Your cookie stays here.** The host gets a made-up cookie. FeroShell
+  checks that each X connection from the host carries it and puts the real
+  one (from `~/.Xauthority`, or `XAUTHORITY`) in its place before anything
+  reaches your display. A connection with another cookie is closed with a
+  notice. At most 64 X connections are open at once per connection.
+- The sandboxed worker passes the X connections to the window unread.
+- As with the agent, the host's display belongs to the connection: a session
+  with X11 never shares a connection with one without it.
 
 ## Escape sequences
 

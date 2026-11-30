@@ -42,7 +42,7 @@ fn hop(p: &Profile) -> String {
         other => format!("{other:?}"),
     };
     format!(
-        "{}@{}:{} auth={auth} rsa={} legacy={} keepalive={} agent={}",
+        "{}@{}:{} auth={auth} rsa={} legacy={} keepalive={} agent={} x11={}",
         p.user,
         p.host.to_ascii_lowercase(),
         p.port,
@@ -52,6 +52,8 @@ fn hop(p: &Profile) -> String {
         // sshd gives every shell of a connection the agent once one asked:
         // a terminal without forwarding must not share such a connection.
         p.forward_agent,
+        // The same goes for the X11 display.
+        p.forward_x11,
     )
 }
 

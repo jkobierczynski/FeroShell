@@ -58,6 +58,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "ti
 # Settings and saved sessions are TOML, so they can be edited by hand.
 toml = "0.9"
 zeroize = "1"
+# Already in the tree through fero-core: made-up X11 cookies.
+getrandom = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 # Starts each worker in its AppContainer, job and mitigations (phase 13d).

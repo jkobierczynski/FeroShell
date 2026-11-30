@@ -97,6 +97,8 @@ struct Worker {
     forwards: Mutex<HashMap<u32, oneshot::Sender<()>>>,
     /// The server's agent channels are passed to the window (once asked).
     agent_forwarding: std::sync::atomic::AtomicBool,
+    /// The server's X11 channels are passed to the window (once asked).
+    x11_forwarding: std::sync::atomic::AtomicBool,
 }
 
 /// Serve the window until it goes. Public for tests that run a worker in
@@ -179,12 +181,21 @@ async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
             command,
             pty,
             agent,
+            x11,
         } => {
             if let Some(stream) = stream {
                 if agent {
                     pass_agent_channels(w, mux).await;
                 }
-                open_shell(w, mux, req, chan, command, pty, agent, stream).await;
+                if x11.is_some() {
+                    pass_x11_channels(w, mux).await;
+                }
+                let options = fero_core::ssh::ChannelOptions::default()
+                    .with_agent(agent)
+                    .with_x11(
+                        x11.map(|x| fero_core::ssh::X11Request::mit_cookie(&x.cookie, x.screen)),
+                    );
+                open_shell(w, mux, req, chan, command, pty, &options, stream).await;
             }
         }
         Message::OpenTunnel {
@@ -626,6 +637,37 @@ async fn pass_agent_channels(w: &Arc<Worker>, mux: &Mux) {
     });
 }
 
+/// From now on, hand the server's X11 channels to the window, unread: the
+/// window checks the made-up cookie and puts the real one in its place.
+async fn pass_x11_channels(w: &Arc<Worker>, mux: &Mux) {
+    if w.x11_forwarding
+        .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut channels = match w.session.read().await.as_ref() {
+        Some(s) => s.accept_x11(),
+        None => return,
+    };
+    let mux = mux.clone();
+    tokio::spawn(async move {
+        while let Some(mut x) = channels.recv().await {
+            let stream = mux.open_stream();
+            let msg = Message::X11Channel {
+                chan: stream.id(),
+                originator: x.originator_address.clone(),
+            };
+            if mux.send(&msg).is_err() {
+                break;
+            }
+            tokio::spawn(async move {
+                let mut io = stream.into_io();
+                let _ = fero_core::forward::pump(&mut io, &mut x.stream).await;
+            });
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_shell(
     w: &Arc<Worker>,
@@ -634,7 +676,7 @@ async fn open_shell(
     chan: u32,
     command: Option<String>,
     pty: Option<Pty>,
-    agent: bool,
+    options: &fero_core::ssh::ChannelOptions,
     mut stream: MuxStream,
 ) {
     let pty = pty.map(|p| {
@@ -646,14 +688,15 @@ async fn open_shell(
     let g = w.session.read().await;
     let r = match g.as_ref() {
         None => Err(not_connected()),
-        Some(s) => match (&command, &pty) {
-            (Some(cmd), pty) => s.open_exec_with(cmd, pty.as_ref(), agent).await.wire(),
-            (None, Some(pty)) => s.open_shell_with(pty, agent).await.wire(),
-            (None, None) => s
-                .open_shell_with(&PtyRequest::new(80, 24), agent)
+        Some(s) => {
+            let pty = match (&command, pty) {
+                (None, None) => Some(PtyRequest::new(80, 24)),
+                (_, pty) => pty,
+            };
+            s.open_session(command.as_deref(), pty.as_ref(), options)
                 .await
-                .wire(),
-        },
+                .wire()
+        }
     };
     drop(g);
     let channel = match r {

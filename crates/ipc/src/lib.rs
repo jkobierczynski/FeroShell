@@ -89,6 +89,22 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// An `x11-req`'s authorisation: the made-up cookie the server gets
+/// (`MIT-MAGIC-COOKIE-1`) and the screen.
+#[derive(Clone, PartialEq, Eq)]
+pub struct X11Auth {
+    pub cookie: Vec<u8>,
+    pub screen: u32,
+}
+
+impl std::fmt::Debug for X11Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("X11Auth")
+            .field("screen", &self.screen)
+            .finish_non_exhaustive()
+    }
+}
+
 /// How to connect: fero-core's `ConnectOptions` in wire form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Connect {
@@ -355,6 +371,9 @@ pub enum Message {
         command: Option<String>,
         pty: Option<Pty>,
         agent: bool,
+        /// Ask for X11 forwarding with this made-up cookie and screen; the
+        /// server's X11 channels then come as [`Message::X11Channel`].
+        x11: Option<X11Auth>,
     },
     /// A TCP connection from the server to `host:port`, as stream `chan`.
     OpenTunnel {
@@ -436,6 +455,12 @@ pub enum Message {
     AgentChannel {
         chan: u32,
     },
+    /// An X program on the server connected to the forwarded display, as
+    /// stream `chan`; unread (its setup carries the made-up cookie).
+    X11Channel {
+        chan: u32,
+        originator: String,
+    },
     /// A connection to remote forward `fwd`, as stream `chan`.
     Incoming {
         chan: u32,
@@ -514,6 +539,7 @@ impl Message {
             | M::KbdPrompt { .. }
             | M::OpenAgent { .. }
             | M::AgentChannel { .. }
+            | M::X11Channel { .. }
             | M::Incoming { .. }
             | M::Ended { .. } => side == Side::Worker,
             M::Reply { .. }
@@ -1120,6 +1146,7 @@ impl Message {
                 command,
                 pty,
                 agent,
+                x11,
             } => {
                 w.u8(6);
                 w.u32(*req);
@@ -1127,6 +1154,10 @@ impl Message {
                 w.opt(command.as_ref(), |w, s| w.str(s));
                 w.opt(pty.as_ref(), w_pty);
                 w.bool(*agent);
+                w.opt(x11.as_ref(), |w, x| {
+                    w.bytes(&x.cookie);
+                    w.u32(x.screen);
+                });
             }
             M::OpenTunnel {
                 req,
@@ -1249,6 +1280,11 @@ impl Message {
                 w.u8(48);
                 w.u32(*chan);
             }
+            M::X11Channel { chan, originator } => {
+                w.u8(49);
+                w.u32(*chan);
+                w.str(originator);
+            }
             M::Incoming {
                 chan,
                 fwd,
@@ -1346,6 +1382,12 @@ impl Message {
                 command: r.opt(R::str)?,
                 pty: r.opt(r_pty)?,
                 agent: r.bool()?,
+                x11: r.opt(|r| {
+                    Ok(X11Auth {
+                        cookie: r.bytes()?,
+                        screen: r.u32()?,
+                    })
+                })?,
             },
             7 => M::OpenTunnel {
                 req: r.u32()?,
@@ -1415,6 +1457,10 @@ impl Message {
             },
             45 => M::OpenAgent { chan: r.u32()? },
             48 => M::AgentChannel { chan: r.u32()? },
+            49 => M::X11Channel {
+                chan: r.u32()?,
+                originator: r.str()?,
+            },
             46 => M::Incoming {
                 chan: r.u32()?,
                 fwd: r.u32()?,

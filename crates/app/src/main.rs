@@ -53,6 +53,7 @@ mod toolpane;
 mod ui_colours;
 mod view;
 mod workspace;
+mod x11;
 
 use std::sync::Arc;
 

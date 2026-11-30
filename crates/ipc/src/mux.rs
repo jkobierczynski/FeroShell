@@ -389,6 +389,7 @@ fn opened_stream(msg: &Message) -> Option<u32> {
         | Message::OpenTransport { chan, .. }
         | Message::OpenAgent { chan }
         | Message::AgentChannel { chan }
+        | Message::X11Channel { chan, .. }
         | Message::Incoming { chan, .. }
         | Message::Sftp {
             op: SftpOp::Upload { chan, .. } | SftpOp::Download { chan, .. },
@@ -692,6 +693,35 @@ async fn bridge(mut stream: MuxStream, io: DuplexStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every message that hands the other side a channel opens its stream
+    /// there: one that does not leaves the channel hanging (X11 once did).
+    #[tokio::test]
+    async fn channels_handed_to_the_window_come_with_their_stream() {
+        let (a, b) = tokio::io::duplex(4096);
+        let (c, d) = tokio::io::duplex(4096);
+        let (_window, mut win_in) = Mux::start(Side::Window, a, d);
+        let (worker, _work_in) = Mux::start(Side::Worker, c, b);
+        let make: [fn(u32) -> Message; 3] = [
+            |chan| Message::AgentChannel { chan },
+            |chan| Message::X11Channel {
+                chan,
+                originator: "127.0.0.1".into(),
+            },
+            |chan| Message::Incoming {
+                chan,
+                fwd: 1,
+                originator: "127.0.0.1".into(),
+                originator_port: 1,
+            },
+        ];
+        for m in make {
+            let s = worker.open_stream();
+            worker.send(&m(s.id())).unwrap();
+            let ib = win_in.recv().await.unwrap();
+            assert!(ib.stream.is_some(), "{:?} came without its stream", ib.msg);
+        }
+    }
 
     #[tokio::test]
     async fn requests_streams_and_credit() {
