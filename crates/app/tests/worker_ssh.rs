@@ -113,9 +113,13 @@ fn start_sshd(sshd: &Path, d: &Path) -> (Kill, u16, PathBuf) {
                 "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\n\
                  AuthorizedKeysFile {d}/user.pub\nPidFile {d}/sshd.pid\nStrictModes no\n\
                  {pam}PubkeyAuthentication yes\nPasswordAuthentication no\n\
-                 KbdInteractiveAuthentication no\nAllowTcpForwarding yes\nLogLevel VERBOSE\n",
+                 KbdInteractiveAuthentication no\nAllowTcpForwarding yes\nLogLevel VERBOSE\n\
+                 {x11}",
                 d = cfg_path(d),
                 pam = if cfg!(windows) { "" } else { "UsePAM no\n" },
+                x11 = xauth().map_or(String::new(), |x| {
+                    format!("X11Forwarding yes\nXAuthLocation {}\n", x.display())
+                }),
             ),
         )
         .unwrap();
@@ -259,6 +263,13 @@ async fn a_whole_connection_through_the_sandboxed_worker() {
 
     #[cfg(unix)]
     agent_shell_tunnel(&mux, &mut inbound, &sock, port, &log).await;
+
+    #[cfg(unix)]
+    if xauth().is_some() {
+        x11_channel(&mux, &mut inbound).await;
+    } else {
+        eprintln!("no xauth on this machine: the X11 step is skipped");
+    }
 
     mux.close();
     drop((mux, inbound));
@@ -431,4 +442,72 @@ async fn agent_shell_tunnel(
         text.contains("no identities") && text.contains("rc=1"),
         "{text}"
     );
+}
+
+/// `xauth`, which sshd needs for X11 forwarding.
+fn xauth() -> Option<PathBuf> {
+    ["/usr/bin/xauth", "/opt/X11/bin/xauth", "/usr/X11/bin/xauth"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+}
+
+/// X11 forwarding: the server gets our cookie for its DISPLAY, and an X
+/// client there reaches the window as an X11 channel with that cookie (the
+/// window would swap in the real one; here the test reads the setup).
+#[cfg(unix)]
+async fn x11_channel(mux: &Mux, inbound: &mut mpsc::UnboundedReceiver<Inbound>) {
+    use tokio::io::AsyncReadExt as _;
+    let cookie = [b'A'; 16];
+    let mut shell = mux.open_stream();
+    let chan = shell.id();
+    // A tiny X client in bash: connect to the display sshd made and send a
+    // connection setup with the cookie (little-endian, X11.0).
+    let command = r#"xauth list "$DISPLAY"; bash -c 'n=${DISPLAY#*:}; n=${n%.*}; exec 3<>/dev/tcp/127.0.0.1/$((6000+n)); printf "l\000\013\000\000\000\022\000\020\000\000\000MIT-MAGIC-COOKIE-1\000\000AAAAAAAAAAAAAAAA" >&3; sleep 2'; echo x11-done"#
+        .to_owned();
+    let m = mux.clone();
+    let mut open = tokio::spawn(async move {
+        m.request(|req| Message::OpenShell {
+            req,
+            chan,
+            command: Some(command),
+            pty: None,
+            agent: false,
+            x11: Some(feroshell_ipc::X11Auth {
+                cookie: cookie.to_vec(),
+                screen: 0,
+            }),
+        })
+        .await
+    });
+    let (mut opened, mut setup, mut out) = (false, None, Vec::new());
+    while !(opened && setup.is_some() && String::from_utf8_lossy(&out).contains("x11-done")) {
+        tokio::select! {
+            r = &mut open, if !opened => {
+                assert_eq!(r.unwrap().unwrap(), Reply::Done);
+                opened = true;
+            }
+            Inbound { msg, stream } = next(inbound) => {
+                let Message::X11Channel { .. } = msg else { panic!("unexpected {msg:?}") };
+                let mut io = stream.expect("the X11 channel's stream").into_io();
+                let mut buf = vec![0u8; 48];
+                tokio::time::timeout(WAIT, io.read_exact(&mut buf)).await.unwrap().unwrap();
+                setup = Some(buf);
+            }
+            ev = tokio::time::timeout(WAIT, shell.next()), if opened => {
+                match ev.unwrap() {
+                    Some(StreamEvent::Data(d) | StreamEvent::Ext(_, d)) => out.extend(d),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&out);
+    // The server's xauth holds our cookie for the display it made.
+    assert!(text.contains(&"41".repeat(16)), "{text}");
+    let setup = setup.expect("an X11 channel");
+    assert_eq!(&setup[..12], b"l\0\x0b\0\0\0\x12\0\x10\0\0\0");
+    assert_eq!(&setup[12..30], b"MIT-MAGIC-COOKIE-1");
+    assert_eq!(&setup[32..], &cookie);
 }
