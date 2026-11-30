@@ -760,6 +760,25 @@ impl Editor {
                         ui.label("Group");
                         ui.add(wide(&mut self.profile.group, "optional folder"));
                         ui.end_row();
+                        ui.label("Type");
+                        {
+                            use fero_core::config::Kind;
+                            egui::ComboBox::from_id_salt("profile-kind")
+                                .selected_text(kind_label(self.profile.kind))
+                                .show_ui(ui, |ui| {
+                                    for k in [Kind::Terminal, Kind::Sftp] {
+                                        ui.selectable_value(&mut self.profile.kind, k, kind_label(k));
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "SFTP file transfer only: logs in without asking for a shell, \
+                                     for accounts that can only move files (ForceCommand \
+                                     internal-sftp, chrooted upload users). File transfer opens \
+                                     on the host.",
+                                );
+                        }
+                        ui.end_row();
                         ui.label("Host");
                         ui.add(wide(&mut self.profile.host, "server.example.org"));
                         ui.end_row();
@@ -783,8 +802,11 @@ impl Editor {
                         "Reconnect automatically when the connection drops",
                     );
                     ui.weak("Not when the shell exits or the server ends the session. Drops are noticed through the keepalive.");
-                    ui.checkbox(&mut self.profile.log_session, "Log this session")
-                        .on_hover_text("Write the terminal's output to a file from the moment it connects (Settings › Logging says where and how)");
+                    let terminal = self.profile.kind == fero_core::config::Kind::Terminal;
+                    if terminal {
+                        ui.checkbox(&mut self.profile.log_session, "Log this session")
+                            .on_hover_text("Write the terminal's output to a file from the moment it connects (Settings › Logging says where and how)");
+                    }
                     ui.checkbox(
                         &mut self.profile.allow_rsa_sha2,
                         "Allow RSA keys (rsa-sha2-256/512)",
@@ -799,6 +821,7 @@ impl Editor {
                          modern ones; the status bar says when they are used. Never SHA-1, CBC \
                          or DSA.",
                     );
+                    if terminal {
                     ui.checkbox(
                         &mut self.profile.forward_x11,
                         "Forward X11 (X programs there show on this display)",
@@ -808,6 +831,7 @@ impl Editor {
                          see and type into other windows of this display. Needs a local X server \
                          (DISPLAY) and X11Forwarding on the server.",
                     );
+                    }
                     ui.checkbox(
                         &mut self.profile.update_host_keys,
                         "Update known_hosts with the server's host keys",
@@ -844,6 +868,7 @@ impl Editor {
                                  trust on a network path you trust.",
                             );
                     });
+                    if terminal {
                     ui.checkbox(
                         &mut self.profile.forward_agent,
                         "Forward the SSH agent (asks before every signature)",
@@ -862,6 +887,7 @@ impl Editor {
                         );
                     });
                     ui.weak("Attach to this tmux session (created if needed) on connect: its windows become tabs and its panes splits, and a reconnect reattaches. Needs tmux 3.0 or later on the server.");
+                    }
                     ui.separator();
                     self.jump_editor(ui, list);
                     ui.separator();
@@ -947,7 +973,7 @@ impl QuickConnect {
             ui.heading("Connect to");
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.destination)
-                    .hint_text(format!("{default_user}@host:port"))
+                    .hint_text(format!("{default_user}@host:port, or sftp://host/folder"))
                     .desired_width(f32::INFINITY),
             );
             if !self.focused {
@@ -964,17 +990,40 @@ impl QuickConnect {
             }
             let (ok, cancel) = buttons(ui, "Connect", !self.destination.trim().is_empty());
             if ok || (r.lost_focus() && enter_pressed(ui) && !self.destination.trim().is_empty()) {
-                let mut p = Profile::parse_destination(&self.destination, default_user);
-                p.auth = auth_from(self.auth_kind, &self.key_path);
-                p.name = p.destination();
-                match p.validate() {
-                    Ok(()) => {
+                let text = self.destination.trim();
+                // `sftp://user@host[:port][/folder]`: file transfer only,
+                // named after the address (File transfer opens its folder).
+                let sftp = text
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("sftp://"));
+                let parsed = if sftp {
+                    match crate::links::classify(text) {
+                        Ok(crate::links::Target::Sftp(d)) => {
+                            let mut p = Profile::parse_destination(&d.text(), default_user);
+                            p.kind = fero_core::config::Kind::Sftp;
+                            p.name = text.to_owned();
+                            Ok(p)
+                        }
+                        Ok(_) => Err("not an sftp:// address".to_owned()),
+                        Err(e) => Err(format!("not a valid sftp:// address: {e}")),
+                    }
+                } else {
+                    let mut p = Profile::parse_destination(text, default_user);
+                    p.name = p.destination();
+                    Ok(p)
+                };
+                let checked = parsed.and_then(|mut p| {
+                    p.auth = auth_from(self.auth_kind, &self.key_path);
+                    p.validate().map(|()| p).map_err(|e| e.to_string())
+                });
+                match checked {
+                    Ok(p) => {
                         result = Some(QuickResult::Connect {
                             profile: Box::new(p),
                             save: self.save,
                         });
                     }
-                    Err(e) => self.error = Some(e.to_string()),
+                    Err(e) => self.error = Some(e),
                 }
             } else if cancel {
                 result = Some(QuickResult::Cancel);
@@ -984,6 +1033,14 @@ impl QuickConnect {
             result = Some(QuickResult::Cancel);
         }
         result
+    }
+}
+
+/// The editor's name for a connection's type.
+fn kind_label(kind: fero_core::config::Kind) -> &'static str {
+    match kind {
+        fero_core::config::Kind::Sftp => "SFTP file transfer only",
+        _ => "SSH terminal",
     }
 }
 

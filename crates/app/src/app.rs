@@ -1186,8 +1186,22 @@ impl App {
                     self.toast(format!("Could not open the browser: {e}"));
                 }
             }
-            Ok(Target::Ssh(d) | Target::Sftp(d)) => {
-                let files = url.to_ascii_lowercase().starts_with("sftp:");
+            Ok(Target::Sftp(_)) => {
+                let profile =
+                    match sftp_profile(url, &self.profiles, &self.ssh_config, &self.default_user) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.toast(format!("Link not opened: {e}"));
+                            return;
+                        }
+                    };
+                if let Err(e) = profile.validate() {
+                    self.toast(format!("Link not opened: {e}"));
+                    return;
+                }
+                self.open_tab(ctx, profile);
+            }
+            Ok(Target::Ssh(d)) => {
                 // As `ssh user@host` would: through ~/.ssh/config.
                 let text = d.text();
                 let profile = match self.ssh_config.resolve(&text) {
@@ -1204,14 +1218,6 @@ impl App {
                     return;
                 }
                 self.open_tab(ctx, profile);
-                if files {
-                    if let (Some(path), Some(t)) =
-                        (crate::links::sftp_path(url), self.tabs.get(self.active))
-                    {
-                        self.files.open_at(t.id, path);
-                    }
-                    self.actions.push(Action::ShowFiles);
-                }
             }
         }
     }
@@ -1311,11 +1317,24 @@ impl App {
     }
 
     /// Open `profile` in a new tab, its shell in `start_dir` if given.
+    /// A file-transfer-only profile opens File transfer on its host, in
+    /// the folder of the `sftp://` address it was named after, if any.
     fn open_tab_in(&mut self, ctx: &egui::Context, profile: Profile, start_dir: Option<String>) {
+        let files_only = profile.kind == fero_core::config::Kind::Sftp;
+        let folder = files_only
+            .then(|| crate::links::sftp_path(&profile.name))
+            .flatten();
         let tab = self.new_terminal(ctx, profile, None, start_dir);
+        let id = tab.id;
         self.layouts.insert(tab.group, Layout::single(tab.id));
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        if files_only {
+            if let Some(f) = folder {
+                self.files.open_at(id, f);
+            }
+            self.actions.push(Action::ShowFiles);
+        }
     }
 
     /// Open `profile` next to the focused terminal of the active tab (a
@@ -1407,12 +1426,18 @@ impl App {
     fn status_shown(&mut self, ctx: &egui::Context) -> crate::stats::Shown {
         let want = self.tabs.get(self.active).and_then(|t| {
             (t.playback.is_none() && matches!(t.session.status(), Status::Connected(_)))
-                .then(|| ((t.id, t.generation), t.profile.host.clone()))
+                .then(|| ((t.id, t.generation), t.profile.host.clone(), t.profile.kind))
         });
-        let Some((key, host)) = want else {
+        let Some((key, host, kind)) = want else {
             self.status_feed = None;
             return crate::stats::Shown::NoServer;
         };
+        // An account for files only runs no commands (`internal-sftp`
+        // takes any for itself): nothing is sampled.
+        if kind == fero_core::config::Kind::Sftp {
+            self.status_feed = None;
+            return crate::stats::Shown::Unavailable { host };
+        }
         if self.status_feed.as_ref().is_none_or(|f| f.key != key)
             && let Some(t) = self.tabs.get(self.active)
         {
@@ -4862,7 +4887,7 @@ impl App {
                 }
                 Action::Reconnect(id) => {
                     self.connlog_track(Some((id, "Reconnected in FeroShell")));
-                    self.files.forget_tab(id);
+                    self.files.park_tab(id);
                     if let Some(i) = self.tab_index(id) {
                         let mut profile = self.tabs[i].profile.clone();
                         // A host from ~/.ssh/config: as the file says now.
@@ -5942,6 +5967,13 @@ pub fn resolve_destination(
     if let Some(p) = profiles.list.profiles.iter().find(|p| p.name == arg) {
         return p.clone();
     }
+    if arg
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("sftp://"))
+        && let Ok(p) = sftp_profile(arg, profiles, ssh_config, default_user)
+    {
+        return p;
+    }
     if let Some(h) = ssh_config.resolve(arg) {
         return h.profile;
     }
@@ -5949,6 +5981,30 @@ pub fn resolve_destination(
     p.name = p.destination();
     p.auth = AuthPreference::Agent;
     p
+}
+
+/// An `sftp://[user@]host[:port][/folder]` address as a file-transfer-only
+/// profile: the host found as `ssh user@host` would (a saved session of
+/// that name, `~/.ssh/config`), named after the address, so that the
+/// folder in it is where File transfer opens and Recent connections opens
+/// it the same way again.
+///
+/// # Errors
+/// Not an `sftp://` address, or a malformed one.
+pub fn sftp_profile(
+    url: &str,
+    profiles: &ProfileStore,
+    ssh_config: &SshConfig,
+    default_user: &str,
+) -> Result<Profile, String> {
+    let url = url.trim();
+    let crate::links::Target::Sftp(d) = crate::links::classify(url)? else {
+        return Err("not an sftp:// address".into());
+    };
+    let mut p = resolve_destination(&d.text(), profiles, ssh_config, default_user);
+    p.kind = fero_core::config::Kind::Sftp;
+    p.name = url.to_owned();
+    Ok(p)
 }
 
 /// Seconds between two desktop notifications for one tab: more are only
@@ -5963,4 +6019,59 @@ fn notify_allowed(last: &mut Option<Instant>) -> bool {
     }
     *last = Some(now);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use fero_core::config::Kind;
+    use fero_core::traits::MemoryStorage;
+
+    use super::*;
+
+    fn setup(ssh_config: &str) -> (ProfileStore, SshConfig) {
+        let dir = std::env::temp_dir().join(format!("feroshell-sftp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config");
+        std::fs::write(&path, ssh_config).unwrap();
+        let (store, _) = ProfileStore::load(Arc::new(MemoryStorage::new()));
+        let hosts = SshConfig::load(path, &dir, "me");
+        (store, hosts)
+    }
+
+    #[test]
+    fn an_sftp_address_is_a_file_transfer_only_profile_named_after_it() {
+        let (store, hosts) = setup("Host box\n    HostName 10.0.0.9\n    Port 2222\n    User up\n");
+        let p = sftp_profile("sftp://box/~/drop", &store, &hosts, "me").unwrap();
+        assert_eq!(p.kind, Kind::Sftp);
+        assert_eq!(p.name, "sftp://box/~/drop");
+        // As `ssh box` would: through ~/.ssh/config.
+        assert_eq!(
+            (p.host.as_str(), p.port, p.user.as_str()),
+            ("10.0.0.9", 2222, "up")
+        );
+        // The folder File transfer opens comes from the name.
+        assert_eq!(crate::links::sftp_path(&p.name).as_deref(), Some("drop"));
+
+        let p = sftp_profile("SFTP://ann@files.example.org:2200", &store, &hosts, "me").unwrap();
+        assert_eq!(
+            (p.host.as_str(), p.port, p.user.as_str()),
+            ("files.example.org", 2200, "ann")
+        );
+        assert_eq!(p.kind, Kind::Sftp);
+        assert_eq!(crate::links::sftp_path(&p.name), None);
+    }
+
+    #[test]
+    fn only_sftp_addresses_make_file_transfer_only_profiles() {
+        let (store, hosts) = setup("");
+        assert!(sftp_profile("ssh://box", &store, &hosts, "me").is_err());
+        assert!(sftp_profile("sftp://", &store, &hosts, "me").is_err());
+        // The command line takes both.
+        let p = resolve_destination("sftp://box/tmp", &store, &hosts, "me");
+        assert_eq!((p.kind, p.host.as_str()), (Kind::Sftp, "box"));
+        let p = resolve_destination("me@box", &store, &hosts, "me");
+        assert_eq!(p.kind, Kind::Terminal);
+    }
 }
