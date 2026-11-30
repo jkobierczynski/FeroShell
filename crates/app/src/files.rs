@@ -21,11 +21,12 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Color32, Rect, RichText, pos2, vec2};
 use fero_core::sftp::{EntryKind, join, parent};
 use tokio::io::AsyncSeekExt;
 use tokio::sync::oneshot;
 
+use crate::filelist::{Item, Kind, List, Selection};
 use crate::remote::{DirEntry, RemoteSftp as Sftp};
 use crate::session::{SessionHandle, SftpResult};
 
@@ -133,23 +134,20 @@ pub fn format_time(secs: u64) -> String {
     )
 }
 
-/// `drwxr-xr-x` from Unix mode bits.
+/// `secs` (since 1970) as local `YYYY-MM-DD HH:MM`.
 #[must_use]
-pub fn format_mode(mode: u32, kind: EntryKind) -> String {
-    let t = match kind {
-        EntryKind::Dir => 'd',
-        EntryKind::Symlink => 'l',
-        EntryKind::File => '-',
-        _ => '?',
-    };
-    let mut s = String::from(t);
-    for shift in [6, 3, 0] {
-        let bits = (mode >> shift) & 7;
-        s.push(if bits & 4 != 0 { 'r' } else { '-' });
-        s.push(if bits & 2 != 0 { 'w' } else { '-' });
-        s.push(if bits & 1 != 0 { 'x' } else { '-' });
-    }
-    s
+pub fn format_local_time(secs: u64) -> String {
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .map_or_else(
+            || format_time(secs),
+            |t| {
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d %H:%M")
+                    .to_string()
+            },
+        )
 }
 
 /// `name (1).ext`, `name (2).ext`… for the first free local name.
@@ -354,7 +352,11 @@ struct Browser {
     /// Uploads checked for name clashes: (local path, remote path, exists).
     upload_check: Option<Pending<Vec<(PathBuf, String, bool)>>>,
     error: Option<String>,
-    selected: Option<String>,
+    /// The listing as rows.
+    items: Vec<Item>,
+    sel: Selection,
+    /// Sync browsing: what to do when the listing under way arrives.
+    then: Option<Then>,
     new_folder: Option<String>,
     /// Local path typed into "Upload…".
     upload_path: Option<String>,
@@ -381,7 +383,9 @@ impl Browser {
             op: None,
             upload_check: None,
             error: None,
-            selected: None,
+            items: Vec::new(),
+            sel: Selection::default(),
+            then: None,
             new_folder: None,
             upload_path: None,
             rename: None,
@@ -401,12 +405,124 @@ impl Browser {
     }
 
     fn list(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context, path: String) {
+        self.then = None;
         let Some(sftp) = self.sftp() else { return };
         self.loading = Some(spawn(rt, ctx, async move {
             let abs = sftp.canonicalize(&path).await.map_err(|e| e.to_string())?;
             let entries = sftp.list(&abs).await.map_err(|e| e.to_string())?;
             Ok((abs, entries))
         }));
+    }
+
+    /// Open `path`, then (Sync browsing) the Local list's folder; if the
+    /// server's folder will not open, neither list moves.
+    fn list_then(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        path: String,
+        local: PathBuf,
+    ) {
+        let back = self.cwd.clone();
+        self.list(rt, ctx, path);
+        self.then = Some(Then { local, back });
+    }
+
+    /// The New folder, Upload by path and Rename boxes, when open.
+    fn inline_boxes(
+        &mut self,
+        ui: &mut egui::Ui,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+    ) {
+        if let Some(name) = &mut self.new_folder {
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.label("New folder on the server:");
+                let enter = inline_field(ui, "mkdir", name, "folder name", 140.0);
+                if ui.button("Create").clicked() || enter {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(false);
+                }
+            });
+            match done {
+                Some(true) if !name.trim().is_empty() && !name.contains('/') => {
+                    let path = join(&self.cwd, name.trim());
+                    self.new_folder = None;
+                    self.run_op(rt, ctx, move |s| {
+                        Box::pin(async move { s.mkdir(&path).await })
+                    });
+                }
+                Some(true) => {
+                    self.error = Some("a folder name must not be empty or contain /".into())
+                }
+                Some(false) => self.new_folder = None,
+                None => {}
+            }
+        }
+        if let Some(path) = &mut self.upload_path {
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.label("Upload:");
+                let enter = inline_field(ui, "upload", path, "local file path", 180.0);
+                if ui.button("Upload").clicked() || enter {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(false);
+                }
+            });
+            match done {
+                Some(true) => {
+                    let p = feroshell_platform::expand_home(path.trim());
+                    if p.is_file() {
+                        self.queued_uploads.push(p);
+                        self.upload_path = None;
+                    } else {
+                        self.error = Some(format!("{} is not a file", p.display()));
+                    }
+                }
+                Some(false) => self.upload_path = None,
+                None => {}
+            }
+        }
+        if let Some((old, new)) = &mut self.rename {
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.label("Rename on the server:");
+                let enter = inline_field(ui, "rename", new, "", 160.0);
+                if ui.button("Rename").clicked() || enter {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    done = Some(false);
+                }
+            });
+            match done {
+                Some(true) if !new.trim().is_empty() && !new.contains('/') => {
+                    let from = join(&self.cwd, old);
+                    let to = join(&self.cwd, new.trim());
+                    self.rename = None;
+                    self.run_op(rt, ctx, move |s| {
+                        Box::pin(async move { s.rename(&from, &to).await })
+                    });
+                }
+                Some(true) => self.error = Some("a name must not be empty or contain /".into()),
+                Some(false) => self.rename = None,
+                None => {}
+            }
+        }
+    }
+
+    /// The selected entries, in the listing's order.
+    fn selected(&self) -> Vec<DirEntry> {
+        self.entries
+            .iter()
+            .filter(|e| self.sel.names.contains(&e.name))
+            .cloned()
+            .collect()
     }
 
     fn run_op(
@@ -427,6 +543,82 @@ impl Browser {
     }
 }
 
+/// Sync browsing: once the server's folder is open, open this Local one
+/// too (or go back to `back` when it will not).
+struct Then {
+    local: PathBuf,
+    back: String,
+}
+
+/// A server entry as a list row.
+fn item_of(e: &DirEntry) -> Item {
+    Item {
+        name: e.name.clone(),
+        display: e.display_name.clone(),
+        kind: match e.kind {
+            EntryKind::Dir => Kind::Dir,
+            EntryKind::Symlink => Kind::Link,
+            _ => Kind::File,
+        },
+        // Where a server link leads is not known until opened: try.
+        target_dir: e.kind == EntryKind::Symlink,
+        size: e.size,
+        modified: e.modified,
+        mode: e.permissions.map(|p| p & 0o7777),
+    }
+}
+
+/// A list's title where it has no path bar.
+fn pane_heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(title);
+}
+
+/// The Local list: one for all tabs, in the download folder.
+#[derive(Default)]
+struct Local {
+    dir: PathBuf,
+    path_edit: String,
+    listing: crate::localfs::Listing,
+    sel: Selection,
+    error: Option<String>,
+    /// Opened at least once.
+    ready: bool,
+}
+
+/// Which list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Local,
+    Remote,
+}
+
+/// What the user asked for, done after drawing.
+enum Act {
+    Open(Side, String),
+    Send(Side),
+    Up(Side),
+    Refresh(Side),
+    Home(Side),
+    GoLocal(PathBuf),
+    GoRemote(String),
+    Bookmark(usize),
+    DeleteBookmark(usize),
+    Sort(Side, crate::filelist::Sort),
+    CopyPath(Side, String),
+    Rename(String),
+    Delete(String),
+    NewFolder,
+    UploadPath,
+    Escape,
+}
+
+/// A bookmark being named (new, or renamed when `index` is set).
+struct BookmarkEdit {
+    name: String,
+    only_host: bool,
+    index: Option<usize>,
+}
+
 /// What the files page wants from the app.
 #[derive(Debug, Default)]
 pub struct FilesOutput {
@@ -438,6 +630,16 @@ pub struct FilesOutput {
 #[derive(Default)]
 pub struct Files {
     browsers: HashMap<u64, Browser>,
+    local: Local,
+    /// The filter box over both lists.
+    filter: String,
+    /// The list that has the keyboard.
+    focus: Option<Side>,
+    /// What Sync browsing or a bookmark said, until the next action.
+    note: Option<String>,
+    bookmark_edit: Option<BookmarkEdit>,
+    /// Downloads started: read the Local list again when they finish.
+    local_refresh_pending: bool,
     /// Folders to open first, by tab (`sftp://` links), until its browser
     /// connects.
     starts: HashMap<u64, String>,
@@ -477,6 +679,37 @@ impl Files {
     /// following the shell there.
     pub fn open_at(&mut self, tab: u64, path: String) {
         self.starts.insert(tab, path);
+    }
+
+    /// A file list has the keyboard: keys must not go to the terminal.
+    #[must_use]
+    pub fn wants_keyboard(&self) -> bool {
+        self.focus.is_some()
+    }
+
+    /// Give the keyboard back to the terminal.
+    pub fn release_keyboard(&mut self) {
+        self.focus = None;
+    }
+
+    /// Open `dir` in the Local list; `remember`: it becomes the download
+    /// folder (FeroSSH's `DownloadFolder`).
+    fn local_open(
+        &mut self,
+        dir: PathBuf,
+        remember: Option<&mut crate::settings::Settings>,
+    ) -> Result<(), String> {
+        let listing = crate::localfs::list(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let l = &mut self.local;
+        l.path_edit = dir.display().to_string();
+        if let Some(s) = remember {
+            s.download_dir = l.path_edit.clone();
+        }
+        l.dir = dir;
+        l.listing = listing;
+        l.sel.clear();
+        l.error = None;
+        Ok(())
     }
 
     /// Number of running transfers.
@@ -618,6 +851,7 @@ impl Files {
         ctx: &egui::Context,
         tab: &ActiveTab<'_>,
         out: &mut FilesOutput,
+        remember: Option<&mut crate::settings::Settings>,
     ) {
         let starts = &mut self.starts;
         let b = self.browsers.entry(tab.id).or_insert_with(|| {
@@ -661,19 +895,37 @@ impl Files {
                 b.list(rt, ctx, cwd);
             }
         }
+        let mut sync_local = None;
         if let Some(r) = b.loading.as_ref().and_then(Pending::poll) {
             b.loading = None;
+            let then = b.then.take();
             match r {
                 Ok((cwd, entries)) => {
                     b.path_edit.clone_from(&cwd);
                     b.cwd = cwd;
+                    b.items = entries.iter().map(item_of).collect();
                     b.entries = entries;
                     b.error = None;
-                    b.selected = None;
+                    b.sel.clear();
+                    sync_local = then;
+                }
+                Err(e) if then.is_some() => {
+                    self.note = Some(format!(
+                        "Sync browsing: the server's folder will not open ({e}), so neither list moved."
+                    ));
                 }
                 Err(e) => b.error = Some(e),
             }
         }
+        if let Some(t) = sync_local
+            && let Err(e) = self.local_open(t.local, remember)
+        {
+            self.note = Some(format!("Sync browsing: {e}, so the Remote list went back."));
+            if let Some(b) = self.browsers.get_mut(&tab.id) {
+                b.list(rt, ctx, t.back);
+            }
+        }
+        let b = self.browsers.get_mut(&tab.id).expect("created above");
         if let Some(r) = b.op.as_ref().and_then(Pending::poll) {
             b.op = None;
             if let Err(e) = r {
@@ -750,6 +1002,9 @@ impl Files {
                 if t.direction == Direction::Upload && t.tab == tab.id {
                     refresh = true;
                 }
+                if t.direction == Direction::Download && t.state() == TState::Done {
+                    self.local_refresh_pending = true;
+                }
                 if let TState::Failed(e) = t.state() {
                     out.toasts.push(format!("{}: {e}", t.label));
                 }
@@ -759,41 +1014,515 @@ impl Files {
             let cwd = b.cwd.clone();
             b.list(rt, ctx, cwd);
         }
+        if self.local_refresh_pending && self.running() == 0 {
+            self.local_refresh_pending = false;
+            if let Ok(l) = crate::localfs::list(&self.local.dir) {
+                let names: Vec<String> = l.items.iter().map(|i| i.name.clone()).collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                self.local.sel.keep_only(&names);
+                self.local.listing = l;
+            }
+        }
     }
 
-    /// Draw the files page for the active tab (or a hint without one).
+    /// Draw File transfer for the active tab: the Local list over the
+    /// Remote one (or side by side), the arrow buttons between them, and
+    /// the queue under them.
     #[allow(clippy::too_many_lines)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         rt: &tokio::runtime::Handle,
         tab: Option<ActiveTab<'_>>,
-        download_dir: &Path,
+        settings: &mut crate::settings::Settings,
     ) -> FilesOutput {
         let mut out = FilesOutput::default();
         let ctx = ui.ctx().clone();
-        let Some(tab) = tab else {
-            ui.weak("Connect a session to browse its files.");
-            self.transfers_ui(ui, rt, &ctx, "", &mut out);
-            return out;
-        };
-        if !matches!(tab.session.status(), crate::session::Status::Connected(_)) {
-            ui.weak("This tab is not connected.");
-            self.forget_tab(tab.id);
-            self.transfers_ui(ui, rt, &ctx, tab.name, &mut out);
-            return out;
+        // A press anywhere outside the pane gives the keyboard back.
+        let pane = ui.max_rect();
+        if ui.input(|i| {
+            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !pane.contains(p))
+        }) {
+            self.focus = None;
         }
-        self.poll_browser(rt, &ctx, &tab, &mut out);
-        let mut start_download: Option<DirEntry> = None;
-        let b = self.browsers.get_mut(&tab.id).expect("created in poll");
+        if !self.local.ready {
+            self.local.ready = true;
+            let d = settings.download_dir();
+            if let Err(e) = self.local_open(d.clone(), None) {
+                self.local.dir = d;
+                self.local.path_edit = self.local.dir.display().to_string();
+                self.local.error = Some(e);
+            }
+        }
+        // The server side: its browser, when the tab is connected.
+        let connected = tab
+            .as_ref()
+            .is_some_and(|t| matches!(t.session.status(), crate::session::Status::Connected(_)));
+        if let Some(t) = &tab
+            && !connected
+        {
+            self.forget_tab(t.id);
+        }
+        if let Some(t) = tab.as_ref().filter(|_| connected) {
+            self.poll_browser(rt, &ctx, t, &mut out, Some(settings));
+        }
+        let host = tab.as_ref().map(|t| t.name.to_owned()).unwrap_or_default();
+        let mut acts: Vec<Act> = Vec::new();
+
+        // Title row: bookmarks, Sync, layout, Follow terminal.
+        ui.horizontal_wrapped(|ui| {
+            if !host.is_empty() {
+                ui.weak(&host);
+            }
+            let t = &mut settings.transfer;
+            ui.menu_button("★ Bookmarks", |ui| {
+                let mut shown = 0;
+                for (i, b) in t.bookmarks.iter().enumerate() {
+                    if !b.host.is_empty() && b.host != host {
+                        continue;
+                    }
+                    shown += 1;
+                    let mut tip = Vec::new();
+                    if !b.local.is_empty() {
+                        tip.push(format!("Local: {}", b.local));
+                    }
+                    if !b.remote.is_empty() {
+                        tip.push(format!("Remote: {}", b.remote));
+                    }
+                    if !b.host.is_empty() {
+                        tip.push(format!("Only for {}", b.host));
+                    }
+                    ui.menu_button(&b.name, |ui| {
+                        if ui.button("Open").clicked() {
+                            acts.push(Act::Bookmark(i));
+                            ui.close();
+                        }
+                        if ui.button("Rename…").clicked() {
+                            reset_inline_field(ui.ctx(), "bookmark");
+                            self.bookmark_edit = Some(BookmarkEdit {
+                                name: b.name.clone(),
+                                only_host: !b.host.is_empty(),
+                                index: Some(i),
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Delete").clicked() {
+                            self.bookmark_edit = None;
+                            acts.push(Act::DeleteBookmark(i));
+                            ui.close();
+                        }
+                    })
+                    .response
+                    .on_hover_text(tip.join("\n"));
+                }
+                if shown == 0 {
+                    ui.weak("No bookmarks yet.");
+                }
+                ui.separator();
+                if ui.button("Add bookmark here…").clicked() {
+                    reset_inline_field(ui.ctx(), "bookmark");
+                    self.bookmark_edit = Some(BookmarkEdit {
+                        name: String::new(),
+                        only_host: connected,
+                        index: None,
+                    });
+                    ui.close();
+                }
+            });
+            if ui
+                .selectable_label(t.sync, "⇆ Sync")
+                .on_hover_text(
+                    "Sync browsing: opening a folder in one list opens the folder of the same name in the other, and going up goes up in both",
+                )
+                .clicked()
+            {
+                t.sync = !t.sync;
+                self.note = None;
+            }
+            ui.menu_button("Layout", |ui| {
+                ui.radio_value(&mut t.stacked, true, "One above the other");
+                ui.radio_value(&mut t.stacked, false, "Side by side");
+                ui.checkbox(&mut t.swapped, "Remote first");
+                if ui.button("Share evenly").clicked() {
+                    t.share = 50.0;
+                    ui.close();
+                }
+            });
+            if let Some(b) = tab.as_ref().and_then(|t| self.browsers.get_mut(&t.id)) {
+                let shell_cwd = tab.as_ref().and_then(|t| t.cwd.clone());
+                let follow = ui
+                    .selectable_label(b.follow, "Follow terminal")
+                    .on_hover_text(if shell_cwd.is_some() {
+                        "Show the folder the shell is in after each cd"
+                    } else {
+                        "Needs a shell that reports its folder (OSC 7), see the guide"
+                    });
+                if follow.clicked() {
+                    b.follow = !b.follow;
+                    if b.follow {
+                        b.followed = None;
+                    }
+                }
+            }
+        });
+        // Filter, over both lists.
+        ui.horizontal(|ui| {
+            let f = ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Filter by name (both lists): part of a name, or *.log")
+                    .desired_width(ui.available_width() - 80.0),
+            );
+            if f.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.filter.clear();
+            }
+            if ui
+                .button("↻ Refresh")
+                .on_hover_text("Read both lists again (F5)")
+                .clicked()
+            {
+                acts.push(Act::Refresh(Side::Local));
+                acts.push(Act::Refresh(Side::Remote));
+            }
+        });
+        self.bookmark_box(ui, settings, &host, connected, tab.as_ref().map(|t| t.id));
+        if let Some(b) = tab.as_ref().and_then(|t| self.browsers.get_mut(&t.id)) {
+            b.inline_boxes(ui, rt, &ctx);
+        }
+
+        // The lists and the gap between them.
+        let t = settings.transfer.clone();
+        let queue_h = if self.transfers.is_empty() {
+            0.0
+        } else {
+            (ui.available_height() * 0.22).clamp(70.0, 200.0)
+        };
+        let note_h = 22.0;
+        let full = ui.available_rect_before_wrap();
+        let lists = Rect::from_min_max(
+            full.min,
+            pos2(
+                full.max.x,
+                (full.max.y - queue_h - note_h).max(full.min.y + 120.0),
+            ),
+        );
+        ui.allocate_rect(lists, egui::Sense::hover());
+        let gap = 30.0;
+        let share = (t.share / 100.0).clamp(0.15, 0.85);
+        let (a, g, b) = if t.stacked {
+            let h = (lists.height() - gap) * share;
+            (
+                Rect::from_min_size(lists.min, vec2(lists.width(), h)),
+                Rect::from_min_size(lists.min + vec2(0.0, h), vec2(lists.width(), gap)),
+                Rect::from_min_max(lists.min + vec2(0.0, h + gap), lists.max),
+            )
+        } else {
+            let w = (lists.width() - gap) * share;
+            (
+                Rect::from_min_size(lists.min, vec2(w, lists.height())),
+                Rect::from_min_size(lists.min + vec2(w, 0.0), vec2(gap, lists.height())),
+                Rect::from_min_max(lists.min + vec2(w + gap, 0.0), lists.max),
+            )
+        };
+        let (local_r, remote_r) = if t.swapped { (b, a) } else { (a, b) };
+        {
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(local_r));
+            self.local_pane(ui, &t, &mut acts);
+        }
+        {
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(remote_r));
+            match (&tab, connected) {
+                (None, _) => {
+                    pane_heading(ui, "Remote");
+                    ui.weak("Connect a session to see its files.");
+                }
+                (Some(_), false) => {
+                    pane_heading(ui, "Remote");
+                    ui.weak("This tab is not connected.");
+                }
+                (Some(tb), true) => self.remote_pane(ui, tb.id, &t, &mut acts),
+            }
+        }
+        // The gap: the arrow buttons, and a handle to share the room.
+        let drag = ui.interact(g, egui::Id::unique("files-gap"), egui::Sense::drag());
+        if drag.hovered() || drag.dragged() {
+            ctx.set_cursor_icon(if t.stacked {
+                egui::CursorIcon::ResizeVertical
+            } else {
+                egui::CursorIcon::ResizeHorizontal
+            });
+        }
+        if drag.dragged() {
+            let d = drag.drag_delta();
+            let (moved, room) = if t.stacked {
+                (d.y, lists.height() - gap)
+            } else {
+                (d.x, lists.width() - gap)
+            };
+            let s = &mut settings.transfer.share;
+            *s = (*s + moved / room.max(1.0) * 100.0).clamp(15.0, 85.0);
+        }
+        // Arrows point the way the files go.
+        let local_first = !t.swapped;
+        let (to_second, to_first) = if t.stacked {
+            ("↓", "↑")
+        } else {
+            ("→", "←")
+        };
+        let (up_arrow, down_arrow) = if local_first {
+            (to_second, to_first)
+        } else {
+            (to_first, to_second)
+        };
+        let buttons = if t.stacked {
+            Rect::from_center_size(g.center(), vec2(80.0, gap - 6.0))
+        } else {
+            Rect::from_center_size(g.center(), vec2(gap - 4.0, 64.0))
+        };
+        {
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(buttons));
+            let mut draw = |ui: &mut egui::Ui| {
+                if ui
+                    .add_enabled(connected, egui::Button::new(up_arrow))
+                    .on_hover_text("Upload the Local selection to the Remote folder (Ctrl+Enter)")
+                    .clicked()
+                {
+                    acts.push(Act::Send(Side::Local));
+                }
+                if ui
+                    .add_enabled(connected, egui::Button::new(down_arrow))
+                    .on_hover_text("Download the Remote selection to the Local folder (Ctrl+Enter)")
+                    .clicked()
+                {
+                    acts.push(Act::Send(Side::Remote));
+                }
+            };
+            if t.stacked {
+                ui.horizontal_centered(&mut draw);
+            } else {
+                ui.vertical_centered(&mut draw);
+            }
+        }
+        // The line under the lists.
+        ui.horizontal(|ui| {
+            let line = self
+                .note
+                .clone()
+                .or_else(|| self.local.error.clone().map(|e| format!("Local: {e}")))
+                .or_else(|| {
+                    tab.as_ref()
+                        .and_then(|t| self.browsers.get(&t.id))
+                        .and_then(|b| b.error.clone())
+                        .map(|e| format!("Remote: {e}"))
+                });
+            if let Some(line) = line {
+                ui.colored_label(crate::ui_colours::on(ui, WARN), line);
+            } else {
+                let picked = self.local.sel.names.len()
+                    + tab
+                        .as_ref()
+                        .and_then(|t| self.browsers.get(&t.id))
+                        .map_or(0, |b| b.sel.names.len());
+                ui.weak(if picked == 0 {
+                    "Enter or a double click opens a folder or sends a file across.".to_owned()
+                } else {
+                    format!(
+                        "{picked} selected. Ctrl+Enter or the arrows send the selection across."
+                    )
+                });
+            }
+        });
+
+        let tab_id = tab.as_ref().map(|t| t.id);
+        let name = tab.as_ref().map_or("", |t| t.name);
+        for act in acts {
+            self.act(act, rt, &ctx, tab_id, name, settings, &host, &mut out);
+        }
+        // Confirmations and transfers that wait for them.
+        if let Some(id) = tab_id {
+            self.confirmations(rt, &ctx, id, name);
+        }
+        ui.separator();
+        self.transfers_ui(ui, rt, &ctx, name, &mut out);
+        out
+    }
+
+    /// The name box for a new or renamed bookmark.
+    fn bookmark_box(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut crate::settings::Settings,
+        host: &str,
+        connected: bool,
+        tab: Option<u64>,
+    ) {
+        let Some(edit) = &mut self.bookmark_edit else {
+            return;
+        };
+        let mut done = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(if edit.index.is_some() {
+                "Rename bookmark:"
+            } else {
+                "Bookmark name:"
+            });
+            let enter = inline_field(ui, "bookmark", &mut edit.name, "name", 140.0);
+            if !host.is_empty() {
+                ui.checkbox(&mut edit.only_host, "Only for this host");
+            }
+            if ui.button("Save").clicked() || enter {
+                done = Some(true);
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                done = Some(false);
+            }
+        });
+        match done {
+            Some(true) if edit.name.trim().is_empty() => {
+                self.note = Some("A bookmark needs a name.".into());
+            }
+            Some(true) => {
+                let name = fero_core::sanitize::single_line(edit.name.trim());
+                let host = if edit.only_host {
+                    host.to_owned()
+                } else {
+                    String::new()
+                };
+                let bookmarks = &mut settings.transfer.bookmarks;
+                if let Some(i) = edit.index {
+                    if let Some(b) = bookmarks.get_mut(i) {
+                        b.name = name;
+                        b.host = host;
+                    }
+                } else {
+                    let remote = tab
+                        .filter(|_| connected)
+                        .and_then(|id| self.browsers.get(&id))
+                        .filter(|b| matches!(b.conn, Conn::Ready(_)))
+                        .map(|b| b.cwd.clone())
+                        .unwrap_or_default();
+                    bookmarks.push(crate::settings::Bookmark {
+                        name,
+                        local: self.local.dir.display().to_string(),
+                        remote,
+                        host,
+                    });
+                }
+                self.bookmark_edit = None;
+                self.note = None;
+            }
+            Some(false) => self.bookmark_edit = None,
+            None => {}
+        }
+    }
+
+    /// The Local list with its path bar.
+    fn local_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &crate::settings::Transfer,
+        acts: &mut Vec<Act>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label("Local");
+            if ui
+                .small_button("↑")
+                .on_hover_text("The folder above (Backspace)")
+                .clicked()
+            {
+                acts.push(Act::Up(Side::Local));
+            }
+            if ui
+                .small_button("⌂")
+                .on_hover_text("Your home folder")
+                .clicked()
+            {
+                acts.push(Act::Home(Side::Local));
+            }
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.local.path_edit)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let p = crate::localfs::typed(&self.local.dir, &self.local.path_edit);
+                acts.push(Act::GoLocal(p));
+            }
+        });
+        let rows = crate::filelist::view(&self.local.listing.items, &self.filter, t.local_sort);
+        let mut sort = t.local_sort;
+        let local_dir = self.local.dir.clone();
+        let mut menu = |ui: &mut egui::Ui, item: Option<&Item>| {
+            if let Some(item) = item {
+                let label = if item.is_dir_like() { "Open" } else { "Upload" };
+                if ui.button(label).clicked() {
+                    acts.push(Act::Open(Side::Local, item.name.clone()));
+                    ui.close();
+                }
+                if ui.button("Upload the selection").clicked() {
+                    acts.push(Act::Send(Side::Local));
+                    ui.close();
+                }
+                if ui.button("Copy path").clicked() {
+                    acts.push(Act::CopyPath(Side::Local, item.name.clone()));
+                    ui.close();
+                }
+                ui.separator();
+            }
+            if ui.button("Refresh (F5)").clicked() {
+                acts.push(Act::Refresh(Side::Local));
+                ui.close();
+            }
+            if ui.button("Home folder").clicked() {
+                acts.push(Act::Home(Side::Local));
+                ui.close();
+            }
+        };
+        let events = List {
+            id: egui::Id::unique("files-local"),
+            items: &self.local.listing.items,
+            rows: &rows,
+            sort: &mut sort,
+            selection: &mut self.local.sel,
+            focused: self.focus == Some(Side::Local),
+            rights: false,
+            empty: if self.filter.trim().is_empty() {
+                "This folder is empty."
+            } else {
+                "Nothing here matches the filter."
+            },
+            up_row: local_dir.parent().is_some(),
+        }
+        .show(ui, &mut menu);
+        if sort != t.local_sort {
+            acts.push(Act::Sort(Side::Local, sort));
+        }
+        self.list_events(Side::Local, events, acts);
+    }
+
+    /// The Remote list with its path bar (the tab is connected).
+    fn remote_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        tab: u64,
+        t: &crate::settings::Transfer,
+        acts: &mut Vec<Act>,
+    ) {
+        let filter = self.filter.clone();
+        let focused = self.focus == Some(Side::Remote);
+        let Some(b) = self.browsers.get_mut(&tab) else {
+            return;
+        };
         match &b.conn {
             Conn::None | Conn::Opening(_) => {
+                pane_heading(ui, "Remote");
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label("Opening SFTP…");
                 });
+                return;
             }
             Conn::Failed(e) => {
+                pane_heading(ui, "Remote");
                 ui.colored_label(
                     crate::ui_colours::on(ui, WARN),
                     format!("SFTP is not available: {e}"),
@@ -801,251 +1530,490 @@ impl Files {
                 if ui.button("Try again").clicked() {
                     b.conn = Conn::None;
                 }
+                return;
             }
-            Conn::Ready(_) => {
-                // Path bar.
-                ui.horizontal(|ui| {
-                    if ui
-                        .small_button("⬆")
-                        .on_hover_text("Parent folder")
-                        .clicked()
-                    {
-                        let p = parent(&b.cwd);
-                        b.list(rt, &ctx, p);
-                    }
-                    if ui.small_button("⌂").on_hover_text("Home folder").clicked() {
-                        b.list(rt, &ctx, ".".into());
-                    }
-                    if ui.small_button("⟳").on_hover_text("Refresh").clicked() {
-                        let p = b.cwd.clone();
-                        b.list(rt, &ctx, p);
-                    }
-                    if ui.small_button("+").on_hover_text("New folder").clicked() {
-                        reset_inline_field(&ctx, "mkdir");
-                        b.new_folder = Some(String::new());
-                    }
-                    if ui
-                        .small_button("Upload…")
-                        .on_hover_text("Upload a local file here (or drop files on the window)")
-                        .clicked()
-                    {
-                        reset_inline_field(&ctx, "upload");
-                        b.upload_path = Some(String::new());
-                    }
-                    let follow = ui
-                        .selectable_label(b.follow, "Follow")
-                        .on_hover_text(if tab.cwd.is_some() {
-                            "Follow the terminal: show the folder the shell is in after each cd"
-                        } else {
-                            "Follow the terminal: needs a shell that reports its folder (OSC 7), see the guide"
-                        });
-                    if follow.clicked() {
-                        b.follow = !b.follow;
-                        if b.follow {
-                            // Go to the shell's folder now.
-                            b.followed = None;
-                        }
-                    }
-                    if b.loading.is_some() || b.op.is_some() || b.upload_check.is_some() {
-                        ui.spinner();
-                    }
-                });
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut b.path_edit)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY),
-                );
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let p = b.path_edit.trim().to_owned();
-                    b.list(rt, &ctx, p);
+            Conn::Ready(_) => {}
+        }
+        ui.horizontal(|ui| {
+            ui.label("Remote");
+            if ui
+                .small_button("↑")
+                .on_hover_text("The folder above (Backspace)")
+                .clicked()
+            {
+                acts.push(Act::Up(Side::Remote));
+            }
+            if ui
+                .small_button("⌂")
+                .on_hover_text("Your home folder on the server")
+                .clicked()
+            {
+                acts.push(Act::Home(Side::Remote));
+            }
+            if b.loading.is_some() || b.op.is_some() || b.upload_check.is_some() {
+                ui.spinner();
+            }
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut b.path_edit)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                acts.push(Act::GoRemote(b.path_edit.trim().to_owned()));
+            }
+        });
+        let rows = crate::filelist::view(&b.items, &filter, t.remote_sort);
+        let mut sort = t.remote_sort;
+        let mut menu = |ui: &mut egui::Ui, item: Option<&Item>| {
+            if let Some(item) = item {
+                let label = if item.is_dir_like() {
+                    "Open"
+                } else {
+                    "Download"
+                };
+                if ui.button(label).clicked() {
+                    acts.push(Act::Open(Side::Remote, item.name.clone()));
+                    ui.close();
                 }
-                if let Some(e) = &b.error {
-                    ui.colored_label(crate::ui_colours::on(ui, WARN), e);
+                if ui.button("Download the selection").clicked() {
+                    acts.push(Act::Send(Side::Remote));
+                    ui.close();
                 }
-                if let Some(name) = &mut b.new_folder {
-                    let mut done = None;
-                    ui.horizontal(|ui| {
-                        let enter = inline_field(ui, "mkdir", name, "folder name", 140.0);
-                        if ui.button("Create").clicked() || enter {
-                            done = Some(true);
-                        }
-                        if ui.button("Cancel").clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                        {
-                            done = Some(false);
-                        }
-                    });
-                    match done {
-                        Some(true) if !name.trim().is_empty() && !name.contains('/') => {
-                            let path = join(&b.cwd, name.trim());
-                            b.new_folder = None;
-                            b.run_op(rt, &ctx, move |s| {
-                                Box::pin(async move { s.mkdir(&path).await })
-                            });
-                        }
-                        Some(true) => {
-                            b.error = Some("a folder name must not be empty or contain /".into())
-                        }
-                        Some(false) => b.new_folder = None,
-                        None => {}
-                    }
+                if ui.button("Rename… (F2)").clicked() {
+                    acts.push(Act::Rename(item.name.clone()));
+                    ui.close();
                 }
-                if let Some(path) = &mut b.upload_path {
-                    let mut done = None;
-                    ui.horizontal(|ui| {
-                        let enter = inline_field(ui, "upload", path, "local file path", 150.0);
-                        if ui.button("Upload").clicked() || enter {
-                            done = Some(true);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            done = Some(false);
-                        }
-                    });
-                    match done {
-                        Some(true) => {
-                            let p = feroshell_platform::expand_home(path.trim());
-                            if p.is_file() {
-                                b.queued_uploads.push(p);
-                                b.upload_path = None;
-                            } else {
-                                b.error = Some(format!("{} is not a file", p.display()));
-                            }
-                        }
-                        Some(false) => b.upload_path = None,
-                        None => {}
-                    }
+                if ui.button("Copy path").clicked() {
+                    acts.push(Act::CopyPath(Side::Remote, item.name.clone()));
+                    ui.close();
                 }
-                if let Some((old, new)) = &mut b.rename {
-                    let mut done = None;
-                    ui.horizontal(|ui| {
-                        let enter = inline_field(ui, "rename", new, "", 140.0);
-                        if ui.button("Rename").clicked() || enter {
-                            done = Some(true);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            done = Some(false);
-                        }
-                    });
-                    match done {
-                        Some(true) if !new.trim().is_empty() && !new.contains('/') => {
-                            let from = join(&b.cwd, old);
-                            let to = join(&b.cwd, new.trim());
-                            b.rename = None;
-                            b.run_op(rt, &ctx, move |s| {
-                                Box::pin(async move { s.rename(&from, &to).await })
-                            });
-                        }
-                        Some(true) => {
-                            b.error = Some("a name must not be empty or contain /".into())
-                        }
-                        Some(false) => b.rename = None,
-                        None => {}
-                    }
+                if ui.button("Delete… (Del)").clicked() {
+                    acts.push(Act::Delete(item.name.clone()));
+                    ui.close();
                 }
                 ui.separator();
-                // Listing.
-                let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
-                let list_h = (ui.available_height() * 0.62).max(120.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("files", tab.id))
-                    .max_height(list_h)
-                    .auto_shrink([false, false])
-                    .show_rows(ui, row_h, b.entries.len() + 1, |ui, range| {
-                        for i in range {
-                            if i == 0 {
-                                if ui
-                                    .selectable_label(false, "../")
-                                    .on_hover_text("Parent folder")
-                                    .double_clicked()
-                                {
-                                    let p = parent(&b.cwd);
-                                    b.list(rt, &ctx, p);
-                                }
-                                continue;
-                            }
-                            let e = b.entries[i - 1].clone();
-                            // `ls -F` markers: they render in every font,
-                            // unlike emoji.
-                            let marker = match e.kind {
-                                EntryKind::Dir => "/",
-                                EntryKind::Symlink => "@",
-                                _ => "",
-                            };
-                            let selected = b.selected.as_deref() == Some(e.name.as_str());
-                            let size = if e.is_dir() {
-                                String::new()
-                            } else {
-                                e.size.map(human_size).unwrap_or_default()
-                            };
-                            let r = ui
-                                .horizontal(|ui| {
-                                    let r = ui.selectable_label(
-                                        selected,
-                                        format!("{}{marker}", e.display_name),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.weak(RichText::new(size).small());
-                                        },
-                                    );
-                                    r
-                                })
-                                .inner;
-                            let mut tip = e.display_name.clone();
-                            if let Some(m) = e.modified {
-                                tip.push_str(&format!("\nmodified {} UTC", format_time(m)));
-                            }
-                            if let Some(p) = e.permissions {
-                                tip.push_str(&format!("\n{}", format_mode(p, e.kind)));
-                            }
-                            let r = r.on_hover_text(tip);
-                            if r.clicked() {
-                                b.selected = Some(e.name.clone());
-                            }
-                            if r.double_clicked() {
-                                if matches!(e.kind, EntryKind::Dir | EntryKind::Symlink) {
-                                    let p = join(&b.cwd, &e.name);
-                                    b.list(rt, &ctx, p);
-                                } else {
-                                    start_download = Some(e.clone());
-                                }
-                            }
-                            r.context_menu(|ui| {
-                                if e.is_dir() {
-                                    if ui.button("Open").clicked() {
-                                        let p = join(&b.cwd, &e.name);
-                                        b.list(rt, &ctx, p);
-                                        ui.close();
-                                    }
-                                } else if ui.button("Download").clicked() {
-                                    start_download = Some(e.clone());
-                                    ui.close();
-                                }
-                                if ui.button("Rename…").clicked() {
-                                    reset_inline_field(ui.ctx(), "rename");
-                                    b.rename = Some((e.name.clone(), e.name.clone()));
-                                    ui.close();
-                                }
-                                if ui.button("Copy path").clicked() {
-                                    ui.ctx().copy_text(join(&b.cwd, &e.name));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Delete…").clicked() {
-                                    b.confirm = Some(Confirm::Delete(e.clone()));
-                                    ui.close();
-                                }
-                            });
-                        }
-                    });
-                ui.weak(RichText::new(format!(
-                    "Double-click a file to download it to {}. Drop files on the window to upload here.",
-                    download_dir.display()
-                )).small());
+            }
+            if ui.button("New folder…").clicked() {
+                acts.push(Act::NewFolder);
+                ui.close();
+            }
+            if ui.button("Upload a file by path…").clicked() {
+                acts.push(Act::UploadPath);
+                ui.close();
+            }
+            if ui.button("Refresh (F5)").clicked() {
+                acts.push(Act::Refresh(Side::Remote));
+                ui.close();
+            }
+            if ui.button("Home folder").clicked() {
+                acts.push(Act::Home(Side::Remote));
+                ui.close();
+            }
+        };
+        let events = List {
+            id: egui::Id::unique("files-remote"),
+            items: &b.items,
+            rows: &rows,
+            sort: &mut sort,
+            selection: &mut b.sel,
+            focused,
+            rights: true,
+            empty: if filter.trim().is_empty() {
+                "This folder is empty."
+            } else {
+                "Nothing here matches the filter."
+            },
+            up_row: b.cwd != "/",
+        }
+        .show(ui, &mut menu);
+        if sort != t.remote_sort {
+            acts.push(Act::Sort(Side::Remote, sort));
+        }
+        self.list_events(Side::Remote, events, acts);
+    }
+
+    /// A list's events as acts.
+    fn list_events(
+        &mut self,
+        side: Side,
+        events: Vec<crate::filelist::Event>,
+        acts: &mut Vec<Act>,
+    ) {
+        use crate::filelist::Event;
+        for e in events {
+            match e {
+                Event::Focused => {
+                    self.focus = Some(side);
+                    self.note = None;
+                }
+                Event::Open(n) => acts.push(Act::Open(side, n)),
+                Event::Send => acts.push(Act::Send(side)),
+                Event::Up => acts.push(Act::Up(side)),
+                Event::Refresh => acts.push(Act::Refresh(side)),
+                Event::Escape => acts.push(Act::Escape),
+                Event::Delete if side == Side::Remote => {
+                    if let Some(n) = self.cursor_name(side) {
+                        acts.push(Act::Delete(n));
+                    }
+                }
+                Event::Rename if side == Side::Remote => {
+                    if let Some(n) = self.cursor_name(side) {
+                        acts.push(Act::Rename(n));
+                    }
+                }
+                Event::Delete | Event::Rename => {
+                    self.note = Some(
+                        "Deleting and renaming local files: use your file manager for now.".into(),
+                    );
+                }
             }
         }
-        // Confirmations.
+    }
+
+    /// The selected row the keyboard is on, else the only one selected.
+    fn cursor_name(&self, side: Side) -> Option<String> {
+        let sel = match side {
+            Side::Local => &self.local.sel,
+            Side::Remote => {
+                &self
+                    .browsers
+                    .values()
+                    .find(|b| !b.sel.names.is_empty())?
+                    .sel
+            }
+        };
+        sel.cursor()
+            .filter(|c| sel.names.contains(*c))
+            .map(str::to_owned)
+            .or_else(|| {
+                (sel.names.len() == 1)
+                    .then(|| sel.names.iter().next().cloned())
+                    .flatten()
+            })
+    }
+
+    /// Do what was asked.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn act(
+        &mut self,
+        act: Act,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        tab: Option<u64>,
+        tab_name: &str,
+        settings: &mut crate::settings::Settings,
+        host: &str,
+        out: &mut FilesOutput,
+    ) {
+        let sync = settings.transfer.sync;
+        if !matches!(act, Act::Sort(..) | Act::Escape) {
+            self.note = None;
+        }
+        let remote_ready = tab
+            .and_then(|id| self.browsers.get(&id))
+            .is_some_and(|b| matches!(b.conn, Conn::Ready(_)));
+        match act {
+            Act::Sort(Side::Local, s) => settings.transfer.local_sort = s,
+            Act::Sort(Side::Remote, s) => settings.transfer.remote_sort = s,
+            Act::Escape => {
+                if self.filter.is_empty() {
+                    self.focus = None;
+                } else {
+                    self.filter.clear();
+                }
+            }
+            Act::Open(Side::Local, name) => {
+                let Some(item) = self
+                    .local
+                    .listing
+                    .items
+                    .iter()
+                    .find(|i| i.name == name)
+                    .cloned()
+                else {
+                    return;
+                };
+                let path = self.local.listing.path(&self.local.dir, &name);
+                if !item.is_dir_like() {
+                    if let Some(id) = tab.filter(|_| remote_ready) {
+                        self.upload_paths(id, vec![path]);
+                    } else {
+                        self.note = Some("Connect a session to upload to it.".into());
+                    }
+                } else if sync && remote_ready {
+                    let id = tab.expect("remote is ready");
+                    let b = self.browsers.get_mut(&id).expect("ready");
+                    if b.items.iter().any(|i| i.name == name && i.is_dir_like()) {
+                        let r = join(&b.cwd, &name);
+                        b.list_then(rt, ctx, r, path);
+                    } else {
+                        self.note = Some(format!(
+                            "Sync browsing: the server has no folder \u{201c}{}\u{201d} here, so neither list moved.",
+                            item.display
+                        ));
+                    }
+                } else if let Err(e) = self.local_open(path, Some(settings)) {
+                    self.local.error = Some(e);
+                }
+            }
+            Act::Open(Side::Remote, name) => {
+                let Some(id) = tab else { return };
+                let local_dir = self.local.dir.clone();
+                let local_match = self
+                    .local
+                    .listing
+                    .items
+                    .iter()
+                    .find(|i| i.name == name && i.is_dir_like())
+                    .map(|i| self.local.listing.path(&local_dir, &i.name));
+                let Some(b) = self.browsers.get_mut(&id) else {
+                    return;
+                };
+                let Some(item) = b.items.iter().find(|i| i.name == name).cloned() else {
+                    return;
+                };
+                let path = join(&b.cwd, &name);
+                if !item.is_dir_like() {
+                    let entries: Vec<DirEntry> = b
+                        .entries
+                        .iter()
+                        .filter(|e| e.name == name)
+                        .cloned()
+                        .collect();
+                    self.download(rt, ctx, id, tab_name, &entries, out);
+                } else if sync {
+                    match local_match {
+                        Some(local) => b.list_then(rt, ctx, path, local),
+                        None => {
+                            self.note = Some(format!(
+                                "Sync browsing: the Local folder has no folder \u{201c}{}\u{201d}, so neither list moved.",
+                                item.display
+                            ));
+                        }
+                    }
+                } else {
+                    b.list(rt, ctx, path);
+                }
+            }
+            Act::Send(Side::Local) => {
+                let Some(id) = tab.filter(|_| remote_ready) else {
+                    self.note = Some("Connect a session to upload to it.".into());
+                    return;
+                };
+                let mut paths = Vec::new();
+                for item in &self.local.listing.items {
+                    if !self.local.sel.names.contains(&item.name) {
+                        continue;
+                    }
+                    if item.is_dir_like() {
+                        out.toasts.push(format!(
+                            "{}: sending whole folders is not supported yet",
+                            item.display
+                        ));
+                    } else {
+                        paths.push(self.local.listing.path(&self.local.dir, &item.name));
+                    }
+                }
+                if paths.is_empty() {
+                    self.note = Some("Select files in the Local list to upload them.".into());
+                } else {
+                    self.upload_paths(id, paths);
+                }
+            }
+            Act::Send(Side::Remote) => {
+                let Some(id) = tab.filter(|_| remote_ready) else {
+                    return;
+                };
+                let entries = self
+                    .browsers
+                    .get(&id)
+                    .map(Browser::selected)
+                    .unwrap_or_default();
+                if entries.is_empty() {
+                    self.note = Some("Select files in the Remote list to download them.".into());
+                } else {
+                    self.download(rt, ctx, id, tab_name, &entries, out);
+                }
+            }
+            Act::Up(Side::Local) => {
+                let up = crate::localfs::parent(&self.local.dir);
+                if sync && remote_ready {
+                    let b = self.browsers.get_mut(&tab.expect("ready")).expect("ready");
+                    let r = parent(&b.cwd);
+                    b.list_then(rt, ctx, r, up);
+                } else if let Err(e) = self.local_open(up, Some(settings)) {
+                    self.local.error = Some(e);
+                }
+            }
+            Act::Up(Side::Remote) => {
+                let up = crate::localfs::parent(&self.local.dir);
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    let r = parent(&b.cwd);
+                    if sync {
+                        b.list_then(rt, ctx, r, up);
+                    } else {
+                        b.list(rt, ctx, r);
+                    }
+                }
+            }
+            Act::Refresh(Side::Local) => {
+                if let Err(e) = self.local_open(self.local.dir.clone(), None) {
+                    self.local.error = Some(e);
+                }
+            }
+            Act::Refresh(Side::Remote) => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    let p = b.cwd.clone();
+                    b.list(rt, ctx, p);
+                }
+            }
+            Act::Home(Side::Local) => {
+                if let Some(h) = feroshell_platform::home_dir()
+                    && let Err(e) = self.local_open(h, Some(settings))
+                {
+                    self.local.error = Some(e);
+                }
+            }
+            Act::Home(Side::Remote) => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    b.list(rt, ctx, ".".into());
+                }
+            }
+            Act::GoLocal(p) => {
+                if let Err(e) = self.local_open(p, Some(settings)) {
+                    self.local.error = Some(e);
+                }
+            }
+            Act::GoRemote(p) => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    b.list(rt, ctx, p);
+                }
+            }
+            Act::Bookmark(i) => {
+                let Some(bm) = settings.transfer.bookmarks.get(i).cloned() else {
+                    return;
+                };
+                if !bm.local.is_empty()
+                    && let Err(e) =
+                        self.local_open(feroshell_platform::expand_home(&bm.local), Some(settings))
+                {
+                    self.local.error = Some(e);
+                }
+                if !bm.remote.is_empty() {
+                    match tab
+                        .and_then(|id| self.browsers.get_mut(&id))
+                        .filter(|_| remote_ready)
+                    {
+                        Some(b) => {
+                            b.follow = false;
+                            b.list(rt, ctx, bm.remote.clone());
+                        }
+                        None => {
+                            self.note = Some(format!(
+                                "Connect {} to open the bookmark's Remote folder.",
+                                if bm.host.is_empty() {
+                                    "a session"
+                                } else {
+                                    bm.host.as_str()
+                                }
+                            ));
+                        }
+                    }
+                }
+                let _ = host;
+            }
+            Act::DeleteBookmark(i) => {
+                if i < settings.transfer.bookmarks.len() {
+                    settings.transfer.bookmarks.remove(i);
+                }
+            }
+            Act::CopyPath(Side::Local, name) => {
+                let p = self.local.listing.path(&self.local.dir, &name);
+                ctx.copy_text(p.display().to_string());
+            }
+            Act::CopyPath(Side::Remote, name) => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get(&id)) {
+                    ctx.copy_text(join(&b.cwd, &name));
+                }
+            }
+            Act::Rename(name) => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    reset_inline_field(ctx, "rename");
+                    b.rename = Some((name.clone(), name));
+                }
+            }
+            Act::Delete(name) => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id))
+                    && let Some(e) = b.entries.iter().find(|e| e.name == name).cloned()
+                {
+                    b.confirm = Some(Confirm::Delete(e));
+                }
+            }
+            Act::NewFolder => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    reset_inline_field(ctx, "mkdir");
+                    b.new_folder = Some(String::new());
+                }
+            }
+            Act::UploadPath => {
+                if let Some(b) = tab.and_then(|id| self.browsers.get_mut(&id)) {
+                    reset_inline_field(ctx, "upload");
+                    b.upload_path = Some(String::new());
+                }
+            }
+        }
+    }
+
+    /// Download server entries (files) to the Local list's folder.
+    fn download(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        tab: u64,
+        tab_name: &str,
+        entries: &[DirEntry],
+        out: &mut FilesOutput,
+    ) {
+        let Some(b) = self.browsers.get(&tab) else {
+            return;
+        };
+        let (Some(sftp), cwd) = (b.sftp(), b.cwd.clone()) else {
+            return;
+        };
+        let dir = self.local.dir.clone();
+        let mut started = 0;
+        for e in entries {
+            if e.is_dir() {
+                out.toasts.push(format!(
+                    "{}: sending whole folders is not supported yet",
+                    e.display_name
+                ));
+                continue;
+            }
+            match download_job(&cwd, e, &dir) {
+                Ok(job) => {
+                    self.start(rt, ctx, sftp.clone(), (tab, tab_name), job);
+                    started += 1;
+                }
+                Err(msg) => out.toasts.push(msg),
+            }
+        }
+        if started > 0 {
+            self.local_refresh_pending = true;
+        }
+    }
+
+    /// Delete and Replace questions, and what follows a yes.
+    fn confirmations(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        tab: u64,
+        name: &str,
+    ) {
+        let Some(b) = self.browsers.get_mut(&tab) else {
+            return;
+        };
         let mut replace_now: Vec<(PathBuf, String)> = Vec::new();
         if let Some(c) = &b.confirm {
             let (title, text, yes) = match c {
@@ -1080,15 +2048,14 @@ impl Files {
                     "Replace",
                 ),
             };
-            if let Some(answer) = crate::dialogs::confirm(&ctx, "files-confirm", title, &text, yes)
-            {
+            if let Some(answer) = crate::dialogs::confirm(ctx, "files-confirm", title, &text, yes) {
                 let c = b.confirm.take();
                 if answer {
                     match c {
                         Some(Confirm::Delete(e)) => {
                             let path = join(&b.cwd, &e.name);
                             let dir = e.is_dir();
-                            b.run_op(rt, &ctx, move |s| {
+                            b.run_op(rt, ctx, move |s| {
                                 Box::pin(async move {
                                     if dir {
                                         s.remove_dir(&path).await
@@ -1104,35 +2071,23 @@ impl Files {
                 }
             }
         }
-        let cwd = b.cwd.clone();
-        let sftp = b.sftp();
-        if let Some(sftp) = sftp {
-            if let Some(e) = start_download {
-                match download_job(&cwd, &e, download_dir) {
-                    Ok(job) => self.start(rt, &ctx, sftp.clone(), (tab.id, tab.name), job),
-                    Err(msg) => out.toasts.push(msg),
-                }
-            }
-            for (local, remote) in replace_now {
-                let total = std::fs::metadata(&local).ok().map(|m| m.len());
-                self.start(
-                    rt,
-                    &ctx,
-                    sftp.clone(),
-                    (tab.id, tab.name),
-                    Job {
-                        direction: Direction::Upload,
-                        remote,
-                        local,
-                        total,
-                        resume: false,
-                    },
-                );
-            }
+        let Some(sftp) = b.sftp() else { return };
+        for (local, remote) in replace_now {
+            let total = std::fs::metadata(&local).ok().map(|m| m.len());
+            self.start(
+                rt,
+                ctx,
+                sftp.clone(),
+                (tab, name),
+                Job {
+                    direction: Direction::Upload,
+                    remote,
+                    local,
+                    total,
+                    resume: false,
+                },
+            );
         }
-        ui.separator();
-        self.transfers_ui(ui, rt, &ctx, tab.name, &mut out);
-        out
     }
 
     fn transfers_ui(
@@ -1249,8 +2204,6 @@ mod tests {
         assert_eq!(format_time(0), "1970-01-01 00:00");
         assert_eq!(format_time(1_795_900_000), "2026-11-28 21:06");
         assert_eq!(format_time(951_782_400), "2000-02-29 00:00");
-        assert_eq!(format_mode(0o40755, EntryKind::Dir), "drwxr-xr-x");
-        assert_eq!(format_mode(0o100640, EntryKind::File), "-rw-r-----");
     }
 
     #[test]
