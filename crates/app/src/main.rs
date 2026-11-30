@@ -23,6 +23,7 @@ mod connlog;
 mod connlog_ui;
 mod dialogs;
 mod dns;
+mod edit_local;
 mod escape;
 mod fido_devices;
 mod filelist;

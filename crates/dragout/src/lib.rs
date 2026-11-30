@@ -20,7 +20,14 @@
 //! - **Elsewhere** (Linux): winit gives no way to start a drag of its
 //!   window's: [`drag`] says [`Outcome::Unsupported`].
 //!
+//! Also here: opening a file in a text editor for File transfer's "Edit
+//! locally" ([`open_in_editor`]), which needs the same Windows shell calls.
+//!
 //! All `unsafe` code for this is here, each block with its reason.
+
+mod editor;
+
+pub use editor::open_in_editor;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

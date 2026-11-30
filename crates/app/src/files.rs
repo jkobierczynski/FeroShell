@@ -554,6 +554,37 @@ async fn run_transfer(
     }
 }
 
+/// A fresh folder for one Edit locally, readable by this user only; edit
+/// folders older than a week are removed. Under the temp folder on Windows
+/// and macOS (each user has their own); elsewhere `/tmp` is shared, so
+/// under `$XDG_CACHE_HOME/feroshell/edit` (`~/.cache/...`).
+fn edit_folder() -> std::io::Result<PathBuf> {
+    let base = if cfg!(any(windows, target_os = "macos")) {
+        std::env::temp_dir().join("FeroShell-edit")
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+            .ok_or_else(|| std::io::Error::other("no home folder"))?
+            .join("feroshell")
+            .join("edit")
+    };
+    std::fs::create_dir_all(&base)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let dir = feroshell_dragout::fresh_folder(&base, crate::edit_local::KEEP)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 /// How a transfer's sums compared.
 enum Compared {
     /// Alike, or not compared (with why, when the server cannot say).
@@ -1060,6 +1091,8 @@ enum Act {
     UploadPath,
     /// Permissions for the Remote selection (or this entry).
     Permissions(String),
+    /// Open this server file in a local editor; each save goes back.
+    EditLocally(String),
     LocalRename(String),
     LocalNewFolder,
     /// The other list's selection was dropped on this list: into this
@@ -1119,6 +1152,10 @@ pub struct Files {
     queue_sel: Option<u64>,
     /// The queue has the keyboard (Delete cancels the picked transfer).
     queue_focus: bool,
+    /// Server files open in a local editor ("Edit locally").
+    edits: crate::edit_local::Edits,
+    /// When the edits were last looked at.
+    edits_at: Option<Instant>,
 }
 
 impl std::fmt::Debug for Files {
@@ -1312,11 +1349,146 @@ impl Files {
     }
 
     /// Keep the queue moving: start waiting transfers, and carry on with
-    /// those a dropped connection paused once their tab is back. Every
-    /// frame, File transfer shown or not.
+    /// those a dropped connection paused once their tab is back; and look
+    /// after the files edited locally. Every frame, File transfer shown or
+    /// not.
     pub fn tick(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+        if !self.edits.is_empty() {
+            self.tick_edits(rt, ctx);
+        }
         if !self.transfers.is_empty() {
             self.pump(rt, ctx);
+        }
+    }
+
+    /// Edit locally: download server file `name` (in the tab's Remote
+    /// folder) into a folder of its own, to open in an editor once it is
+    /// in and to put back on each save.
+    fn edit_locally(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+        tab: (u64, &str),
+        name: &str,
+    ) {
+        let Some(b) = self.browsers.get(&tab.0) else {
+            return;
+        };
+        let Some(entry) = b
+            .entries
+            .iter()
+            .find(|e| e.name == name && !e.is_dir())
+            .cloned()
+        else {
+            return;
+        };
+        let Some(sftp) = b.sftp() else { return };
+        let remote = join(&b.cwd, &entry.name);
+        let folder = match edit_folder() {
+            Ok(f) => f,
+            Err(e) => {
+                self.note = Some(format!("Could not make a folder to edit in: {e}"));
+                return;
+            }
+        };
+        let file =
+            fero_core::sanitize::local_file_name(&entry.name).unwrap_or_else(|| "file".to_owned());
+        let local = folder.join(file);
+        self.start(
+            rt,
+            ctx,
+            sftp,
+            tab,
+            Job {
+                direction: Direction::Download,
+                remote: remote.clone(),
+                local: local.clone(),
+                total: entry.size,
+                resume: false,
+                overwrite: true,
+            },
+        );
+        self.edits
+            .start(tab, &remote, local, &entry.display_name, self.next_id);
+        self.edits_at = Some(Instant::now());
+        ctx.request_repaint_after(crate::edit_local::TICK);
+    }
+
+    /// Move the local edits on, once a [`TICK`](crate::edit_local::TICK).
+    fn tick_edits(&mut self, rt: &tokio::runtime::Handle, ctx: &egui::Context) {
+        use crate::edit_local::{Action, Job as EditJob, Stamp, TICK};
+        ctx.request_repaint_after(TICK);
+        if self.edits_at.is_some_and(|t| t.elapsed() < TICK) {
+            return;
+        }
+        self.edits_at = Some(Instant::now());
+        let browsers = &self.browsers;
+        self.edits.retain(|tab| browsers.contains_key(&tab));
+        let transfers = &self.transfers;
+        let actions = self.edits.tick(
+            |id| {
+                transfers
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| match t.state() {
+                        TState::Done(_) => EditJob::Done,
+                        TState::Failed(_) | TState::Cancelled => EditJob::Failed,
+                        _ => EditJob::Pending,
+                    })
+            },
+            Stamp::of,
+        );
+        for action in actions {
+            match action {
+                Action::Open(path) => {
+                    if let Err(e) = feroshell_dragout::open_in_editor(&path) {
+                        self.note = Some(format!(
+                            "Could not open an editor ({e}). The file is {}; its saves still go back to the server.",
+                            path.display()
+                        ));
+                    }
+                }
+                Action::PutBack {
+                    tab,
+                    host,
+                    local,
+                    remote,
+                } => {
+                    let Some(sftp) = self.browsers.get(&tab).and_then(Browser::sftp) else {
+                        self.note = Some(format!(
+                            "Not saved to the server: the connection is closed. Save {} again once it is back.",
+                            local.display()
+                        ));
+                        continue;
+                    };
+                    let Some(stamp) = Stamp::of(&local) else {
+                        continue;
+                    };
+                    self.start(
+                        rt,
+                        ctx,
+                        sftp,
+                        (tab, &host),
+                        Job {
+                            direction: Direction::Upload,
+                            remote,
+                            local: local.clone(),
+                            total: Some(stamp.len),
+                            resume: false,
+                            overwrite: true,
+                        },
+                    );
+                    self.edits.sending(&local, self.next_id, stamp);
+                }
+                Action::Notice(text) => {
+                    self.note = None;
+                    self.info = Some(text);
+                }
+                Action::Problem(text) => {
+                    self.info = None;
+                    self.note = Some(text);
+                }
+            }
         }
     }
 
@@ -2412,6 +2584,17 @@ impl Files {
                     acts.push(Act::Open(Side::Remote, item.name.clone()));
                     ui.close();
                 }
+                if !item.is_dir_like()
+                    && ui
+                        .button("Edit locally")
+                        .on_hover_text(
+                            "Open it in your text editor; each time you save, it goes back to the server.",
+                        )
+                        .clicked()
+                {
+                    acts.push(Act::EditLocally(item.name.clone()));
+                    ui.close();
+                }
                 if ui.button("Download the selection").clicked() {
                     acts.push(Act::Send(Side::Remote));
                     ui.close();
@@ -2667,6 +2850,12 @@ impl Files {
                 } else {
                     b.list(rt, ctx, path);
                 }
+            }
+            Act::EditLocally(name) => {
+                let Some(id) = tab.filter(|_| remote_ready) else {
+                    return;
+                };
+                self.edit_locally(rt, ctx, (id, host), &name);
             }
             Act::Send(Side::Local) => {
                 let Some(id) = tab.filter(|_| remote_ready) else {
