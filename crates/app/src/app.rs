@@ -136,6 +136,7 @@ struct MenuTicks {
     tools_rail: bool,
     tools_pinned: bool,
     tab_strip: bool,
+    status_bar: bool,
     notifications: bool,
     bell: bool,
     timestamps: bool,
@@ -496,6 +497,8 @@ pub struct App {
     /// The side pane's page and whether it was open before the command
     /// palette took it (it goes back after a run or Close).
     palette_return: Option<(Page, bool)>,
+    /// The server status bar's samples of the focused terminal's server.
+    status_feed: Option<crate::stats::Feed>,
     /// What the command line asked for, run from the second frame on.
     startup_actions: Vec<Action>,
     /// The window colours applied to egui now (set again when they change).
@@ -579,6 +582,7 @@ impl App {
         let (profiles, profiles_warning) = startup.profiles;
         let font_family = settings.settings.font_family().to_owned();
         let (keymap, key_problems) = Keymap::with_overrides(&settings.settings.key_bindings);
+        fonts::set_sizes(&cc.egui_ctx);
         if let Err(e) = fonts::install(&cc.egui_ctx, &font_family) {
             eprintln!("{e}");
         }
@@ -608,6 +612,7 @@ impl App {
             pending_workspace: None,
             startup_actions: Vec::new(),
             palette_return: None,
+            status_feed: None,
             ui_colours: None,
             toasts: Vec::new(),
             font_family,
@@ -1227,6 +1232,37 @@ impl App {
         let theme = self.theme_of(self.active);
         let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
         crate::ui_colours::resolve(self.settings.settings.window_colours, &theme, system_dark)
+    }
+
+    /// What the server status bar shows for the focused terminal, keeping
+    /// one sampling channel open: on that terminal's connection, opened
+    /// when the focus moves to it, closed when it moves away.
+    fn status_shown(&mut self, ctx: &egui::Context) -> crate::stats::Shown {
+        let want = self.tabs.get(self.active).and_then(|t| {
+            (t.playback.is_none() && matches!(t.session.status(), Status::Connected(_)))
+                .then(|| ((t.id, t.generation), t.profile.host.clone()))
+        });
+        let Some((key, host)) = want else {
+            self.status_feed = None;
+            return crate::stats::Shown::NoServer;
+        };
+        if self.status_feed.as_ref().is_none_or(|f| f.key != key)
+            && let Some(t) = self.tabs.get(self.active)
+        {
+            let opening = t
+                .session
+                .open_exec(crate::stats::command(crate::stats::INTERVAL));
+            self.status_feed = Some(crate::stats::Feed::start(
+                self.runtime.handle(),
+                ctx,
+                key,
+                host,
+                opening,
+            ));
+        }
+        self.status_feed
+            .as_ref()
+            .map_or(crate::stats::Shown::NoServer, crate::stats::Feed::shown)
     }
 
     /// The tab strip's and rail's colours.
@@ -2180,6 +2216,7 @@ impl App {
             tools_rail: st.tools_rail,
             tools_pinned: st.tools_pinned,
             tab_strip: st.tab_bar == crate::settings::TabBar::Always,
+            status_bar: st.status_bar,
             notifications: st.desktop_notifications,
             bell: st.bell_notifies,
             timestamps: st.log_timestamps,
@@ -2293,6 +2330,10 @@ impl App {
                 ui.checkbox(&mut ticks.tools_pinned, "Keep tools open");
                 ui.checkbox(&mut ticks.tab_strip, "Tab strip")
                     .on_hover_text("Off: shown only with two or more tabs");
+                ui.checkbox(&mut ticks.status_bar, "Server status bar")
+                    .on_hover_text(
+                        "CPU, memory, disk and network of the focused terminal's server",
+                    );
                 ui.checkbox(&mut ticks.notifications, "Desktop notifications");
                 ui.checkbox(&mut ticks.bell, "Notify on the bell too");
                 ui.separator();
@@ -2848,6 +2889,7 @@ impl App {
             crate::settings::TabBar::Auto
         };
         st.desktop_notifications = ticks.notifications;
+        st.status_bar = ticks.status_bar;
         st.bell_notifies = ticks.bell;
         st.log_timestamps = ticks.timestamps;
         st.highlight = ticks.highlight;
@@ -5211,6 +5253,18 @@ impl eframe::App for App {
             egui::Panel::top("tabs")
                 .frame(egui::Frame::NONE.fill(strip))
                 .show(ui, |ui| self.tab_bar(ui));
+        }
+        if self.settings.settings.status_bar {
+            let shown = self.status_shown(&ctx);
+            let palette = self.palette();
+            let font = 12.5;
+            egui::Panel::bottom("status")
+                .exact_size(crate::stats::height(font))
+                .resizable(false)
+                .frame(egui::Frame::NONE.fill(crate::ui_colours::c32(palette.strip)))
+                .show(ui, |ui| crate::stats::draw(ui, &shown, &palette, font));
+        } else {
+            self.status_feed = None;
         }
         let keyboard = !modal_open && !field_had_focus && !ctx.text_edit_focused();
         egui::CentralPanel::default()

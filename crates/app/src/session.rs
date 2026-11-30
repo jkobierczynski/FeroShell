@@ -390,6 +390,10 @@ enum Cmd {
     Input(Vec<u8>),
     Resize(u16, u16, u32, u32),
     OpenSftp(oneshot::Sender<SftpResult>),
+    Exec(
+        String,
+        oneshot::Sender<Result<crate::remote::Channel, String>>,
+    ),
     Keys(PaneId, Vec<u8>),
     KeyName(PaneId, String, Vec<u8>),
     Tmux(TmuxCmd),
@@ -893,6 +897,21 @@ impl SessionHandle {
         rx
     }
 
+    /// Run `command` on a new exec channel of this connection (no new
+    /// login, no PTY); the channel arrives on the returned receiver.
+    pub fn open_exec(
+        &self,
+        command: String,
+    ) -> oneshot::Receiver<Result<crate::remote::Channel, String>> {
+        let (tx, rx) = oneshot::channel();
+        if matches!(self.status(), Status::Connected(_)) {
+            let _ = self.cmd.send(Cmd::Exec(command, tx));
+        } else {
+            let _ = tx.send(Err("the session is not connected".into()));
+        }
+        rx
+    }
+
     /// The grid size in cells.
     #[must_use]
     pub fn size(&self) -> (u16, u16) {
@@ -1300,6 +1319,13 @@ async fn run(
                         .map_err(|e| e.to_string());
                     let _ = reply.send(r);
                     (shared.wake)();
+                }
+                Some(Cmd::Exec(command, reply)) => {
+                    let r = session
+                        .open_exec(&command, None)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(r);
                 }
                 None => {
                     by_user = true;

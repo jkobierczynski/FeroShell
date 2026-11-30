@@ -73,6 +73,9 @@ pub struct Settings {
     pub tools_rail: bool,
     /// Tools stay open; off: a click in a terminal closes them again.
     pub tools_pinned: bool,
+    /// The server status bar under the terminals (FeroSSH's; off by
+    /// default, as there).
+    pub status_bar: bool,
     /// Log every session from the start, not only those that ask for it.
     pub log_all_sessions: bool,
     /// Where logs go. Empty: the platform's log folder.
@@ -125,6 +128,7 @@ impl Default for Settings {
             download_dir: String::new(),
             tools_rail: true,
             tools_pinned: true,
+            status_bar: false,
             log_all_sessions: false,
             log_dir: String::new(),
             log_format: crate::logging::LogFormat::Text,
