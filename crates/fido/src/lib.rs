@@ -221,6 +221,7 @@ pub fn device_for(mut devices: Vec<Device>, key: &ssh_key::PrivateKey) -> Result
 }
 
 /// `s` without control characters (device names reach the UI).
+#[cfg(target_os = "linux")]
 pub(crate) fn printable(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(80).collect()
 }
