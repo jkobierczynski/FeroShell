@@ -48,6 +48,15 @@ impl TermIo for Fanout<'_> {
         self.primary.send(bytes);
     }
 
+    /// Only the focused terminal reads escape sequences; the others get the
+    /// key as typed.
+    fn typed(&self, typed: crate::escape::Typed, bytes: Vec<u8>) {
+        for o in self.others {
+            o.send(bytes.clone());
+        }
+        self.primary.typed(typed, bytes);
+    }
+
     fn resize(&self, cols: u16, rows: u16, pixel_width: u32, pixel_height: u32) {
         self.primary.resize(cols, rows, pixel_width, pixel_height);
     }

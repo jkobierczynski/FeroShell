@@ -87,6 +87,8 @@ pub struct SessionConfig {
     pub share: bool,
     /// The file of allowed `ProxyCommand` lines ([`crate::proxycmd`]).
     pub proxy_approvals: PathBuf,
+    /// The escape character typed keys are read for (`None`: off).
+    pub escape: Option<u8>,
     /// The terminal's log (shared with the sessions before and after a
     /// reconnect, so one log covers them all).
     pub log: SessionLog,
@@ -415,6 +417,8 @@ enum Cmd {
     KeyName(PaneId, String, Vec<u8>),
     Tmux(TmuxCmd),
     Forward(FwdCmd),
+    /// `~.`: end this connection's shell, as the user asked.
+    Disconnect,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -541,6 +545,10 @@ pub struct SessionHandle {
     shared: Arc<Shared>,
     cmd: mpsc::UnboundedSender<Cmd>,
     size: Mutex<(u16, u16)>,
+    /// The escape character (`None`: escapes are off).
+    escape: Option<u8>,
+    /// Escape sequences typed into the shell.
+    escapes: Mutex<crate::escape::Escapes>,
     // Dropping this cancels the task (connect, prompts or shell).
     _cancel: oneshot::Sender<()>,
 }
@@ -599,6 +607,7 @@ impl SessionHandle {
                 log.note("reconnecting");
             }
         }
+        let escape = config.escape;
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let task_term = terminal.clone();
@@ -621,6 +630,8 @@ impl SessionHandle {
             shared,
             cmd: tx,
             size: Mutex::new((cols, rows)),
+            escape,
+            escapes: Mutex::default(),
             _cancel: cancel_tx,
         }
     }
@@ -655,6 +666,8 @@ impl SessionHandle {
             shared,
             cmd: tx,
             size: Mutex::new((cols, rows)),
+            escape: None,
+            escapes: Mutex::default(),
             _cancel: cancel_tx,
         }
     }
@@ -849,6 +862,34 @@ impl SessionHandle {
     /// live screen, as terminals do when you type. Ignored in tmux control
     /// mode: the shell's input is tmux's command channel then.
     pub fn send(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut bytes = bytes;
+        let left_command = {
+            let mut esc = lock(&self.escapes);
+            // A paste while the `~C` line is open leaves it, unrun.
+            let open = esc.in_command();
+            if open {
+                esc.cancel();
+            }
+            // A held escape character goes first, as ssh would send it.
+            if esc.take_pending()
+                && let Some(e) = self.escape
+            {
+                bytes.insert(0, e);
+            }
+            esc.sent(&bytes);
+            open
+        };
+        if left_command {
+            self.echo("\r\n");
+        }
+        self.send_raw(bytes);
+    }
+
+    /// Bytes for the shell that do not count as typed text (mouse reports).
+    fn send_raw(&self, bytes: Vec<u8>) {
         if bytes.is_empty()
             || !matches!(self.status(), Status::Connected(_))
             || self.tmux().is_some()
@@ -857,6 +898,110 @@ impl SessionHandle {
         }
         self.terminal().scroll_to_bottom();
         let _ = self.cmd.send(Cmd::Input(bytes));
+    }
+
+    /// A key the user typed into the shell: read for escape sequences
+    /// first (`~.`, `~C`, `~#`, `~?`), then sent as `bytes`.
+    pub fn typed(&self, typed: crate::escape::Typed, bytes: Vec<u8>) {
+        use crate::escape::Outcome;
+        // Escapes belong to the shell; in tmux control mode, or when not
+        // connected, keys go their usual way.
+        if self.tmux().is_some() || !matches!(self.status(), Status::Connected(_)) {
+            self.send(bytes);
+            return;
+        }
+        let outcome = lock(&self.escapes).key(self.escape, typed);
+        let e = self.escape.unwrap_or(b'~');
+        match outcome {
+            Outcome::Pass => self.send(bytes),
+            Outcome::Taken => {}
+            Outcome::EscapeThenPass => {
+                let mut b = vec![e];
+                b.extend(bytes);
+                self.send(b);
+            }
+            Outcome::SendEscape => self.send(vec![e]),
+            Outcome::Echo(t) => self.echo(&t),
+            Outcome::Run(x) => self.run_escape(x),
+            Outcome::Command(line) => self.run_command(&line),
+        }
+    }
+
+    /// Shows `text` in the terminal without sending it (ssh's own output).
+    fn echo(&self, text: &str) {
+        {
+            let mut t = self.terminal();
+            t.scroll_to_bottom();
+            t.advance(text.as_bytes());
+        }
+        (self.shared.wake)();
+    }
+
+    fn run_escape(&self, x: crate::escape::Escape) {
+        use crate::escape::{Escape, help, shown};
+        let e = shown(self.escape.unwrap_or(b'~'));
+        match x {
+            Escape::Disconnect => {
+                self.echo(&format!("{e}.\r\n"));
+                let _ = self.cmd.send(Cmd::Disconnect);
+            }
+            Escape::Help => self.echo(&format!("{e}?{}", help(&e))),
+            Escape::Forwards => {
+                let mut out = format!("{e}#\r\nThe forwards of this connection:\r\n");
+                let list = self.forwards();
+                if list.is_empty() {
+                    out.push_str("  (none)\r\n");
+                }
+                for f in list {
+                    let state = match &f.state {
+                        crate::forwards::FwdState::Starting => "starting".to_owned(),
+                        crate::forwards::FwdState::Listening(_) => "listening".to_owned(),
+                        crate::forwards::FwdState::Failed(why) => format!("failed: {why}"),
+                        crate::forwards::FwdState::Stopped => "stopped".to_owned(),
+                    };
+                    let state = fero_core::sanitize::single_line(&state);
+                    out.push_str(&format!(
+                        "  {}  {state}, {} open, {} so far\r\n",
+                        f.forward, f.open, f.total
+                    ));
+                }
+                self.echo(&out);
+            }
+            Escape::CommandLine => self.echo(&format!("{e}C\r\nssh> ")),
+            Escape::Unsupported(c) => {
+                let c = if c.is_control() {
+                    format!("^{}", char::from((c as u8) + 0x40))
+                } else {
+                    c.to_string()
+                };
+                self.echo(&format!(
+                    "{e}{c}\r\n{e}{c} is not supported in FeroShell ({e}? lists what is).\r\n"
+                ));
+            }
+        }
+    }
+
+    fn run_command(&self, line: &str) {
+        use crate::escape::{COMMAND_HELP, CommandLine, parse_command};
+        match parse_command(line) {
+            CommandLine::Nothing => self.echo("\r\n"),
+            CommandLine::Help => self.echo(COMMAND_HELP),
+            CommandLine::Add(f) => {
+                self.forward_command(FwdCmd::Add(f));
+                self.echo("\r\nForwarding port.\r\n");
+            }
+            CommandLine::Cancel(c) => {
+                let found = self.forwards().into_iter().find(|f| c.matches(&f.forward));
+                match found {
+                    Some(f) => {
+                        self.forward_command(FwdCmd::Remove(f.id));
+                        self.echo("\r\nCanceled forwarding.\r\n");
+                    }
+                    None => self.echo("\r\nUnknown port forwarding.\r\n"),
+                }
+            }
+            CommandLine::Bad(why) => self.echo(&format!("\r\n{why}\r\n")),
+        }
     }
 
     /// A handle that types into this shell, for broadcasting input from
@@ -1041,6 +1186,18 @@ impl crate::view::TermIo for SessionHandle {
 
     fn send(&self, bytes: Vec<u8>) {
         SessionHandle::send(self, bytes);
+    }
+
+    fn typed(&self, typed: crate::escape::Typed, bytes: Vec<u8>) {
+        SessionHandle::typed(self, typed, bytes);
+    }
+
+    fn send_key(&self, key: crate::input::Key, _mods: crate::input::Mods, encoded: Vec<u8>) {
+        SessionHandle::typed(self, crate::escape::Typed::of_key(key, &encoded), encoded);
+    }
+
+    fn send_mouse(&self, bytes: Vec<u8>) {
+        self.send_raw(bytes);
     }
 
     fn resize(&self, cols: u16, rows: u16, pw: u32, ph: u32) {
@@ -1253,6 +1410,8 @@ async fn run(
     let mut detached = false;
     let mut exit = None;
     let mut by_user = false;
+    // Ended with the escape `~.`.
+    let mut escaped = false;
     loop {
         tokio::select! {
             ev = reader.next_event() => match ev {
@@ -1328,6 +1487,12 @@ async fn run(
                     .await
                     .map_err(|e| broken(&session, e))?,
                 Some(Cmd::Forward(c)) => forwarder.command(c),
+                Some(Cmd::Disconnect) => {
+                    by_user = true;
+                    escaped = true;
+                    let _ = writer.close().await;
+                    break;
+                }
                 Some(Cmd::OpenSftp(reply)) => {
                     let r = session
                         .open_sftp()
@@ -1378,6 +1543,7 @@ async fn run(
         lock(&shared.panes).clear();
     }
     Ok(match exit {
+        _ if escaped => "closed with the escape sequence".into(),
         _ if detached && tmux_profile.is_some() => "tmux detached".into(),
         Some(0) => "the shell exited".into(),
         Some(s) => format!("the shell exited with status {s}"),
