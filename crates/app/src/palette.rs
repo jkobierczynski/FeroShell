@@ -349,7 +349,7 @@ impl KeyEditor {
                 }
             });
             if let Some(m) = &self.message {
-                ui.label(egui::RichText::new(m).color(egui::Color32::from_rgb(0xe0, 0xa0, 0x40)));
+                ui.label(egui::RichText::new(m).color(crate::ui_colours::on(ui, egui::Color32::from_rgb(0xe0, 0xa0, 0x40))));
             }
             if let Some(Waiting::Confirm(cmd, chord)) = self.waiting {
                 ui.horizontal(|ui| {

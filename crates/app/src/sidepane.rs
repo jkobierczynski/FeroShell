@@ -216,7 +216,11 @@ impl SidePane {
                     } else {
                         Color32::from_rgb(0xe0, 0x60, 0x50)
                     };
-                    ui.label(RichText::new(text).small().color(colour));
+                    ui.label(
+                        RichText::new(text)
+                            .small()
+                            .color(crate::ui_colours::on(ui, colour)),
+                    );
                 }
                 ui.add_space(4.0);
             }
@@ -328,7 +332,7 @@ impl SidePane {
         }
         if h.blocked.is_some() {
             ui.colored_label(
-                egui::Color32::from_rgb(0xe0, 0x60, 0x50),
+                crate::ui_colours::on(ui, egui::Color32::from_rgb(0xe0, 0x60, 0x50)),
                 RichText::new("ProxyCommand: not supported").small(),
             );
         } else if !sub.is_empty() {
@@ -717,7 +721,10 @@ fn highlight_settings(ui: &mut egui::Ui, s: &mut Settings) {
                 ui.checkbox(&mut r.stop, "stop");
             });
             if let Err(e) = check(r) {
-                ui.colored_label(egui::Color32::from_rgb(0xe0, 0x60, 0x50), e);
+                ui.colored_label(
+                    crate::ui_colours::on(ui, egui::Color32::from_rgb(0xe0, 0x60, 0x50)),
+                    e,
+                );
             }
             ui.horizontal(|ui| {
                 if ui

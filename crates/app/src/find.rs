@@ -354,7 +354,10 @@ impl FindBar {
             ui.label(
                 egui::RichText::new(format!("Not a valid pattern: {e}"))
                     .small()
-                    .color(egui::Color32::from_rgb(0xe0, 0x60, 0x50)),
+                    .color(crate::ui_colours::on(
+                        ui,
+                        egui::Color32::from_rgb(0xe0, 0x60, 0x50),
+                    )),
             );
             return;
         }

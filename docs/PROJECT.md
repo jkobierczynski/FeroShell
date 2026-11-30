@@ -399,6 +399,7 @@ none for macOS; cargo-fuzz (libFuzzer, needs C++) only in its CI job.
 Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
 `tabstrip.rs`, `toolpane.rs`, `live_panel.rs`) and its screenshots.
 
+- **L1+L4 done (branch `hermes/look-colours`):** `ui_colours.rs` ported from FeroSSH (`ui_colours.rs`, `tabstrip.rs` palette): Settings › Window colours with FeroSSH's 18 choices (default Light, as FeroSSH), egui visuals from them each time they change; menu bar in the bar colour, tab strip and rail in the strip colour; tabs flat as FeroSSH's (selected = window colour, bold; others dim); `ui_colours::on` keeps state colours readable (4.5:1) on every look. "Follow the system" uses egui's system theme (Light where unknown).
 - **L1 Window colours.** FeroSSH paints menu bar, tab strip, rail and
   tools pane from the focused pane's theme by default (background, text,
   cursor as accent; strip = 8% toward the text, dim text kept at 4.5:1),

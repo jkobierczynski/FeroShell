@@ -291,6 +291,28 @@ name, text below 3:1 contrast on its background) is named in the menu
 with the reason. Colours a program sets for itself (OSC 4, 10, 11) still
 win over the theme.
 
+### Window colours
+
+**Settings › Window colours (menus, tools)** colours everything around
+the terminals: the menu bar and menus, the tab strip, the tools rail, the
+tools pane and dialogs. The choices are FeroSSH's:
+
+- **Follow the terminal theme**: the focused pane's background, text and
+  cursor colour, so a dark terminal sits in a dark window. It changes as
+  you move between panes with different themes.
+- **Follow the system (light or dark)**: Light or Dark, as the desktop's
+  mode is (where the system reports it; otherwise Light).
+- **Light** (the default, as in FeroSSH), then fixed greys from light to
+  dark (Soft grey, Silver, Mid grey, Steel grey, Graphite, Dark, Black)
+  and soft tinted looks (Sand, Sage, Mist, Taupe, Slate, Moss, Espresso,
+  Heather).
+
+Text keeps at least 4.5:1 contrast on every part where the colours allow
+it; state colours (a green *Connected*, a red error) are darkened or
+lightened to stay readable on the look chosen. The tab strip is drawn as
+FeroSSH's: flat tabs on the strip colour, the selected one in the window
+colour with bold text.
+
 ## Links
 
 Web addresses in the output (`https://…`, `http://…`) and links a program

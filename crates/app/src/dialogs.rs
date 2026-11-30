@@ -125,7 +125,7 @@ pub fn prompt(
                     ui.add(egui::Label::new(RichText::new(fp).monospace().weak()).selectable(true));
                 }
                 if *retry {
-                    ui.colored_label(WARN, "That passphrase did not work. Try again.");
+                    ui.colored_label(crate::ui_colours::on(ui, WARN), "That passphrase did not work. Try again.");
                 }
                 let r = secret_field(ui, &mut state.secret, &mut state.focus_requested);
                 if *can_remember {
@@ -145,7 +145,7 @@ pub fn prompt(
                 ui.heading("Password");
                 ui.label(format!("Password for {destination}"));
                 if *retry {
-                    ui.colored_label(WARN, "Permission denied. Try again.");
+                    ui.colored_label(crate::ui_colours::on(ui, WARN), "Permission denied. Try again.");
                 }
                 let r = secret_field(ui, &mut state.secret, &mut state.focus_requested);
                 ui.weak("Passwords are never saved.");
@@ -231,7 +231,10 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                     jump_host,
                 } => {
                     let note = jump_note(jump_host.as_deref());
-                    ui.heading(RichText::new("WARNING: the host key has changed").color(WARN));
+                    ui.heading(
+                        RichText::new("WARNING: the host key has changed")
+                            .color(crate::ui_colours::on(ui, WARN)),
+                    );
                     ui.add_space(4.0);
                     ui.label(format!(
                         "The server {host}{note} presented a different key than the one recorded. \
@@ -267,7 +270,10 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                     jump_host,
                 } => {
                     let note = jump_note(jump_host.as_deref());
-                    ui.heading(RichText::new("The host key is revoked").color(WARN));
+                    ui.heading(
+                        RichText::new("The host key is revoked")
+                            .color(crate::ui_colours::on(ui, WARN)),
+                    );
                     ui.label(format!(
                         "The key {fingerprint} presented by {host}{note} is marked @revoked in \
                          known_hosts. The connection was blocked."
@@ -515,7 +521,7 @@ impl Editor {
                 }
             });
             if let Some(w) = exposure_warning(f) {
-                ui.colored_label(WARN, w);
+                ui.colored_label(crate::ui_colours::on(ui, WARN), w);
             }
         }
         if let Some(i) = remove {
@@ -608,7 +614,7 @@ impl Editor {
                 });
             });
             if let Some(e) = &self.error {
-                ui.colored_label(WARN, e);
+                ui.colored_label(crate::ui_colours::on(ui, WARN), e);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -691,7 +697,7 @@ impl QuickConnect {
             });
             ui.checkbox(&mut self.save, "Add to saved sessions");
             if let Some(e) = &self.error {
-                ui.colored_label(WARN, e);
+                ui.colored_label(crate::ui_colours::on(ui, WARN), e);
             }
             let (ok, cancel) = buttons(ui, "Connect", !self.destination.trim().is_empty());
             if ok || (r.lost_focus() && enter_pressed(ui) && !self.destination.trim().is_empty()) {

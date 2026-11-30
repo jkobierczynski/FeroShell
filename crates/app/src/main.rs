@@ -45,6 +45,7 @@ mod ssh_hosts;
 mod testpattern;
 mod theme;
 mod tmux_ui;
+mod ui_colours;
 mod view;
 mod workspace;
 

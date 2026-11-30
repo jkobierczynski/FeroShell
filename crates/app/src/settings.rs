@@ -55,6 +55,9 @@ pub struct Settings {
     /// Keep the tabs and panes at exit and open them again at start
     /// (Window › Workspaces › Reopen the last layout at start).
     pub reopen_last_layout: bool,
+    /// The menu bar, tab strip, tools and dialogs (Settings › Window
+    /// colours); FeroSSH's looks.
+    pub window_colours: crate::ui_colours::WindowColours,
     /// New terminals on a host already connected open another channel on
     /// that connection (no second login).
     pub share_connections: bool,
@@ -114,6 +117,7 @@ impl Default for Settings {
             tab_bar: TabBar::Auto,
             show_menu_bar: true,
             reopen_last_layout: false,
+            window_colours: crate::ui_colours::WindowColours::default(),
             share_connections: true,
             side_pane_open: false,
             side_pane_width: 260.0,
