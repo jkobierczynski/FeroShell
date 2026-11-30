@@ -175,7 +175,7 @@ command palette and Help › Keyboard shortcuts always show the keys in use.
 | Alt+Shift+= / Alt+Shift+- (macOS ⌘D / ⇧⌘D) | Split right / down (tmux: a tmux split) |
 | Alt+arrows (macOS ⌘⌥ arrows) | Focus the pane that way, in a split tab |
 | Ctrl+Shift+H (macOS ⇧⌘H) | Hide pane (keeps running) |
-| Ctrl+Shift+J | Join the tab into the tab before it |
+| Ctrl+Shift+J | Join the tab into the tab before it (the first: into the next) |
 | Ctrl+Shift+B | Broadcast input to this tab's panes, or stop |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Shift+PageUp / PageDown | Move the tab left / right |
@@ -670,9 +670,19 @@ two, onto another tab to move it into that tab, or onto an empty part of
 the tab bar to give it a tab of its own. Holding it over a tab for a
 moment shows that tab, so you can drop it beside one of its panes.
 Escape cancels. The pane's right-click menu has the same moves (*Move pane
-to its own tab*, *Move to tab*). A tab in the tab bar can be dragged onto another
-tab to bring all its panes there, and its right-click menu has *Move into
-tab* and *Split into separate tabs*. A moved pane keeps its connection.
+to its own tab*, *Move to tab*).
+
+Tabs move as in FeroSSH. Drag a tab along the tab bar to put it
+somewhere else (Ctrl+Shift+PgUp/PgDn move the current one by a place).
+Drag it down out of the tab bar and the window shows the tab you were on
+before, or the one next to it. Move back up over another tab to show that
+one instead. Drop it on one of the shown tab's panes to join the two
+tabs: the dragged tab's panes go on the side of that pane nearest the
+pointer. Dropped anywhere else, or with Escape, nothing moves.
+**Window › Join tab into the tab before it** (Ctrl+Shift+J) does the
+same by keyboard; the first tab joins the one after it. A tab's
+right-click menu also has *Move into tab* and *Split into separate
+tabs*. A moved pane keeps its connection.
 Each pane reconnects, transfers files and forwards ports on its own; the
 side pane's Files and Forwards pages follow the focused pane.
 
