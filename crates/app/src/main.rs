@@ -18,6 +18,7 @@ mod broadcast;
 mod cast;
 mod connections;
 mod dialogs;
+mod escape;
 mod files;
 mod find;
 mod fonts;

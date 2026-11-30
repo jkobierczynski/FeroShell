@@ -990,6 +990,7 @@ impl App {
             start_dir: None,
             share: s.share_connections,
             proxy_approvals: crate::proxycmd::approvals_path(&self.paths.config_dir),
+            escape: crate::escape::parse_escape_char(&s.escape_char).unwrap_or(Some(b'~')),
             log: SessionLog::default(),
         }
     }

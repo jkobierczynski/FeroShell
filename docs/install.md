@@ -872,6 +872,32 @@ listen on the server's localhost; anything else is up to the server's
 `GatewayPorts` setting. The server must allow forwarding
 (`AllowTcpForwarding`, on by default in OpenSSH).
 
+## Escape sequences
+
+As in OpenSSH, the escape character typed first on a line (after Enter, or
+as the first key of a connection) starts a command for FeroShell instead of
+the server:
+
+- `~.` ends the connection (the tab shows *Reconnect* and *Close tab*, and
+  it does not reconnect by itself). With shared connections, only this
+  terminal's channel closes.
+- `~C` opens an `ssh>` line: `-L`, `-R` or `-D` with the usual forward
+  syntax adds a forward to the tab (it shows on the Forwards page),
+  `-KL`, `-KR` or `-KD` with `[bind_address:]port` cancels one, `?` lists
+  the commands. Escape or Ctrl+C leaves the line.
+- `~#` lists the forwards with their state and connections.
+- `~?` lists the sequences; `~~` types one `~`.
+
+Any other character after `~` goes to the server with the `~`, as in
+OpenSSH. `~R`, `~B`, `~V`, `~&` and `~^Z` are not supported and say so.
+
+Only keys you type are read this way; a paste or a snippet goes to the
+server as it is. With broadcast input, only the focused terminal reads the
+sequence (the others receive the keys). In tmux control mode the keys go to
+the tmux pane unread. *Settings › Terminal › Escape character* changes the
+character: one character, `^` and a letter (`^]` is Ctrl+]), or `none` to
+turn escapes off. `EscapeChar` in `~/.ssh/config` is not read.
+
 ## Server status bar
 
 Settings › Server status bar (off by default, as in FeroSSH) puts one row

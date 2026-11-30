@@ -697,13 +697,21 @@ async fn open_transport(mux: &Mux, st: &State, req: u32, host: &str, port: u16, 
         },
     };
     match conn {
-        Ok(mut c) => {
+        Ok(c) => {
             if mux.reply(req, Reply::Done).is_ok() {
                 let mut io = stream.into_io();
                 if !rest.is_empty() && io.write_all(&rest).await.is_err() {
                     return;
                 }
-                let _ = tokio::io::copy_bidirectional(&mut io, &mut c).await;
+                // One SSH connection: when either side ends, it is over.
+                // Waiting for both would keep a ProxyCommand running whose
+                // server already left (its input never closes otherwise).
+                let (mut io_r, mut io_w) = tokio::io::split(io);
+                let (mut c_r, mut c_w) = tokio::io::split(c);
+                tokio::select! {
+                    _ = tokio::io::copy(&mut io_r, &mut c_w) => {}
+                    _ = tokio::io::copy(&mut c_r, &mut io_w) => {}
+                }
             }
         }
         Err(e) => {

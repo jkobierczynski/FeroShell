@@ -61,6 +61,9 @@ pub struct Settings {
     /// New terminals on a host already connected open another channel on
     /// that connection (no second login).
     pub share_connections: bool,
+    /// OpenSSH's escape character for `~.`, `~C`, `~#` and `~?`: one
+    /// character, `^` and a letter, or `none`.
+    pub escape_char: String,
     /// Side pane open at startup.
     pub side_pane_open: bool,
     /// Side pane width in points.
@@ -130,6 +133,7 @@ impl Default for Settings {
             side_pane_width: 320.0,
             window_size: [1000.0, 640.0],
             download_dir: String::new(),
+            escape_char: "~".into(),
             tools_rail: true,
             tools_pinned: true,
             status_bar: false,

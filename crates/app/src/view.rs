@@ -33,6 +33,13 @@ pub trait TermIo {
     fn terminal(&self) -> std::sync::MutexGuard<'_, fero_core::term::Terminal>;
     /// Send keyboard input or a paste.
     fn send(&self, bytes: Vec<u8>);
+    /// A character the user typed, encoded as `bytes` (read for ssh's
+    /// escape sequences by a shell; a paste goes through [`send`]).
+    ///
+    /// [`send`]: TermIo::send
+    fn typed(&self, _typed: crate::escape::Typed, bytes: Vec<u8>) {
+        self.send(bytes);
+    }
     /// The view's size in cells and pixels changed.
     fn resize(&self, cols: u16, rows: u16, pixel_width: u32, pixel_height: u32);
     /// A non-text key, with its encoding for this terminal. A tmux pane
@@ -50,6 +57,28 @@ pub trait TermIo {
     fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
         None
     }
+}
+
+/// Typed text, character by character (for escape sequences), after what
+/// `pending` holds so the order stays.
+fn type_text(session: &dyn TermIo, pending: &mut Vec<u8>, text: &str) {
+    if !pending.is_empty() {
+        session.send(std::mem::take(pending));
+    }
+    for c in text.chars() {
+        session.typed(
+            crate::escape::Typed::Char(c),
+            encode_text(c.encode_utf8(&mut [0; 4]), false),
+        );
+    }
+}
+
+/// A typed control character (Ctrl+C and the like).
+fn type_byte(session: &dyn TermIo, pending: &mut Vec<u8>, b: u8) {
+    if !pending.is_empty() {
+        session.send(std::mem::take(pending));
+    }
+    session.typed(crate::escape::Typed::Char(char::from(b)), vec![b]);
 }
 
 /// What the view asks the app to do after a frame.
@@ -517,16 +546,16 @@ impl TerminalView {
                     // Ctrl or Alt combinations are handled as keys; Ctrl+Alt
                     // is AltGr on Windows and produces real text.
                     if mods.ctrl == mods.alt && !mods.mac_cmd {
-                        bytes.extend(encode_text(&t, false));
+                        type_text(session, &mut bytes, &t);
                     }
                 }
-                Event::Ime(egui::ImeEvent::Commit(t)) => bytes.extend(encode_text(&t, false)),
+                Event::Ime(egui::ImeEvent::Commit(t)) => type_text(session, &mut bytes, &t),
                 Event::Paste(t) => {
                     // egui turns plain Ctrl+V into Paste; the shell wants ^V
                     // (literal next). Ctrl+Shift+V, Shift+Insert and the
                     // menu are real pastes.
                     if !mac && !self.paste_requested && mods.ctrl && !mods.shift {
-                        bytes.push(0x16);
+                        type_byte(session, &mut bytes, 0x16);
                     } else {
                         bytes.extend(encode_paste(&t, mode));
                     }
@@ -537,10 +566,10 @@ impl TerminalView {
                         out.copy = self.selected_text(session);
                     } else {
                         // Ctrl+C: egui turns it into Copy; the shell wants ^C.
-                        bytes.push(0x03);
+                        type_byte(session, &mut bytes, 0x03);
                     }
                 }
-                Event::Cut if !mac => bytes.push(0x18),
+                Event::Cut if !mac => type_byte(session, &mut bytes, 0x18),
                 Event::Key {
                     key,
                     pressed: true,

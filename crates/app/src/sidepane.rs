@@ -842,6 +842,22 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> O
         "No second login, one-time code or key touch: another channel on the same \
          connection. Applies to terminals opened from now on.",
     );
+    ui.horizontal(|ui| {
+        ui.label("Escape character");
+        ui.add(
+            egui::TextEdit::singleline(&mut s.escape_char)
+                .hint_text("~")
+                .desired_width(48.0),
+        )
+        .on_hover_text(
+            "As OpenSSH's: typed first on a line, then . ends the connection, C opens a \
+             command line for forwards, # lists them, ? lists them all. One character, \
+             ^ and a letter (^] is Ctrl+]), or none. Applies to terminals opened from now on.",
+        );
+    });
+    if let Err(e) = crate::escape::parse_escape_char(&s.escape_char) {
+        ui.weak(format!("Not used: {e}; ~ is used instead."));
+    }
     ui.checkbox(
         &mut s.desktop_notifications,
         "Desktop notifications from programs (OSC 9, OSC 777)",
