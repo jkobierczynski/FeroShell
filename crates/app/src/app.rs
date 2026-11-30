@@ -374,6 +374,10 @@ enum Action {
     DuplicateProfile(String),
     DeleteProfile(String),
     Connect(Profile),
+    /// File › Recent connections: connect to this name or destination.
+    ConnectRecent(String),
+    /// File › Recent connections › Clear this list.
+    ClearRecent,
     CloseTab(u64),
     ForceCloseTab(u64),
     Reconnect(u64),
@@ -1263,6 +1267,25 @@ impl App {
         self.status_feed
             .as_ref()
             .map_or(crate::stats::Shown::NoServer, crate::stats::Feed::shown)
+    }
+
+    /// Put a connection first in File › Recent connections, under the name
+    /// it is found by again: its own (a saved connection, a
+    /// `~/.ssh/config` host) when that leads back to the same place, else
+    /// its `user@host:port`.
+    fn note_recent(&mut self, p: &Profile) {
+        let dest = p.destination();
+        let by_name = !p.name.trim().is_empty()
+            && resolve_destination(
+                &p.name,
+                &self.profiles,
+                &self.ssh_config,
+                &self.default_user,
+            )
+            .destination()
+                == dest;
+        let label = if by_name { p.name.clone() } else { dest };
+        self.settings.settings.note_recent(&label);
     }
 
     /// The tab strip's and rail's colours.
@@ -2226,6 +2249,7 @@ impl App {
             window_colours: st.window_colours,
         };
         let workspaces = crate::workspace::list(&self.workspaces_dir());
+        let recent = self.settings.settings.recent.clone();
         let tab_count = self.tab_groups().len();
         // Actions the menus add themselves (not through `act`).
         let mut pushed: Vec<Action> = Vec::new();
@@ -2265,6 +2289,26 @@ impl App {
                     has_tab,
                     Action::Reconnect(id),
                 );
+                // FeroSSH's: the last eight, numbered, newest first.
+                ui.menu_button("Recent connections", |ui| {
+                    if recent.is_empty() {
+                        ui.add_enabled(false, egui::Button::new("(none yet)"));
+                    }
+                    for (n, dest) in recent.iter().enumerate() {
+                        if ui.button(format!("{} {dest}", n + 1)).clicked() {
+                            pushed.push(Action::ConnectRecent(dest.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(!recent.is_empty(), egui::Button::new("Clear this list"))
+                        .clicked()
+                    {
+                        pushed.push(Action::ClearRecent);
+                        ui.close();
+                    }
+                });
                 ui.separator();
                 act(
                     ui,
@@ -4267,7 +4311,18 @@ impl App {
                     }
                 }
                 Action::DeleteProfile(id) => self.modal = Some(Modal::ConfirmDelete(id)),
+                Action::ConnectRecent(dest) => {
+                    let p = resolve_destination(
+                        &dest,
+                        &self.profiles,
+                        &self.ssh_config,
+                        &self.default_user,
+                    );
+                    self.actions.push(Action::Connect(p));
+                }
+                Action::ClearRecent => self.settings.settings.recent.clear(),
                 Action::Connect(p) => {
+                    self.note_recent(&p);
                     self.open_tab(ctx, p);
                     if !self.settings.settings.tools_pinned {
                         self.side_pane_open = false;
@@ -4342,12 +4397,14 @@ impl App {
                     self.side_pane_open = true;
                 }
                 Action::ConnectSplit(p) => {
+                    self.note_recent(&p);
                     self.split(ctx, p, Dir::Right, None);
                 }
                 Action::ConnectGroup(list) => {
                     let mut group = None;
                     let mut ids = Vec::new();
                     for p in list.into_iter().take(MAX_PANES) {
+                        self.note_recent(&p);
                         let t = self.new_terminal(ctx, p, group, None);
                         group = Some(t.group);
                         ids.push(t.id);

@@ -234,6 +234,20 @@ find = ["Ctrl+Shift+F", "F4"]
 split-right = []        # no key
 ```
 
+## Recent connections
+
+**File › Recent connections** lists the last eight places you connected
+to, newest first, as in FeroSSH. Each is shown by the name it is found
+by again: a saved connection's or `~/.ssh/config` host's name, or the
+`user@host:port` you typed in Connect to… or on the command line. Pick
+one to connect again in a new tab. *Clear this list* empties it. The list
+is kept in `settings.toml` (`recent = [...]`), so it survives a restart.
+
+A typed destination comes back with the defaults: agent login, and
+`~/.ssh/config` applied as `ssh` would. Options you set only for that
+one connection in Connect to… (a key file, a password login) are not kept
+with it. Save the connection if you want those.
+
 ## Tools rail
 
 A strip of icons along the window's left edge opens the side pane's tools:
