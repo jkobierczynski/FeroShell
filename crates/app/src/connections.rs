@@ -42,12 +42,15 @@ fn hop(p: &Profile) -> String {
         other => format!("{other:?}"),
     };
     format!(
-        "{}@{}:{} auth={auth} rsa={} keepalive={}",
+        "{}@{}:{} auth={auth} rsa={} keepalive={} agent={}",
         p.user,
         p.host.to_ascii_lowercase(),
         p.port,
         p.allow_rsa_sha2,
         p.keepalive_secs,
+        // sshd gives every shell of a connection the agent once one asked:
+        // a terminal without forwarding must not share such a connection.
+        p.forward_agent,
     )
 }
 

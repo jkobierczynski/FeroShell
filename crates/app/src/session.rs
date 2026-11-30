@@ -326,6 +326,8 @@ pub enum Prompt {
         /// The command line.
         line: String,
     },
+    /// A program on the server asks the forwarded agent for a signature.
+    AgentSign(crate::agent_fwd::Question),
     /// The password of a proxy's user (kept in memory, never stored).
     ProxyPassword {
         /// The proxy, as its URL.
@@ -351,6 +353,8 @@ pub enum Answer {
     Responses(Vec<Zeroizing<String>>),
     /// Allowed (`true`) or not, for a yes-or-no prompt.
     Allow(bool),
+    /// About a forwarded agent's signature.
+    Sign(crate::agent_fwd::Decision),
     /// Dialog cancelled.
     Cancel,
 }
@@ -1205,6 +1209,18 @@ impl crate::view::TermIo for SessionHandle {
     }
 }
 
+impl crate::agent_fwd::Asker for Shared {
+    fn ask_sign(&self, q: crate::agent_fwd::Question) -> BoxFuture<'_, crate::agent_fwd::Decision> {
+        Box::pin(async move {
+            match self.ask(Prompt::AgentSign(q)).await {
+                Answer::Sign(d) => d,
+                // Closed or replaced: no.
+                _ => crate::agent_fwd::Decision::Refuse,
+            }
+        })
+    }
+}
+
 /// Asks the UI about unknown host keys.
 struct UiHostKeys(Arc<Shared>);
 
@@ -1357,9 +1373,23 @@ async fn run(
         .as_deref()
         .filter(|_| cfg.reattach_tmux.is_none())
         .and_then(crate::shell::start_in);
+    let agent = cfg.profile.forward_agent;
+    if agent {
+        let f = session.agent_forwarding(|| {
+            crate::agent_fwd::Forwarding::new(
+                format!("{}@{}", cfg.profile.user, cfg.profile.host),
+                cfg.profile.allow_rsa_sha2,
+                Arc::new(SystemAgent),
+            )
+        });
+        let asker: Arc<dyn crate::agent_fwd::Asker> = shared.clone();
+        f.add_asker(&asker);
+    }
     let channel = match (&tmux_profile, &start) {
-        (Some(command), _) | (None, Some(command)) => session.open_exec(command, Some(&pty)).await,
-        (None, None) => session.open_shell(&pty).await,
+        (Some(command), _) | (None, Some(command)) => {
+            session.open_with_agent(Some(command), &pty, agent).await
+        }
+        (None, None) => session.open_with_agent(None, &pty, agent).await,
     }
     .map_err(other)?;
     let summary = {

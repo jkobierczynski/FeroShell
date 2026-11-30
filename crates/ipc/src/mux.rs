@@ -388,6 +388,7 @@ fn opened_stream(msg: &Message) -> Option<u32> {
         | Message::OpenTunnel { chan, .. }
         | Message::OpenTransport { chan, .. }
         | Message::OpenAgent { chan }
+        | Message::AgentChannel { chan }
         | Message::Incoming { chan, .. }
         | Message::Sftp {
             op: SftpOp::Upload { chan, .. } | SftpOp::Download { chan, .. },

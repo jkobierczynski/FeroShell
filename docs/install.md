@@ -755,7 +755,7 @@ reading the config runs nothing.
 Not supported yet: a `ProxyCommand` that needs a shell (such hosts are
 marked and do not connect, rather than connecting around the proxy), and
 keywords such as
-`RemoteCommand`, `ForwardAgent`, `CertificateFile` or
+`RemoteCommand`, `CertificateFile` or
 `StrictHostKeyChecking`; hovering a host lists the ones it sets that
 FeroShell does not use. Host keys are always checked against
 `known_hosts`, and an unknown key is always asked about.
@@ -871,6 +871,33 @@ warns when a forward is reachable from other machines. Remote forwards
 listen on the server's localhost; anything else is up to the server's
 `GatewayPorts` setting. The server must allow forwarding
 (`AllowTcpForwarding`, on by default in OpenSSH).
+
+## Agent forwarding
+
+*Forward the SSH agent* (session editor, Advanced; or `ForwardAgent yes` in
+`~/.ssh/config`) lets programs on the host use the keys in your own agent
+(`ssh-add`; on Windows the OpenSSH agent service), for example to log in to
+another server or to sign a git commit. Off by default.
+
+- **Every signature asks you first.** The question names the host that
+  asks, the key (type, fingerprint, comment) and what it is for: a login as
+  some user to another server (with that server's host key when its ssh
+  says), or an SSHSIG signature such as git's. *Sign once*, *Refuse*, or
+  *Refuse all from this connection* (until you reconnect). Questions come
+  one at a time; more than four waiting are refused at once.
+- **Only logins and SSHSIG signatures** are signed, with keys your agent
+  listed. Anything else a program asks of the agent (other data, adding,
+  removing or locking keys, extensions) is refused without asking. RSA keys
+  are only used when the session allows them, never with SHA-1.
+- **Only your agent**, never a key file, as in OpenSSH: a session that logs
+  in with a key file forwards the agent, not that key. Without an agent the
+  host sees an empty list.
+- The sandboxed worker passes the agent channels to the window unread; it
+  holds no key and no agent connection.
+- The server's agent socket belongs to the connection: with shared
+  connections, every terminal on it sees `SSH_AUTH_SOCK`. A session without
+  forwarding therefore never shares a connection with one that forwards.
+- A host that asks for an agent no session offered is refused.
 
 ## Escape sequences
 

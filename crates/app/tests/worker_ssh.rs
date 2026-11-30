@@ -339,6 +339,7 @@ async fn agent_shell_tunnel(
             chan,
             command: Some("echo sandboxed-$((6*7))".into()),
             pty: None,
+            agent: false,
         })
         .await
         .unwrap();
@@ -377,4 +378,54 @@ async fn agent_shell_tunnel(
         panic!("no data through the tunnel")
     };
     assert!(banner.starts_with(b"SSH-2.0-"), "{banner:?}");
+
+    // Agent forwarding: the server's agent channel reaches the window
+    // unread, as a stream of its own; the window answers it.
+    let mut shell = mux.open_stream();
+    let chan = shell.id();
+    let m = mux.clone();
+    let mut open = tokio::spawn(async move {
+        m.request(|req| Message::OpenShell {
+            req,
+            chan,
+            command: Some("ssh-add -l; echo rc=$?".into()),
+            pty: None,
+            agent: true,
+        })
+        .await
+    });
+    let mut opened = false;
+    let mut answered = false;
+    let mut out = Vec::new();
+    while !(answered && opened && String::from_utf8_lossy(&out).contains("rc=")) {
+        tokio::select! {
+            r = &mut open, if !opened => {
+                assert_eq!(r.unwrap().unwrap(), Reply::Done);
+                opened = true;
+            }
+            Inbound { msg, stream } = next(inbound) => {
+                let Message::AgentChannel { .. } = msg else { panic!("unexpected {msg:?}") };
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut io = stream.unwrap().into_io();
+                let mut len = [0u8; 4];
+                io.read_exact(&mut len).await.unwrap();
+                let mut req = vec![0u8; u32::from_be_bytes(len) as usize];
+                io.read_exact(&mut req).await.unwrap();
+                assert_eq!(req, [11], "a request for identities");
+                io.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]).await.unwrap();
+                io.flush().await.unwrap();
+                answered = true;
+            }
+            ev = tokio::time::timeout(WAIT, shell.next()), if opened => {
+                if let Some(StreamEvent::Data(d)) = ev.unwrap() {
+                    out.extend(d);
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        text.contains("no identities") && text.contains("rc=1"),
+        "{text}"
+    );
 }
