@@ -135,6 +135,9 @@ pub struct Transfer {
     pub sync: bool,
     /// Bookmarks, in the order made.
     pub bookmarks: Vec<Bookmark>,
+    /// Compare SHA-256 sums on both ends after each transfer (FeroSSH's
+    /// `VerifyTransfers`); a resumed transfer is checked regardless.
+    pub verify: bool,
 }
 
 impl Default for Transfer {
@@ -147,6 +150,7 @@ impl Default for Transfer {
             share: 50.0,
             sync: false,
             bookmarks: Vec::new(),
+            verify: false,
         }
     }
 }

@@ -1442,6 +1442,11 @@ impl ChannelWriter {
         Ok(())
     }
 
+    /// No more input: the program reading it sees the end.
+    pub fn eof(&self) {
+        self.sender.eof();
+    }
+
     /// Close the channel.
     ///
     /// # Errors

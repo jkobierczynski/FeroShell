@@ -582,6 +582,41 @@ impl Shared {
     }
 }
 
+/// Opens exec channels on a session while it is connected; see
+/// [`SessionHandle::exec_opener`].
+#[derive(Clone)]
+pub struct ExecOpener {
+    cmd: mpsc::WeakUnboundedSender<Cmd>,
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for ExecOpener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecOpener").finish_non_exhaustive()
+    }
+}
+
+impl ExecOpener {
+    /// Run `command` on a new exec channel (no PTY), as
+    /// [`SessionHandle::open_exec`].
+    pub fn open(
+        &self,
+        command: String,
+    ) -> oneshot::Receiver<Result<crate::remote::Channel, String>> {
+        let (tx, rx) = oneshot::channel();
+        let connected = matches!(lock(&self.shared.status).clone(), Status::Connected(_));
+        match self.cmd.upgrade().filter(|_| connected) {
+            Some(cmd) => {
+                let _ = cmd.send(Cmd::Exec(command, tx));
+            }
+            None => {
+                let _ = tx.send(Err("the session is not connected".into()));
+            }
+        }
+        rx
+    }
+}
+
 /// Handle to a running session. Dropping it ends the session.
 pub struct SessionHandle {
     terminal: Arc<Mutex<Terminal>>,
@@ -1122,6 +1157,16 @@ impl SessionHandle {
             let _ = tx.send(Err("the session is not connected".into()));
         }
         rx
+    }
+
+    /// Opens exec channels on this connection for as long as it lives,
+    /// without keeping it alive (for checks a transfer runs later).
+    #[must_use]
+    pub fn exec_opener(&self) -> ExecOpener {
+        ExecOpener {
+            cmd: self.cmd.downgrade(),
+            shared: self.shared.clone(),
+        }
     }
 
     /// The grid size in cells.

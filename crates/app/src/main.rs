@@ -17,6 +17,7 @@ mod agent_fwd;
 mod app;
 mod broadcast;
 mod cast;
+mod checksum;
 mod connections;
 mod connlog;
 mod connlog_ui;
