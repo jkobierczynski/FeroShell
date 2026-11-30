@@ -148,6 +148,7 @@ fails with "SSH worker: could not start …".
 | Settings, saved sessions | `~/.config/feroshell/` | `~/Library/Application Support/FeroShell/` | `%APPDATA%\FeroShell\` |
 | Known hosts (shared with OpenSSH) | `~/.ssh/known_hosts` | `~/.ssh/known_hosts` | `%USERPROFILE%\.ssh\known_hosts` |
 | Session logs and recordings | `~/.local/state/feroshell/logs/` | `~/Library/Logs/FeroShell/` | `%LOCALAPPDATA%\FeroShell\logs\` |
+| Connection log | `~/.local/state/feroshell/connections.log` | `~/Library/Application Support/FeroShell/connections.log` | `%LOCALAPPDATA%\FeroShell\connections.log` |
 | Remembered key passphrases (opt-in) | Secret Service (GNOME Keyring, KWallet) | Keychain | Credential Manager |
 
 Passwords are never stored.
@@ -505,6 +506,30 @@ notification shows as from Script Editor) and Windows PowerShell on
 Windows (a toast shown as from PowerShell). The texts are passed as
 arguments or environment variables, never through a shell, with control
 characters removed and cut to 80/300 characters.
+
+## Connection log
+
+The Connection log tool (the list icon on the tools rail, below Port
+forwards) lists every connection as FeroSSH's does: one row each time a
+connection is made, ends, drops or fails, newest first. The columns are
+Time, Event (Connected, Disconnected, Lost, Failed), Connection, Address,
+Type, Via (jump hosts or proxy), Host key (`ED25519 SHA256:…`) and
+Details. Details says how long the connection was up and why it ended:
+"Up 15 min. The shell exited.", "Up 2 h 05 min. Closed in FeroShell.",
+"Connection refused.", or the server's own reason.
+
+- Click a heading to sort by that column; click it again for the other
+  order.
+- Search with words, `-word` to leave rows out, or `"two words"`.
+- A double click or **Connect** opens the row's connection again.
+- **Save CSV** writes the rows shown to the download folder.
+- **Delete…** removes the rows shown, so search first to choose them.
+
+The file has one line per entry, in the same format as FeroSSH's
+`connections.log`, and only you can read it. It keeps the newest 20,000
+entries. `FEROSHELL_CONNECTION_LOG` sets another file. If FeroShell is
+killed rather than closed, the end of its open connections is not
+recorded.
 
 ## Logs and recordings
 

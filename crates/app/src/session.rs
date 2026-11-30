@@ -475,6 +475,9 @@ struct Shared {
     forwards: Arc<Mutex<Vec<ForwardInfo>>>,
     /// Reached the shell at some point.
     was_connected: AtomicBool,
+    /// The host key the server was accepted with ("ssh-ed25519
+    /// SHA256:…"), or its host certificate; for the connection log.
+    host_key: Mutex<String>,
     /// The forwards added to the tab that this session was to restore.
     extra_forwards: Vec<Forward>,
     log: SessionLog,
@@ -512,6 +515,7 @@ impl Shared {
             hop: Mutex::new(None),
             forwards: Arc::new(Mutex::new(Vec::new())),
             was_connected: AtomicBool::new(false),
+            host_key: Mutex::new(String::new()),
             extra_forwards,
             log,
             serial: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
@@ -709,6 +713,13 @@ impl SessionHandle {
             escapes: Mutex::default(),
             _cancel: cancel_tx,
         }
+    }
+
+    /// The host key the server was accepted with, for the connection
+    /// log: "ssh-ed25519 SHA256:…" or "host certificate: CA …, key ID …";
+    /// empty before the login.
+    pub fn host_key(&self) -> String {
+        lock(&self.shared.host_key).clone()
     }
 
     /// The jump host being connected or authenticated with, while that
@@ -1480,6 +1491,14 @@ async fn run(
             "{} · {} · {}{cert}{sandbox}{joined}{legacy}",
             n.kex, n.host_key, n.cipher
         )
+    };
+    *lock(&shared.host_key) = {
+        let n = session.negotiated();
+        if n.host_cert.is_empty() {
+            n.host_key_fingerprint.clone()
+        } else {
+            format!("host certificate: {}", n.host_cert)
+        }
     };
     shared.set_status(Status::Connected(summary));
     let mut forwarder = Forwarder::new(

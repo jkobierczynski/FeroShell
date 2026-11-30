@@ -265,6 +265,10 @@ pub struct Negotiated {
     /// The host certificate the server proved itself with ("CA SHA256:…,
     /// key ID …"); empty when it showed a plain key.
     pub host_cert: String,
+    /// The plain host key it was accepted with: its type and SHA-256
+    /// fingerprint ("ED25519 SHA256:…", as FeroSSH shows it); empty with a
+    /// certificate.
+    pub host_key_fingerprint: String,
 }
 
 /// Why a connection ended.
@@ -985,6 +989,7 @@ fn w_reply(w: &mut W, reply: &Reply) {
             w.str(&n.cipher);
             w.str(&n.mac);
             w.str(&n.host_cert);
+            w.str(&n.host_key_fingerprint);
         }
         Reply::Auth(a) => {
             w.u8(3);
@@ -1047,6 +1052,7 @@ fn r_reply(r: &mut R<'_>) -> Res<Reply> {
             cipher: r.str()?,
             mac: r.str()?,
             host_cert: r.str()?,
+            host_key_fingerprint: r.str()?,
         }),
         3 => Reply::Auth(match r.u8()? {
             0 => AuthResult::Success,

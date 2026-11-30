@@ -100,6 +100,12 @@ pub struct Paths {
     /// `~/Library/Logs/FeroShell` on macOS, `%LOCALAPPDATA%\FeroShell\logs`
     /// on Windows. `FEROSHELL_LOG_DIR` overrides it.
     pub log_dir: PathBuf,
+    /// The connection log, `connections.log`: next to the default log
+    /// folder (`$XDG_STATE_HOME/feroshell` on Linux,
+    /// `%LOCALAPPDATA%\FeroShell` on Windows) and in the config directory
+    /// on macOS. In the config directory too when `FEROSHELL_CONFIG_DIR`
+    /// is set; `FEROSHELL_CONNECTION_LOG` overrides it.
+    pub connection_log: PathBuf,
 }
 
 impl Paths {
@@ -124,7 +130,23 @@ impl Paths {
                     .join("feroshell")
             }
         });
+        let connection_log = env_path("FEROSHELL_CONNECTION_LOG").unwrap_or_else(|| {
+            let dir = if env_path("FEROSHELL_CONFIG_DIR").is_some() || cfg!(target_os = "macos") {
+                config_dir.clone()
+            } else if cfg!(windows) {
+                env_path("LOCALAPPDATA")
+                    .unwrap_or_else(|| home.join("AppData").join("Local"))
+                    .join("FeroShell")
+            } else {
+                env_path("XDG_STATE_HOME")
+                    .filter(|p| p.is_absolute())
+                    .unwrap_or_else(|| home.join(".local").join("state"))
+                    .join("feroshell")
+            };
+            dir.join("connections.log")
+        });
         Some(Self {
+            connection_log,
             config_dir,
             known_hosts: env_path("FEROSHELL_KNOWN_HOSTS")
                 .unwrap_or_else(|| home.join(".ssh").join("known_hosts")),
