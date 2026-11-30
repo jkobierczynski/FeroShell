@@ -493,6 +493,9 @@ pub struct App {
     save_workspace: Option<(String, bool)>,
     /// A workspace to open on the next frame (the last layout, at start).
     pending_workspace: Option<crate::workspace::Workspace>,
+    /// The side pane's page and whether it was open before the command
+    /// palette took it (it goes back after a run or Close).
+    palette_return: Option<(Page, bool)>,
     /// What the command line asked for, run from the second frame on.
     startup_actions: Vec<Action>,
     /// The window colours applied to egui now (set again when they change).
@@ -604,6 +607,7 @@ impl App {
             save_workspace: None,
             pending_workspace: None,
             startup_actions: Vec::new(),
+            palette_return: None,
             ui_colours: None,
             toasts: Vec::new(),
             font_family,
@@ -865,7 +869,7 @@ impl App {
             out.push(PaletteEntry {
                 target: Target::Session(p.id.clone()),
                 title: p.name.clone(),
-                detail: format!("connect · {}", p.destination()),
+                detail: p.destination(),
                 keys: String::new(),
             });
         }
@@ -873,7 +877,7 @@ impl App {
             out.push(PaletteEntry {
                 target: Target::Host(h.profile.id.clone()),
                 title: h.profile.name.clone(),
-                detail: format!("connect · ~/.ssh/config · {}", h.profile.destination()),
+                detail: h.profile.destination(),
                 keys: String::new(),
             });
         }
@@ -881,7 +885,7 @@ impl App {
             out.push(PaletteEntry {
                 target: Target::Workspace(name.clone()),
                 title: name,
-                detail: "open workspace".to_owned(),
+                detail: String::new(),
                 keys: String::new(),
             });
         }
@@ -3938,16 +3942,6 @@ impl App {
                 None => {}
             }
         }
-        if let Some(p) = &mut self.palette {
-            match p.show(ctx, &self.settings.settings.palette_recent) {
-                Some(Some(target)) => {
-                    self.palette = None;
-                    self.run_target(&target);
-                }
-                Some(None) => self.palette = None,
-                None => {}
-            }
-        }
         if let Some(ed) = &mut self.key_editor {
             match ed.show(ctx, &mut self.keymap) {
                 Some(EditorOutcome::Changed) => {
@@ -4587,7 +4581,14 @@ impl App {
                     }
                 }
                 Action::Palette => {
+                    // A tool of the side pane, as in FeroSSH; after a run
+                    // the pane goes back to what it showed.
+                    if !(self.side_pane_open && self.side_pane.page == Page::Palette) {
+                        self.palette_return = Some((self.side_pane.page, self.side_pane_open));
+                    }
                     self.palette = Some(PaletteState::new(self.palette_entries()));
+                    self.side_pane.page = Page::Palette;
+                    self.side_pane_open = true;
                 }
                 Action::KeyBindings => self.key_editor = Some(KeyEditor::default()),
                 Action::OpenWorkspace(name) => {
@@ -4935,7 +4936,6 @@ impl eframe::App for App {
         let modal_open = self.editor.is_some()
             || self.quick.is_some()
             || self.modal.is_some()
-            || self.palette.is_some()
             || self.key_editor.is_some()
             || self
                 .active_tab()
@@ -4971,10 +4971,20 @@ impl eframe::App for App {
             self.toast(format!("Logging stopped, cannot write {path}: {e}"));
         }
         if self.settings.settings.tools_rail {
+            let keys = [
+                (Page::Sessions, Command::ShowSessions),
+                (Page::Live, Command::Sessions),
+                (Page::Files, Command::ShowFiles),
+                (Page::Forwards, Command::ShowForwards),
+                (Page::Palette, Command::Palette),
+            ]
+            .into_iter()
+            .filter_map(|(p, c)| self.keymap.menu_label(c).map(|k| (p, k)))
+            .collect();
             let look = crate::rail::Look {
                 open: self.side_pane_open.then_some(self.side_pane.page),
                 pinned: self.settings.settings.tools_pinned,
-                mac: cfg!(target_os = "macos"),
+                keys,
             };
             let clicked = egui::Panel::left("rail")
                 .resizable(false)
@@ -4987,12 +4997,14 @@ impl eframe::App for App {
                         .inner_margin(0)
                         .fill(crate::ui_colours::c32(self.palette().strip)),
                 )
-                .show(ui, |ui| crate::rail::show(ui, look))
+                .show(ui, |ui| crate::rail::show(ui, &look))
                 .inner;
             match clicked {
                 Some(crate::rail::RailItem::Tool(page)) => {
                     if self.side_pane_open && self.side_pane.page == page {
                         self.side_pane_open = false;
+                    } else if page == Page::Palette {
+                        self.actions.push(Action::Palette);
                     } else {
                         self.side_pane.page = page;
                         self.side_pane_open = true;
@@ -5029,6 +5041,18 @@ impl eframe::App for App {
             } else {
                 Vec::new()
             };
+            let tool_count = match self.side_pane.page {
+                Page::Live => Some(session_rows.len()),
+                Page::Palette => self
+                    .palette
+                    .as_ref()
+                    .map(|p| p.count(&self.settings.settings.palette_recent)),
+                Page::Forwards => self
+                    .tabs
+                    .get(self.active)
+                    .map(|t| t.session.forwards().len()),
+                _ => None,
+            };
             let r = egui::Panel::left("side")
                 .resizable(true)
                 .default_size(self.settings.settings.side_pane_width)
@@ -5040,6 +5064,7 @@ impl eframe::App for App {
                         self.ssh_config.hosts(),
                         &mut self.settings.settings,
                         &files,
+                        tool_count,
                     );
                     if self.side_pane.page == Page::Live
                         && let Some(pick) = self.session_mgr.show(ui, &session_rows)
@@ -5055,6 +5080,26 @@ impl eframe::App for App {
                                 // question is asked).
                                 self.actions.push(Action::Show(id));
                                 self.actions.push(Action::ClosePane(id));
+                            }
+                        }
+                    }
+                    if self.side_pane.page == Page::Palette {
+                        if self.palette.is_none() {
+                            self.palette = Some(PaletteState::new(self.palette_entries()));
+                        }
+                        let recent = self.settings.settings.palette_recent.clone();
+                        if let Some(p) = &mut self.palette
+                            && let Some(done) = p.show_in(ui, &recent)
+                        {
+                            self.palette = None;
+                            let (page, open) = self
+                                .palette_return
+                                .take()
+                                .unwrap_or((Page::Sessions, false));
+                            self.side_pane.page = page;
+                            self.side_pane_open = open;
+                            if let Some(target) = done {
+                                self.run_target(&target);
                             }
                         }
                     }
@@ -5097,7 +5142,6 @@ impl eframe::App for App {
                 Some(PaneAction::Duplicate(id)) => self.actions.push(Action::DuplicateProfile(id)),
                 Some(PaneAction::Delete(id)) => self.actions.push(Action::DeleteProfile(id)),
                 Some(PaneAction::New) => self.actions.push(Action::NewProfile),
-                Some(PaneAction::QuickConnect) => self.actions.push(Action::QuickConnect),
                 Some(PaneAction::OpenLogFolder) => self.actions.push(Action::OpenLogFolder),
                 Some(PaneAction::Play(p)) => self.actions.push(Action::Play(p)),
                 Some(PaneAction::ConnectConfig(id)) => {

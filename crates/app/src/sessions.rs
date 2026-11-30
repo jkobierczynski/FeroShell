@@ -113,14 +113,20 @@ impl Manager {
         }
     }
 
-    /// Draw the tool. Returns what was asked for, if anything.
+    /// Draw the tool, as FeroSSH's: the search line, the sessions as a
+    /// table (Session · Kind · Tab · State · Details), and Show, Rename,
+    /// Hide and Close… along the bottom. Returns what was asked for.
     pub fn show(&mut self, ui: &mut egui::Ui, rows: &[Row]) -> Option<Pick> {
+        use crate::toolpane::{self, Column};
+        const COLUMNS: [Column; 5] = [
+            Column::grows("Session", 150.0),
+            Column::fixed("Kind", 46.0),
+            Column::fixed("Tab", 50.0),
+            Column::fixed("State", 84.0),
+            Column::grows("Details", 120.0),
+        ];
         let mut pick = None;
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("Search sessions")
-                .desired_width(f32::INFINITY),
-        );
+        let search = toolpane::search(ui, &mut self.filter, "Search sessions");
         let shown: Vec<&Row> = rows.iter().filter(|r| r.matches(&self.filter)).collect();
         if self
             .selected
@@ -162,27 +168,34 @@ impl Manager {
             }
         }
         ui.add_space(4.0);
-        let buttons_height = ui.spacing().interact_size.y + 12.0;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height((ui.available_height() - buttons_height).max(60.0))
-            .show(ui, |ui| {
-                if rows.is_empty() {
-                    ui.weak("No sessions are open.");
-                } else if shown.is_empty() {
-                    ui.weak("No session matches.");
-                }
-                for r in &shown {
-                    if let Some(p) = self.row(ui, r) {
-                        pick = Some(p);
-                    }
-                }
-            });
-        ui.separator();
         let sel = self
             .selected
             .and_then(|s| shown.iter().find(|r| r.id == s).copied());
-        ui.horizontal(|ui| {
+        let listed = toolpane::list(ui, |ui| {
+            let x = toolpane::header(ui, &COLUMNS);
+            let mut out = None;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for r in &shown {
+                        if let Some(p) = self.row(ui, &x, r) {
+                            out = Some(p);
+                        }
+                    }
+                    if rows.is_empty() || shown.is_empty() {
+                        ui.add_space(6.0);
+                        ui.weak(if rows.is_empty() {
+                            "  No sessions are open."
+                        } else {
+                            "  No session matches."
+                        });
+                    }
+                    toolpane::rest(ui, &x);
+                });
+            out
+        });
+        toolpane::buttons(ui, |ui| {
             ui.add_enabled_ui(sel.is_some(), |ui| {
                 if ui.button("Show").clicked()
                     && let Some(r) = sel
@@ -203,104 +216,96 @@ impl Manager {
                 {
                     pick = Some(Pick::Hide(r.id));
                 }
-                if ui.button("Close").clicked()
+                if ui.button("Close…").clicked()
                     && let Some(r) = sel
                 {
                     pick = Some(Pick::Close(r.id));
                 }
             });
         });
-        pick
+        listed.or(pick)
     }
 
-    /// One session: its name (or the field renaming it) and kind, then its
-    /// tab, state and notes.
-    fn row(&mut self, ui: &mut egui::Ui, r: &Row) -> Option<Pick> {
+    /// One session as a table row; while it is being renamed, its name is
+    /// an edit field over the Session column.
+    fn row(&mut self, ui: &mut egui::Ui, x: &[f32], r: &Row) -> Option<Pick> {
         let mut pick = None;
         let selected = self.selected == Some(r.id);
-        let frame = egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(6, 4))
-            .corner_radius(4.0)
-            .fill(if selected {
-                ui.visuals().selection.bg_fill.gamma_multiply(0.5)
-            } else {
-                Color32::TRANSPARENT
-            });
-        let inner = frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if let Some((id, name, first)) = &mut self.editing
-                    && *id == r.id
-                {
-                    let out = egui::TextEdit::singleline(name)
-                        .desired_width(ui.available_width() - 40.0)
-                        .show(ui);
-                    let field = &out.response;
-                    if std::mem::take(first) {
-                        field.request_focus();
-                        let mut state = out.state.clone();
-                        state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(0),
-                                egui::text::CCursor::new(name.chars().count()),
-                            )));
-                        state.store(ui.ctx(), field.id);
-                    }
-                    let (enter, esc) = ui.input(|i| {
-                        (
-                            i.key_pressed(egui::Key::Enter),
-                            i.key_pressed(egui::Key::Escape),
-                        )
-                    });
-                    if enter || (field.lost_focus() && !esc) {
-                        pick = Some(Pick::Name(r.id, clean_name(name)));
-                        self.editing = None;
-                    } else if esc {
-                        self.editing = None;
-                    }
-                } else {
-                    let mut title = RichText::new(&r.title);
-                    if r.active {
-                        title = title.strong();
-                    }
-                    if r.named {
-                        title = title.italics();
-                    }
-                    ui.add(egui::Label::new(title).truncate());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(r.kind);
-                });
-            });
-            let colour = match r.health {
-                Health::Up => Color32::from_rgb(0x50, 0xc0, 0x70),
-                Health::Busy => Color32::from_rgb(0xe0, 0xa0, 0x40),
-                Health::Down => Color32::from_rgb(0xe0, 0x50, 0x50),
-                Health::Off => ui.visuals().weak_text_color(),
-            };
-            let place = match r.place {
-                Place::Tab { n, panes: 1 } => format!("tab {n}"),
-                Place::Tab { n, panes } => format!("tab {n}, {panes} panes"),
-                Place::Hidden => "hidden".to_owned(),
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.weak(format!("{place} · "));
-                ui.label(RichText::new(&r.state).color(crate::ui_colours::on(ui, colour)));
-                for n in &r.notes {
-                    ui.weak(format!(" · {n}"));
-                }
-            });
-            if r.destination != r.title {
-                ui.add(egui::Label::new(RichText::new(&r.destination).weak()).truncate());
+        let colour = match r.health {
+            Health::Up => Color32::from_rgb(0x50, 0xc0, 0x70),
+            Health::Busy => Color32::from_rgb(0xe0, 0xa0, 0x40),
+            Health::Down => Color32::from_rgb(0xe0, 0x50, 0x50),
+            Health::Off => ui.visuals().weak_text_color(),
+        };
+        let tab = match r.place {
+            Place::Tab { n, .. } => n.to_string(),
+            Place::Hidden => "hidden".to_owned(),
+        };
+        let mut details = r.notes.clone();
+        if let Place::Tab { panes, .. } = r.place
+            && panes > 1
+        {
+            details.insert(0, format!("{panes} panes"));
+        }
+        if r.destination != r.title {
+            details.insert(0, r.destination.clone());
+        }
+        let mut title = RichText::new(&r.title);
+        if r.active {
+            title = title.strong();
+        }
+        if r.named {
+            title = title.italics();
+        }
+        let editing = self.editing.as_ref().is_some_and(|(id, ..)| *id == r.id);
+        let cells = vec![
+            if editing { RichText::new("") } else { title },
+            RichText::new(r.kind),
+            RichText::new(tab),
+            RichText::new(&r.state).color(crate::ui_colours::on(ui, colour)),
+            RichText::new(details.join(" · ")),
+        ];
+        let resp = crate::toolpane::row(ui, r.id, x, cells, selected);
+        if editing && let Some((_, name, first)) = &mut self.editing {
+            let cell = egui::Rect::from_min_max(
+                egui::pos2(x[0] + 1.0, resp.rect.top()),
+                egui::pos2(x[1] - 1.0, resp.rect.bottom()),
+            );
+            let out = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(cell), |ui| {
+                    egui::TextEdit::singleline(name)
+                        .desired_width(cell.width())
+                        .margin(egui::Margin::symmetric(4, 1))
+                        .show(ui)
+                })
+                .inner;
+            let field = &out.response;
+            if std::mem::take(first) {
+                field.request_focus();
+                let mut state = out.state.clone();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(name.chars().count()),
+                    )));
+                state.store(ui.ctx(), field.id);
             }
-        });
-        let resp = ui.interact(
-            inner.response.rect,
-            ui.scope_id().with(("session-row", r.id)),
-            egui::Sense::click(),
-        );
+            let (enter, esc) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if enter || (field.lost_focus() && !esc) {
+                pick = Some(Pick::Name(r.id, clean_name(name)));
+                self.editing = None;
+            } else if esc {
+                self.editing = None;
+            }
+        }
+        let hover = format!("{}\n{}", r.destination, r.state);
+        let resp = resp.on_hover_text(hover);
         if resp.clicked() {
             self.selected = Some(r.id);
         }
@@ -322,7 +327,7 @@ impl Manager {
                 ui.close();
             }
             ui.separator();
-            if ui.button("Close").clicked() {
+            if ui.button("Close…").clicked() {
                 pick = Some(Pick::Close(r.id));
                 ui.close();
             }

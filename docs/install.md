@@ -206,15 +206,23 @@ type a capital letter. The **.\*** button makes it a regular expression
 selected when you open the bar, it starts with that text. Find works on
 plain terminals; in a tmux window use tmux's own search for now.
 
-**Command palette** (Ctrl+Shift+A, or Tools › Command palette) lists every
-menu action that applies right now, every saved session and every host
-from `~/.ssh/config`. Type a few letters in order, for example `splr` for
-*Split right* or `prod` for a host called `prod-db`; ↑ ↓ choose, Enter
-runs it. What you picked recently comes first.
+**Command palette** (Ctrl+Shift+A, Tools › Command palette, or the
+magnifying glass at the bottom of the tools rail) opens as a tool of the
+side pane, as in FeroSSH. It lists every menu action that applies right
+now, every saved connection, every host from `~/.ssh/config` and every
+workspace, as a table: *Name*, *Shortcut or details* (the key, or where a
+connection goes) and *From* (the menu, Connections, `~/.ssh/config`,
+Workspaces). Type a few letters in order, for example `splr` for *Split
+right* or `prod` for a host called `prod-db`; ↑ ↓ (and PgUp/PgDn) choose,
+Enter or *Run* runs it, Escape clears the search and then closes. What
+you picked recently comes first. After a run the side pane goes back to
+what it showed before.
 
-**Key bindings** (Settings › Key bindings…) lists every
-command with its keys. *Add key* waits for a key (Esc cancels), the ×
-on a key removes it, *Default* and *Reset all* go back to the defaults.
+**Key bindings** (Settings › Key bindings…) is a table of every command:
+*Action*, *Shortcut* (bold when changed), *Menu* and *Default*. Select a
+row; *Add key…* (or a double-click) waits for a key (Esc cancels),
+*Remove key* takes one of its keys off, *Default* puts its keys back, and
+*Reset all* does that for every command.
 Plain letters and Shift+letters are refused, since you could no longer
 type them into the terminal. Keys that programs in the terminal use (such
 as Ctrl+R in a shell) and keys that belong to another command ask first.
@@ -231,7 +239,13 @@ split-right = []        # no key
 A strip of icons along the window's left edge opens the side pane's tools:
 as in FeroSSH, the Connection manager (saved sessions), the Session manager
 (what is open now), File transfer (SFTP), Port forwards and Logs from the
-top, Settings and the pin at the bottom. Hover an icon for its name and shortcut; a click opens that
+top, the command palette and the pin at the bottom. Settings is a menu, as
+in FeroSSH (Settings › All settings… opens the settings page).
+
+Every tool looks like FeroSSH's: a heading with a count at the right, a
+search line, the list as a table with column titles, and the buttons
+along the bottom (the Connection manager: *Connect*, *New…*, *Edit…*,
+*Delete…*; Connect to… is in the File menu, Ctrl+Shift+N). Hover an icon for its name and shortcut; a click opens that
 tool, and a click on the open tool's icon closes it again. With the pin
 off (Settings › Keep tools open), an opened tool is a peek: a click in a
 terminal or connecting somewhere closes it again. Settings › Tools rail
@@ -537,10 +551,10 @@ can rewrite a log, its chain and the index together. Copy
 - **The Session manager** (the terminal-window icon, second on the tools
   rail; Tools › Session manager, Ctrl+Shift+L, ⌘L on macOS, or the
   *N hidden* button in the tab bar) lists every terminal open now, shown
-  or hidden: its name, kind (SSH, tmux, recording), where it is (tab
-  number, panes, hidden), its state (connected, logging in, dropped,
-  ended…) and what runs in it (shared connection, port forwards,
-  logging, recording, tmux). *Search sessions* filters as you type; in
+  or hidden, as FeroSSH's table: *Session* (its name), *Kind* (SSH, tmux,
+  recording), *Tab* (tab number, or hidden), *State* (connected, logging
+  in, dropped, ended…) and *Details* (where it goes, panes, shared
+  connection, port forwards, logging, recording, tmux). *Search sessions* filters as you type; in
   the search line ↑/↓ move, Enter shows the selected one and F2 renames
   it. A double-click or *Show* shows it; *Rename*, *Hide* and *Close* act
   on the selected one (also in its right-click menu).
@@ -748,8 +762,10 @@ Forwards run over a session's connection (and its jump hosts):
 
 Save forwards with a session (Edit… › Advanced › Port forwards); they start
 on connect. Tools › Port forwards (Ctrl+Shift+P) shows the current tab's
-forwards: where each listens, connections and bytes, the last error, and
-Stop / Start. Forwards added there belong to that tab only; they come back
+forwards as FeroSSH's table (*Connection*, *Type*, *Listen*, *To*,
+*State*); under it the selected one's details (where it listens,
+connections and bytes, the last error), and *Stop* / *Start* and *Remove*
+along the bottom. Forwards added there belong to that tab only; they come back
 after a reconnect unless you stopped them.
 
 Local and SOCKS forwards listen on 127.0.0.1 unless you put an address in

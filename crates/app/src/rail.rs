@@ -26,7 +26,8 @@ pub enum RailItem {
     Pin,
 }
 
-/// The tools, top to bottom; Settings sits at the bottom, above the pin.
+/// The tools, top to bottom; the command palette sits at the bottom, above
+/// the pin (FeroSSH's order). Settings is a menu, as in FeroSSH.
 const TOP: [Page; 5] = [
     Page::Sessions,
     Page::Live,
@@ -45,6 +46,7 @@ impl RailItem {
             RailItem::Tool(Page::Files) => "File transfer",
             RailItem::Tool(Page::Forwards) => "Port forwards",
             RailItem::Tool(Page::Settings) => "Settings",
+            RailItem::Tool(Page::Palette) => "Command palette",
             RailItem::Tool(Page::Logs) => "Logs and recordings",
             RailItem::Pin if pinned => "Tools stay open (click: a click in a terminal closes them)",
             RailItem::Pin => "Tools close after use (click: keep them open)",
@@ -53,33 +55,28 @@ impl RailItem {
 }
 
 /// What the rail shows.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Look {
     /// The open tool (highlighted).
     pub open: Option<Page>,
     /// Tools stay open.
     pub pinned: bool,
-    /// Whether the shortcuts use Cmd (macOS) or Ctrl+Shift.
-    pub mac: bool,
+    /// Each tool's shortcut as the key bindings have it now.
+    pub keys: Vec<(Page, String)>,
 }
 
-fn shortcut(item: RailItem, mac: bool) -> Option<String> {
-    let key = match item {
-        RailItem::Tool(Page::Sessions) => "B",
-        RailItem::Tool(Page::Live) => "S",
-        RailItem::Tool(Page::Files) => "F",
-        RailItem::Tool(Page::Forwards) => "P",
-        _ => return None,
+fn shortcut(item: RailItem, look: &Look) -> Option<&str> {
+    let RailItem::Tool(page) = item else {
+        return None;
     };
-    Some(if mac {
-        format!("⌘{key}")
-    } else {
-        format!("Ctrl+Shift+{key}")
-    })
+    look.keys
+        .iter()
+        .find(|(p, _)| *p == page)
+        .map(|(_, k)| k.as_str())
 }
 
 /// The buttons and where they go in a rail of `height` starting at
-/// `top`: the tools from the top, Settings and the pin from the bottom.
+/// `top`: the tools from the top, the palette and the pin from the bottom.
 #[must_use]
 pub fn layout(top: Pos2, height: f32) -> Vec<(RailItem, Rect)> {
     let pad = 4.0;
@@ -98,7 +95,7 @@ pub fn layout(top: Pos2, height: f32) -> Vec<(RailItem, Rect)> {
         })
         .collect();
     let last_top = out.last().map_or(top.y, |(_, r)| r.max.y);
-    for (n, item) in [RailItem::Pin, RailItem::Tool(Page::Settings)]
+    for (n, item) in [RailItem::Pin, RailItem::Tool(Page::Palette)]
         .into_iter()
         .enumerate()
     {
@@ -116,7 +113,7 @@ pub fn layout(top: Pos2, height: f32) -> Vec<(RailItem, Rect)> {
 }
 
 /// Draw the rail into `ui` (a narrow panel); returns the button clicked.
-pub fn show(ui: &mut egui::Ui, look: Look) -> Option<RailItem> {
+pub fn show(ui: &mut egui::Ui, look: &Look) -> Option<RailItem> {
     let area = ui.max_rect();
     let visuals = ui.visuals().clone();
     let text = visuals.text_color();
@@ -148,7 +145,7 @@ pub fn show(ui: &mut egui::Ui, look: Look) -> Option<RailItem> {
         }
         let colour = if on { text } else { text.gamma_multiply(0.6) };
         icon(painter, rect.shrink(8.0), item, colour, look.pinned);
-        let tip = match shortcut(item, look.mac) {
+        let tip = match shortcut(item, look) {
             Some(k) => format!("{} ({k})", item.name(look.pinned)),
             None => item.name(look.pinned).to_owned(),
         };
@@ -240,6 +237,12 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
                 );
             }
         }
+        // A magnifying glass (FeroSSH's Search glyph).
+        RailItem::Tool(Page::Palette) => {
+            let centre = at(0.42, 0.42);
+            p.circle_stroke(centre, w * 0.3, s);
+            p.line_segment([at(0.64, 0.64), at(0.95, 0.95)], Stroke::new(2.2, c));
+        }
         // A pushpin, filled when pinned.
         RailItem::Pin => {
             let head = Rect::from_min_max(at(0.3, 0.0), at(0.7, 0.45));
@@ -259,7 +262,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tools_from_the_top_settings_and_pin_from_the_bottom() {
+    fn tools_from_the_top_palette_and_pin_from_the_bottom() {
         let l = layout(Pos2::ZERO, 600.0);
         let items: Vec<RailItem> = l.iter().map(|(i, _)| *i).collect();
         assert_eq!(
@@ -271,7 +274,7 @@ mod tests {
                 RailItem::Tool(Page::Forwards),
                 RailItem::Tool(Page::Logs),
                 RailItem::Pin,
-                RailItem::Tool(Page::Settings),
+                RailItem::Tool(Page::Palette),
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
@@ -282,6 +285,6 @@ mod tests {
     #[test]
     fn a_short_window_keeps_the_tools() {
         let l = layout(Pos2::ZERO, 200.0);
-        assert_eq!(l.len(), TOP.len(), "no room for Settings and the pin");
+        assert_eq!(l.len(), TOP.len(), "no room for the palette and the pin");
     }
 }

@@ -27,6 +27,8 @@ pub enum Page {
     Settings,
     /// Logs and recordings in the log folder.
     Logs,
+    /// The command palette (drawn by the app).
+    Palette,
 }
 
 /// Something the user asked for in the side pane.
@@ -42,8 +44,6 @@ pub enum PaneAction {
     Delete(String),
     /// New profile.
     New,
-    /// Quick connect.
-    QuickConnect,
     /// Connect a host from `~/.ssh/config` (by profile id).
     ConnectConfig(String),
     /// Copy a host from `~/.ssh/config` into a new saved session.
@@ -114,17 +114,29 @@ impl SidePane {
         ssh_hosts: &[SshConfigHost],
         settings: &mut Settings,
         files: &FileInfo<'_>,
+        count: Option<usize>,
     ) -> Option<PaneAction> {
         if settings.tools_rail {
-            // The rail picks the page; the pane says which it is.
-            ui.heading(match self.page {
-                Page::Sessions => "Connection manager",
-                Page::Live => "Session manager",
-                Page::Files => "File transfer",
-                Page::Forwards => "Port forwards",
-                Page::Settings => "Settings",
-                Page::Logs => "Logs and recordings",
-            });
+            // The rail picks the page; the pane says which it is, with how
+            // many there are at the right (FeroSSH's headings).
+            let count = match self.page {
+                Page::Sessions => Some(profiles.profiles.len() + ssh_hosts.len()),
+                Page::Logs => Some(self.logs.files.len()),
+                _ => count,
+            };
+            crate::toolpane::heading(
+                ui,
+                match self.page {
+                    Page::Sessions => "Connections",
+                    Page::Live => "Sessions",
+                    Page::Files => "File transfer",
+                    Page::Forwards => "Port forwards",
+                    Page::Settings => "Settings",
+                    Page::Logs => "Logs and recordings",
+                    Page::Palette => "Command palette",
+                },
+                count,
+            );
         } else {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.page, Page::Sessions, "Connections");
@@ -134,11 +146,11 @@ impl SidePane {
                 ui.selectable_value(&mut self.page, Page::Settings, "Settings");
                 ui.selectable_value(&mut self.page, Page::Logs, "Logs");
             });
+            ui.separator();
         }
-        ui.separator();
         match self.page {
             Page::Sessions => self.sessions(ui, profiles, ssh_hosts),
-            Page::Live | Page::Files | Page::Forwards => None,
+            Page::Live | Page::Files | Page::Forwards | Page::Palette => None,
             Page::Logs => self.logs_page(ui, files.log_folder),
             Page::Settings => {
                 egui::ScrollArea::vertical()
@@ -347,30 +359,8 @@ impl SidePane {
         ssh_hosts: &[SshConfigHost],
     ) -> Option<PaneAction> {
         let mut action = None;
-        ui.horizontal(|ui| {
-            if ui
-                .button("New…")
-                .on_hover_text("Add a saved session")
-                .clicked()
-            {
-                action = Some(PaneAction::New);
-            }
-            if ui.button("Connect to…").clicked() {
-                action = Some(PaneAction::QuickConnect);
-            }
-        });
-        ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("Filter")
-                .desired_width(f32::INFINITY),
-        );
+        crate::toolpane::search(ui, &mut self.filter, "Search connections");
         ui.add_space(4.0);
-        if profiles.profiles.is_empty() {
-            ui.weak("No saved sessions yet. Use New… to add one.");
-            if ssh_hosts.is_empty() {
-                return action;
-            }
-        }
         let filter = self.filter.trim().to_lowercase();
         let matches = |p: &Profile| {
             filter.is_empty()
@@ -379,140 +369,166 @@ impl SidePane {
                 || p.user.to_lowercase().contains(&filter)
                 || p.group.to_lowercase().contains(&filter)
         };
-        // Leave room for the buttons under the list when something is
-        // selected.
-        let reserve = if self.selected.is_some() { 40.0 } else { 0.0 };
         let mut open_group = None;
-        egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - reserve).max(80.0))
-            .show(ui, |ui| {
-                for group in profiles.groups() {
-                    let members: Vec<_> = profiles
-                        .profiles
-                        .iter()
-                        .filter(|p| p.group == group && matches(p))
-                        .collect();
-                    if members.is_empty() {
-                        continue;
+        crate::toolpane::list(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if profiles.profiles.is_empty() {
+                        ui.weak("No saved connections yet. New… adds one.");
                     }
-                    let mut row = |ui: &mut egui::Ui, p: &fero_core::config::Profile| {
-                        let selected = self.selected.as_deref() == Some(p.id.as_str());
-                        let auth = match &p.auth {
-                            AuthPreference::KeyFile { .. } => "key",
-                            AuthPreference::Password => "password",
-                            AuthPreference::KeyboardInteractive => "kbd-interactive",
-                            _ => "agent",
-                        };
-                        let r = ui
-                            .selectable_label(selected, &p.name)
-                            .on_hover_text(format!(
-                                "{} ({auth})\nDouble-click to connect",
-                                p.destination()
-                            ));
-                        if r.clicked() {
-                            self.selected = Some(p.id.clone());
-                        }
-                        if r.double_clicked() {
-                            action = Some(PaneAction::Connect(p.id.clone()));
-                        }
-                        r.context_menu(|ui| {
-                            let mut item = |label: &str, a: PaneAction| {
-                                if ui.button(label).clicked() {
-                                    action = Some(a);
-                                    ui.close();
-                                }
-                            };
-                            item("Connect", PaneAction::Connect(p.id.clone()));
-                            item("Connect in split", PaneAction::ConnectSplit(p.id.clone()));
-                            item("Edit…", PaneAction::Edit(p.id.clone()));
-                            item("Duplicate", PaneAction::Duplicate(p.id.clone()));
-                            item("Delete…", PaneAction::Delete(p.id.clone()));
-                        });
-                        // Jump hosts by name, so a route is visible at a glance.
-                        let via: Vec<String> = p
-                            .jump
+                    for group in profiles.groups() {
+                        let members: Vec<_> = profiles
+                            .profiles
                             .iter()
-                            .map(|h| match h {
-                                JumpHost::Profile(id) => profiles
-                                    .get(id)
-                                    .map_or_else(|| "?".into(), |j| j.name.clone()),
-                                JumpHost::Destination(d) => d.clone(),
-                                _ => "?".into(),
-                            })
+                            .filter(|p| p.group == group && matches(p))
                             .collect();
-                        let mut sub = if p.name == p.destination() {
-                            String::new()
-                        } else {
-                            p.destination()
+                        if members.is_empty() {
+                            continue;
+                        }
+                        let mut row = |ui: &mut egui::Ui, p: &fero_core::config::Profile| {
+                            let selected = self.selected.as_deref() == Some(p.id.as_str());
+                            let auth = match &p.auth {
+                                AuthPreference::KeyFile { .. } => "key",
+                                AuthPreference::Password => "password",
+                                AuthPreference::KeyboardInteractive => "kbd-interactive",
+                                _ => "agent",
+                            };
+                            let r = ui
+                                .selectable_label(selected, &p.name)
+                                .on_hover_text(format!(
+                                    "{} ({auth})\nDouble-click to connect",
+                                    p.destination()
+                                ));
+                            if r.clicked() {
+                                self.selected = Some(p.id.clone());
+                            }
+                            if r.double_clicked() {
+                                action = Some(PaneAction::Connect(p.id.clone()));
+                            }
+                            r.context_menu(|ui| {
+                                let mut item = |label: &str, a: PaneAction| {
+                                    if ui.button(label).clicked() {
+                                        action = Some(a);
+                                        ui.close();
+                                    }
+                                };
+                                item("Connect", PaneAction::Connect(p.id.clone()));
+                                item("Connect in split", PaneAction::ConnectSplit(p.id.clone()));
+                                item("Edit…", PaneAction::Edit(p.id.clone()));
+                                item("Duplicate", PaneAction::Duplicate(p.id.clone()));
+                                item("Delete…", PaneAction::Delete(p.id.clone()));
+                            });
+                            // Jump hosts by name, so a route is visible at a glance.
+                            let via: Vec<String> = p
+                                .jump
+                                .iter()
+                                .map(|h| match h {
+                                    JumpHost::Profile(id) => profiles
+                                        .get(id)
+                                        .map_or_else(|| "?".into(), |j| j.name.clone()),
+                                    JumpHost::Destination(d) => d.clone(),
+                                    _ => "?".into(),
+                                })
+                                .collect();
+                            let mut sub = if p.name == p.destination() {
+                                String::new()
+                            } else {
+                                p.destination()
+                            };
+                            if !via.is_empty() {
+                                if !sub.is_empty() {
+                                    sub.push(' ');
+                                }
+                                sub.push_str(&format!("via {}", via.join(", ")));
+                            }
+                            if !p.forwards.is_empty() {
+                                if !sub.is_empty() {
+                                    sub.push_str(" · ");
+                                }
+                                let n = p.forwards.len();
+                                sub.push_str(&format!(
+                                    "{n} forward{}",
+                                    if n == 1 { "" } else { "s" }
+                                ));
+                            }
+                            if !sub.is_empty() {
+                                ui.weak(RichText::new(sub).small());
+                            }
                         };
-                        if !via.is_empty() {
-                            if !sub.is_empty() {
-                                sub.push(' ');
+                        if group.is_empty() {
+                            for p in members {
+                                row(ui, p);
                             }
-                            sub.push_str(&format!("via {}", via.join(", ")));
-                        }
-                        if !p.forwards.is_empty() {
-                            if !sub.is_empty() {
-                                sub.push_str(" · ");
-                            }
-                            let n = p.forwards.len();
-                            sub.push_str(&format!("{n} forward{}", if n == 1 { "" } else { "s" }));
-                        }
-                        if !sub.is_empty() {
-                            ui.weak(RichText::new(sub).small());
-                        }
-                    };
-                    if group.is_empty() {
-                        for p in members {
-                            row(ui, p);
-                        }
-                    } else {
-                        let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
-                        let r =
-                            egui::CollapsingHeader::new(group)
-                                .default_open(true)
-                                .show(ui, |ui| {
+                        } else {
+                            let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
+                            let r = egui::CollapsingHeader::new(group).default_open(true).show(
+                                ui,
+                                |ui| {
                                     for p in members {
                                         row(ui, p);
                                     }
+                                },
+                            );
+                            r.header_response
+                                .on_hover_text("Right-click to open all in one tab")
+                                .context_menu(|ui| {
+                                    let label = if ids.len() > MAX_PANES {
+                                        format!("Open the first {MAX_PANES} in one tab")
+                                    } else {
+                                        format!("Open all {} in one tab", ids.len())
+                                    };
+                                    if ui.button(label).clicked() {
+                                        open_group = Some(ids.clone());
+                                        ui.close();
+                                    }
                                 });
-                        r.header_response
-                            .on_hover_text("Right-click to open all in one tab")
-                            .context_menu(|ui| {
-                                let label = if ids.len() > MAX_PANES {
-                                    format!("Open the first {MAX_PANES} in one tab")
-                                } else {
-                                    format!("Open all {} in one tab", ids.len())
-                                };
-                                if ui.button(label).clicked() {
-                                    open_group = Some(ids.clone());
-                                    ui.close();
-                                }
+                        }
+                    }
+                    let listed: Vec<&SshConfigHost> =
+                        ssh_hosts.iter().filter(|h| matches(&h.profile)).collect();
+                    if !listed.is_empty() {
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new("~/.ssh/config")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                self.config_hosts(ui, &listed, &mut action);
                             });
                     }
-                }
-                let listed: Vec<&SshConfigHost> =
-                    ssh_hosts.iter().filter(|h| matches(&h.profile)).collect();
-                if !listed.is_empty() {
-                    ui.add_space(6.0);
-                    egui::CollapsingHeader::new("~/.ssh/config")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            self.config_hosts(ui, &listed, &mut action);
-                        });
-                }
-            });
+                });
+        });
         if let Some(ids) = open_group {
             action = Some(PaneAction::ConnectGroup(ids));
         }
-        if let Some(id) = self.selected.clone()
-            && ssh_hosts.iter().any(|h| h.profile.id == id)
-        {
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Connect").clicked() {
-                    action = Some(PaneAction::ConnectConfig(id.clone()));
-                }
+        // Along the bottom, as FeroSSH's: Connect and New, then what the
+        // selected connection allows.
+        let saved = self
+            .selected
+            .clone()
+            .filter(|id| profiles.get(id).is_some());
+        let config = self
+            .selected
+            .clone()
+            .filter(|id| ssh_hosts.iter().any(|h| h.profile.id == *id));
+        crate::toolpane::buttons(ui, |ui| {
+            let connect = saved
+                .clone()
+                .map(PaneAction::Connect)
+                .or_else(|| config.clone().map(PaneAction::ConnectConfig));
+            if ui
+                .add_enabled(connect.is_some(), egui::Button::new("Connect"))
+                .clicked()
+            {
+                action = connect;
+            }
+            if ui
+                .button("New…")
+                .on_hover_text("Add a saved connection")
+                .clicked()
+            {
+                action = Some(PaneAction::New);
+            }
+            if let Some(id) = config {
                 if ui
                     .button("Save as session…")
                     .on_hover_text(
@@ -522,24 +538,21 @@ impl SidePane {
                 {
                     action = Some(PaneAction::SaveConfigCopy(id));
                 }
-            });
-        }
-        if let Some(id) = self.selected.clone()
-            && profiles.get(&id).is_some()
-        {
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Connect").clicked() {
-                    action = Some(PaneAction::Connect(id.clone()));
+            } else {
+                if ui
+                    .add_enabled(saved.is_some(), egui::Button::new("Edit…"))
+                    .clicked()
+                {
+                    action = saved.clone().map(PaneAction::Edit);
                 }
-                if ui.button("Edit…").clicked() {
-                    action = Some(PaneAction::Edit(id.clone()));
+                if ui
+                    .add_enabled(saved.is_some(), egui::Button::new("Delete…"))
+                    .clicked()
+                {
+                    action = saved.map(PaneAction::Delete);
                 }
-                if ui.button("Delete…").clicked() {
-                    action = Some(PaneAction::Delete(id));
-                }
-            });
-        }
+            }
+        });
         action
     }
 }

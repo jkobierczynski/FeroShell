@@ -534,8 +534,8 @@ pub fn exposure_warning(f: &Forward) -> Option<&'static str> {
 #[derive(Debug, Default)]
 pub struct ForwardsPage {
     add: AddForward,
-    /// Scroll the list to its end next frame (a forward was added).
-    scroll_to_end: bool,
+    /// The forward selected in the table.
+    selected: Option<u64>,
 }
 
 /// The active tab, for the forwards page.
@@ -548,62 +548,155 @@ pub struct ForwardsTab<'a> {
     pub forwards: Vec<ForwardInfo>,
 }
 
+/// A forward's state as the table shows it, and the colour.
+fn state_text(f: &ForwardInfo) -> (String, Option<Color32>) {
+    match &f.state {
+        FwdState::Starting => ("starting…".to_owned(), None),
+        FwdState::Listening(_) => ("listening".to_owned(), Some(GOOD)),
+        FwdState::Failed(_) => ("failed".to_owned(), Some(BAD)),
+        FwdState::Stopped => ("stopped".to_owned(), None),
+    }
+}
+
 impl ForwardsPage {
-    /// Draw the page; returns what the user asked for.
+    /// Draw the page as FeroSSH's: the form to add one, the forwards as a
+    /// table (Connection · Type · Listen · To · State), the selected one's
+    /// details under it, and Start or Stop and Remove along the bottom.
     pub fn show(&mut self, ui: &mut egui::Ui, tab: Option<ForwardsTab<'_>>) -> Vec<FwdCmd> {
+        use crate::toolpane::{self, Column};
+        const COLUMNS: [Column; 5] = [
+            Column::grows("Connection", 110.0),
+            Column::fixed("Type", 56.0),
+            Column::grows("Listen", 90.0),
+            Column::grows("To", 110.0),
+            Column::fixed("State", 70.0),
+        ];
         let mut cmds = Vec::new();
         let Some(tab) = tab else {
             ui.weak("Open a session to see its port forwards.");
             return cmds;
         };
-        ui.label(RichText::new(tab.name).strong());
-        if tab.forwards.is_empty() {
-            ui.weak("No port forwards. Add one below, or save them with the session (Edit… › Advanced).");
-        }
-        egui::ScrollArea::vertical()
-            .max_height(ui.available_height() - 110.0)
-            .show(ui, |ui| {
-                for f in &tab.forwards {
-                    forward_row(ui, f, tab.connected, &mut cmds);
-                    ui.separator();
-                }
-                if std::mem::take(&mut self.scroll_to_end) {
-                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
-                }
-            });
         ui.add_enabled_ui(tab.connected, |ui| {
-            ui.label("Add for this tab:");
+            ui.label(format!("Add on {}:", tab.name));
             if let Some(f) = self.add.show(ui, "page") {
                 if tab.forwards.iter().any(|i| i.forward == f) {
                     self.add.error = Some("this tab already has that forward".into());
                 } else {
                     cmds.push(FwdCmd::Add(f));
                     self.add.clear();
-                    self.scroll_to_end = true;
                 }
+            }
+        });
+        ui.add_space(6.0);
+        if self
+            .selected
+            .is_none_or(|s| !tab.forwards.iter().any(|f| f.id == s))
+        {
+            self.selected = tab.forwards.last().map(|f| f.id);
+        }
+        let sel = self
+            .selected
+            .and_then(|s| tab.forwards.iter().find(|f| f.id == s));
+        toolpane::list(ui, |ui| {
+            let x = toolpane::header(ui, &COLUMNS);
+            // The table above, the selected forward's details below.
+            let details = if sel.is_some() { 90.0 } else { 0.0 };
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height((ui.available_height() - details).max(40.0))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for f in &tab.forwards {
+                        let (listen_host, listen_port) = f.forward.listen();
+                        let to = f
+                            .forward
+                            .target()
+                            .map_or_else(|| "(SOCKS)".to_owned(), |(h, p)| format!("{h}:{p}"));
+                        let (state, colour) = state_text(f);
+                        let mut state = RichText::new(state);
+                        if let Some(c) = colour {
+                            state = state.color(crate::ui_colours::on(ui, c));
+                        }
+                        let cells = vec![
+                            RichText::new(tab.name),
+                            RichText::new(f.forward.kind().label()),
+                            RichText::new(format!("{listen_host}:{listen_port}")),
+                            RichText::new(to),
+                            state,
+                        ];
+                        let r = toolpane::row(ui, f.id, &x, cells, self.selected == Some(f.id));
+                        if r.clicked() {
+                            self.selected = Some(f.id);
+                        }
+                    }
+                    if tab.forwards.is_empty() {
+                        ui.add_space(6.0);
+                        ui.weak(
+                            "  No port forwards. Add one above, or save them with the \
+                             session (Edit… › Advanced).",
+                        );
+                    }
+                    toolpane::rest(ui, &x);
+                });
+            if let Some(f) = sel {
+                ui.separator();
+                details_of(ui, f);
+            }
+        });
+        toolpane::buttons(ui, |ui| {
+            let running =
+                sel.is_some_and(|f| matches!(f.state, FwdState::Starting | FwdState::Listening(_)));
+            if running {
+                if ui
+                    .button("Stop")
+                    .on_hover_text("Stop accepting; open connections stay")
+                    .clicked()
+                    && let Some(f) = sel
+                {
+                    cmds.push(FwdCmd::Stop(f.id));
+                }
+            } else if ui
+                .add_enabled(tab.connected && sel.is_some(), egui::Button::new("Start"))
+                .on_hover_text("Start it again (also after a failure)")
+                .clicked()
+                && let Some(f) = sel
+            {
+                cmds.push(FwdCmd::Start(f.id));
+            }
+            let removable = tab.connected && sel.is_some_and(|f| !f.saved);
+            if ui
+                .add_enabled(removable, egui::Button::new("Remove"))
+                .on_hover_text("Forwards saved with the session are changed in Edit…")
+                .clicked()
+                && let Some(f) = sel
+            {
+                cmds.push(FwdCmd::Remove(f.id));
             }
         });
         cmds
     }
 }
 
-fn forward_row(ui: &mut egui::Ui, f: &ForwardInfo, connected: bool, cmds: &mut Vec<FwdCmd>) {
+/// The selected forward: its spec, state, warnings and counters.
+fn details_of(ui: &mut egui::Ui, f: &ForwardInfo) {
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(f.forward.to_string()).monospace());
         if !f.saved {
             ui.weak("(this tab only)");
         }
     });
-    let (text, color) = match &f.state {
-        FwdState::Starting => ("starting…".to_owned(), None),
-        FwdState::Listening(on) => (format!("listening on {on}"), Some(GOOD)),
-        FwdState::Failed(e) => (e.clone(), Some(BAD)),
-        FwdState::Stopped => ("stopped".to_owned(), None),
-    };
-    match color {
-        Some(c) => ui.colored_label(crate::ui_colours::on(ui, c), text),
-        None => ui.weak(text),
-    };
+    match &f.state {
+        FwdState::Listening(on) => {
+            ui.colored_label(
+                crate::ui_colours::on(ui, GOOD),
+                format!("listening on {on}"),
+            );
+        }
+        FwdState::Failed(e) => {
+            ui.colored_label(crate::ui_colours::on(ui, BAD), e);
+        }
+        _ => {}
+    }
     if let Some(w) = exposure_warning(&f.forward) {
         ui.colored_label(crate::ui_colours::on(ui, WARN), w);
     }
@@ -619,30 +712,6 @@ fn forward_row(ui: &mut egui::Ui, f: &ForwardInfo, connected: bool, cmds: &mut V
     if let Some(e) = &f.last_error {
         ui.colored_label(crate::ui_colours::on(ui, WARN), format!("last error: {e}"));
     }
-    ui.horizontal(|ui| {
-        let running = matches!(f.state, FwdState::Starting | FwdState::Listening(_));
-        if running {
-            if ui
-                .button("Stop")
-                .on_hover_text("Stop accepting; open connections stay")
-                .clicked()
-            {
-                cmds.push(FwdCmd::Stop(f.id));
-            }
-        } else if ui
-            .add_enabled(connected, egui::Button::new("Start"))
-            .clicked()
-        {
-            cmds.push(FwdCmd::Start(f.id));
-        }
-        if !f.saved
-            && ui
-                .add_enabled(connected, egui::Button::new("Remove"))
-                .clicked()
-        {
-            cmds.push(FwdCmd::Remove(f.id));
-        }
-    });
 }
 
 fn bytes(n: u64) -> String {
