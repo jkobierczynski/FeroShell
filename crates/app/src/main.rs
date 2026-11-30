@@ -46,16 +46,19 @@ mod testpattern;
 mod theme;
 mod tmux_ui;
 mod view;
+mod workspace;
 
 use std::sync::Arc;
 
 use eframe::egui;
 
 const USAGE: &str = "usage: feroshell [--no-sandbox] [SESSION-NAME | [user@]host[:port]]
+       feroshell [--no-sandbox] --workspace NAME
        feroshell --check-sandbox
 
 A host is looked up in ~/.ssh/config, as ssh does.
 
+  --workspace NAME open a saved workspace (Window › Workspaces)
   --check-sandbox  show how SSH connections are confined on this system
   --no-sandbox     run SSH connections without their sandbox
   --remove-sandbox-profile
@@ -66,8 +69,17 @@ const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-256.rgba");
 
 fn main() -> eframe::Result {
     let mut destination = None;
-    for arg in std::env::args().skip(1) {
+    let mut workspace = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--workspace" | "-w" => match args.next() {
+                Some(name) => workspace = Some(name),
+                None => {
+                    eprintln!("--workspace needs a name\n{USAGE}");
+                    std::process::exit(2);
+                }
+            },
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -124,6 +136,7 @@ fn main() -> eframe::Result {
         profiles,
         ssh_config,
         connect,
+        workspace,
     };
     eframe::run_native(
         "FeroShell",

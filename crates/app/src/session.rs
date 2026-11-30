@@ -1107,7 +1107,23 @@ async fn run(
         .share
         .then(|| crate::connections::key(&cfg.profile, &jumps));
     // A connection to this host that is already up: another channel on it.
-    let joined = key.as_ref().and_then(crate::connections::join);
+    // One being made by another terminal (started at the same time): wait
+    // for it rather than logging in twice.
+    let mut maker = None;
+    let joined = loop {
+        let Some(k) = key.as_ref() else { break None };
+        match crate::connections::claim(k) {
+            crate::connections::Claim::Join(session, lease) => break Some((session, lease)),
+            crate::connections::Claim::Make(m) => {
+                maker = Some(m);
+                break None;
+            }
+            crate::connections::Claim::Wait(mut rx) => {
+                shared.set_status(Status::Connecting);
+                let _ = rx.changed().await;
+            }
+        }
+    };
     let (session, lease, shared_conn) = if let Some((session, lease)) = joined {
         (session, Some(lease), true)
     } else {
@@ -1128,7 +1144,7 @@ async fn run(
         *lock(&shared.hop) = None;
         shared.set_status(Status::Connecting);
         let session = Arc::new(connect_one(&cfg.profile, via, cfg, &secrets, shared).await?);
-        let lease = key.and_then(|k| crate::connections::register(k, &session));
+        let lease = maker.and_then(|m| m.register(&session));
         (session, lease, false)
     };
 

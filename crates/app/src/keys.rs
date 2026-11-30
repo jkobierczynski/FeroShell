@@ -35,6 +35,8 @@ pub enum Command {
     MoveTabLeft,
     MoveTabRight,
     JoinTab,
+    SaveWorkspace,
+    WorkspacesFolder,
     MovePaneToTab,
     ShowLastHidden,
     OpenDownloadFolder,
@@ -141,6 +143,8 @@ impl Command {
         Command::HideTerminal,
         Command::ShowLastHidden,
         Command::JoinTab,
+        Command::SaveWorkspace,
+        Command::WorkspacesFolder,
         Command::Broadcast,
         Command::BroadcastOff,
         Command::BroadcastTab,
@@ -210,6 +214,16 @@ impl Command {
             Command::HideTerminal => ("hide", "Hide pane (keeps running)", "Window"),
             Command::ShowLastHidden => ("show-last-hidden", "Show last hidden pane", "Window"),
             Command::JoinTab => ("join-tab", "Join tab into the tab before it", "Window"),
+            Command::SaveWorkspace => (
+                "save-workspace",
+                "Save layout as workspace…",
+                "Window › Workspaces",
+            ),
+            Command::WorkspacesFolder => (
+                "workspaces-folder",
+                "Open workspaces folder",
+                "Window › Workspaces",
+            ),
             Command::Broadcast => ("broadcast", "Broadcast input to this tab's panes", "Window"),
             Command::BroadcastOff => ("broadcast-off", "Broadcast input: off", "Window"),
             Command::BroadcastTab => (
@@ -728,8 +742,18 @@ impl Keymap {
         wanted: impl Fn(Command) -> bool,
     ) -> Vec<Command> {
         let mut out = Vec::new();
+        // The text a taken chord types (Alt+Shift+= gives "+") goes too: the
+        // terminal reads the modifiers at the end of the frame, and a quick
+        // press may have let go of Alt by then.
+        let mut eat_text = false;
         ctx.input_mut(|i| {
             i.events.retain(|e| {
+                if let egui::Event::Text(_) = e {
+                    return !std::mem::take(&mut eat_text);
+                }
+                if matches!(e, egui::Event::Key { .. }) {
+                    eat_text = false;
+                }
                 let egui::Event::Key {
                     key,
                     pressed: true,
@@ -748,6 +772,7 @@ impl Keymap {
                     Some(c) if !wanted(c) => true,
                     Some(c) => {
                         out.push(c);
+                        eat_text = true;
                         false
                     }
                     None => true,

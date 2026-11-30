@@ -24,6 +24,8 @@ pub enum Target {
     Session(String),
     /// Connect a host from `~/.ssh/config` (by profile id).
     Host(String),
+    /// Open a workspace (by name).
+    Workspace(String),
 }
 
 impl Target {
@@ -34,6 +36,7 @@ impl Target {
             Target::Command(c) => format!("cmd:{}", c.info().id),
             Target::Session(id) => format!("session:{id}"),
             Target::Host(id) => format!("host:{id}"),
+            Target::Workspace(name) => format!("workspace:{name}"),
         }
     }
 }

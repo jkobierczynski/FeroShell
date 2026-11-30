@@ -49,6 +49,8 @@ pub struct Startup {
     pub ssh_config: SshConfig,
     /// Connect to this at start (from the command line).
     pub connect: Option<Profile>,
+    /// Open this workspace at start (`--workspace NAME`).
+    pub workspace: Option<String>,
 }
 
 struct Tab {
@@ -139,6 +141,7 @@ struct MenuTicks {
     timestamps: bool,
     highlight: bool,
     share: bool,
+    reopen_layout: bool,
 }
 
 /// Amber: a dropped connection, maybe coming back.
@@ -339,6 +342,11 @@ enum ShellCmd {
 
 enum Action {
     Shell(ShellCmd),
+    /// Open the workspace of this name from the workspaces folder.
+    OpenWorkspace(String),
+    /// Ask for a name and save the layout as a workspace.
+    SaveWorkspace,
+    OpenWorkspacesFolder,
     /// Move the active tab this many places along the tab bar.
     MoveTabBy(isize),
     /// Join the active tab into the tab before it.
@@ -492,6 +500,13 @@ pub struct App {
     hidden: Vec<Tab>,
     /// The session manager tool's state.
     session_mgr: crate::sessions::Manager,
+    /// Save layout as workspace: the name typed, and whether that name's
+    /// file is there (then the button replaces it).
+    save_workspace: Option<(String, bool)>,
+    /// A workspace to open on the next frame (the last layout, at start).
+    pending_workspace: Option<crate::workspace::Workspace>,
+    /// What the command line asked for, run from the second frame on.
+    startup_actions: Vec<Action>,
     toasts: Vec<Toast>,
     font_family: String,
     window_title: String,
@@ -597,6 +612,9 @@ impl App {
             modal: None,
             hidden: Vec::new(),
             session_mgr: crate::sessions::Manager::default(),
+            save_workspace: None,
+            pending_workspace: None,
+            startup_actions: Vec::new(),
             toasts: Vec::new(),
             font_family,
             window_title: String::new(),
@@ -630,8 +648,18 @@ impl App {
                 key_problems.join("; ")
             ));
         }
-        if let Some(p) = startup.connect {
-            app.actions.push(Action::Connect(p));
+        if let Some(name) = startup.workspace {
+            app.startup_actions.push(Action::OpenWorkspace(name));
+        } else if let Some(p) = startup.connect {
+            app.startup_actions.push(Action::Connect(p));
+        } else if app.settings.settings.reopen_last_layout {
+            let last = app.last_layout_path();
+            if last.is_file() {
+                match crate::workspace::read(&last) {
+                    Ok(ws) => app.pending_workspace = Some(ws),
+                    Err(e) => app.toast(format!("The last layout did not open: {e}")),
+                }
+            }
         }
         app
     }
@@ -859,6 +887,14 @@ impl App {
                 keys: String::new(),
             });
         }
+        for name in crate::workspace::list(&self.workspaces_dir()) {
+            out.push(PaletteEntry {
+                target: Target::Workspace(name.clone()),
+                title: name,
+                detail: "open workspace".to_owned(),
+                keys: String::new(),
+            });
+        }
         out
     }
 
@@ -880,6 +916,7 @@ impl App {
                     self.actions.push(Action::Connect(h.profile.clone()));
                 }
             }
+            Target::Workspace(name) => self.actions.push(Action::OpenWorkspace(name.clone())),
         }
     }
 
@@ -1187,6 +1224,193 @@ impl App {
     fn focus(&mut self, id: u64) {
         if let Some(i) = self.tab_index(id) {
             self.active = i;
+        }
+    }
+
+    /// Where workspaces are kept.
+    fn workspaces_dir(&self) -> std::path::PathBuf {
+        self.paths.config_dir.join("workspaces")
+    }
+
+    /// Where the layout is kept for Reopen the last layout at start (not
+    /// among the workspaces, so it is not listed).
+    fn last_layout_path(&self) -> std::path::PathBuf {
+        self.paths.config_dir.join("last-layout.workspace")
+    }
+
+    /// What a workspace calls `t`'s connection: a saved session's or an
+    /// `~/.ssh/config` host's name, else `user@host:port`.
+    fn connection_name(&self, t: &Tab) -> String {
+        let p = &t.profile;
+        if self.profiles.list.get(&p.id).is_some() || self.ssh_config.get(&p.id).is_some() {
+            p.name.clone()
+        } else {
+            p.destination()
+        }
+    }
+
+    /// The tabs and split panes as a workspace (played-back recordings
+    /// and hidden panes left out), or `None` when nothing is left.
+    fn capture_workspace(&self) -> Option<crate::workspace::Workspace> {
+        use crate::splits::Shape;
+        use crate::workspace::{Layout as WsLayout, Open, PaneSpec, TabSpec, Workspace};
+        fn convert(app: &App, s: &Shape) -> Option<WsLayout> {
+            match s {
+                Shape::Pane(id) => {
+                    let t = app.tabs.iter().find(|t| t.id == *id)?;
+                    if t.playback.is_some() {
+                        return None;
+                    }
+                    let mut p = PaneSpec::new(Open::Connection(app.connection_name(t)));
+                    p.dir = t.session.cwd(None).map(|c| c.path);
+                    p.name.clone_from(&t.name);
+                    p.theme.clone_from(&t.theme);
+                    p.font_size = t.font_size;
+                    p.tmux = t.session.tmux_session().map(|m| m.session).or_else(|| {
+                        let n = t.profile.tmux_session.trim();
+                        (!n.is_empty()).then(|| n.to_owned())
+                    });
+                    Some(WsLayout::Pane(p))
+                }
+                Shape::Split {
+                    dir,
+                    ratio,
+                    first,
+                    second,
+                } => match (convert(app, first), convert(app, second)) {
+                    (Some(a), Some(b)) => Some(WsLayout::Split {
+                        down: *dir == Dir::Down,
+                        ratio: *ratio,
+                        first: Box::new(a),
+                        second: Box::new(b),
+                    }),
+                    (one, other) => one.or(other),
+                },
+            }
+        }
+        let active_group = self.tabs.get(self.active).map(|t| t.group);
+        let mut ws = Workspace::default();
+        for g in self.tab_groups() {
+            let layout = match self.layouts.get(&g) {
+                Some(l) => l.clone(),
+                None => Layout::single(self.group_of(g).first().copied()?),
+            };
+            let Some(root) = convert(self, &layout.shape()) else {
+                continue;
+            };
+            // The focused pane, counted as the workspace lists them.
+            let ids: Vec<u64> = layout
+                .ids()
+                .into_iter()
+                .filter(|id| {
+                    self.tabs
+                        .iter()
+                        .any(|t| t.id == *id && t.playback.is_none())
+                })
+                .collect();
+            let focus = ids.iter().position(|id| *id == layout.focused).unwrap_or(0);
+            if Some(g) == active_group {
+                ws.active = ws.tabs.len();
+            }
+            ws.tabs.push(TabSpec { root, focus });
+        }
+        (!ws.tabs.is_empty()).then_some(ws)
+    }
+
+    /// Open `ws` as new tabs after the ones open now. Panes that open the
+    /// connect prompt or a local shell (FeroSSH's) are left out, and so
+    /// are scripts and commands: FeroShell has neither yet.
+    fn open_workspace(&mut self, ctx: &egui::Context, ws: &crate::workspace::Workspace) {
+        use crate::splits::Shape;
+        use crate::workspace::{Layout as WsLayout, Open};
+        struct Build {
+            group: Option<u64>,
+            ids: Vec<u64>,
+            skipped: usize,
+        }
+        fn build(app: &mut App, ctx: &egui::Context, l: &WsLayout, b: &mut Build) -> Option<Shape> {
+            match l {
+                WsLayout::Pane(spec) => {
+                    let Open::Connection(c) = &spec.open else {
+                        b.skipped += 1;
+                        b.ids.push(0);
+                        return None;
+                    };
+                    let mut profile =
+                        resolve_destination(c, &app.profiles, &app.ssh_config, &app.default_user);
+                    if let Some(t) = &spec.tmux
+                        && profile.tmux_session.trim().is_empty()
+                    {
+                        profile.tmux_session.clone_from(t);
+                    }
+                    let mut tab = app.new_terminal(ctx, profile, b.group, spec.dir.clone());
+                    b.group.get_or_insert(tab.group);
+                    tab.name.clone_from(&spec.name);
+                    tab.theme = spec.theme.clone().filter(|t| app.themes.find(t).is_some());
+                    tab.font_size = spec.font_size.map(|s| s.clamp(6.0, 72.0));
+                    let id = tab.id;
+                    b.ids.push(id);
+                    app.tabs.push(tab);
+                    Some(Shape::Pane(id))
+                }
+                WsLayout::Split {
+                    down,
+                    ratio,
+                    first,
+                    second,
+                } => match (build(app, ctx, first, b), build(app, ctx, second, b)) {
+                    (Some(a), Some(c)) => Some(Shape::Split {
+                        dir: if *down { Dir::Down } else { Dir::Right },
+                        ratio: *ratio,
+                        first: Box::new(a),
+                        second: Box::new(c),
+                    }),
+                    (one, other) => one.or(other),
+                },
+            }
+        }
+        let mut skipped = 0;
+        let unrun = crate::workspace::commands(ws).len();
+        let mut shown = None;
+        for (n, tab) in ws.tabs.iter().enumerate() {
+            let mut b = Build {
+                group: None,
+                ids: Vec::new(),
+                skipped: 0,
+            };
+            let shape = build(self, ctx, &tab.root, &mut b);
+            skipped += b.skipped;
+            let (Some(shape), Some(group)) = (shape, b.group) else {
+                continue;
+            };
+            let focused = b
+                .ids
+                .get(tab.focus)
+                .copied()
+                .filter(|id| *id != 0)
+                .unwrap_or_default();
+            let layout = Layout::from_shape(&shape, focused);
+            if n == ws.active || shown.is_none() {
+                shown = Some(layout.focused);
+            }
+            self.layouts.insert(group, layout);
+        }
+        if let Some(id) = shown {
+            self.focus(id);
+        }
+        let mut notes = Vec::new();
+        if skipped > 0 {
+            notes.push(format!(
+                "{skipped} pane(s) without a connection (a local shell or the connect prompt) were left out"
+            ));
+        }
+        if unrun > 0 {
+            notes.push(format!(
+                "its {unrun} script(s) and command(s) were not run: FeroShell does not run them yet"
+            ));
+        }
+        if !notes.is_empty() {
+            self.toast(notes.join("; "));
         }
     }
 
@@ -1877,6 +2101,11 @@ impl App {
                 tab?;
                 Action::JoinTab
             }
+            Command::SaveWorkspace => {
+                tab?;
+                Action::SaveWorkspace
+            }
+            Command::WorkspacesFolder => Action::OpenWorkspacesFolder,
             Command::MovePaneToTab => {
                 if !split {
                     return None;
@@ -1937,7 +2166,9 @@ impl App {
             timestamps: st.log_timestamps,
             highlight: st.highlight,
             share: st.share_connections,
+            reopen_layout: st.reopen_last_layout,
         };
+        let workspaces = crate::workspace::list(&self.workspaces_dir());
         let tab_count = self.tab_groups().len();
         // Actions the menus add themselves (not through `act`).
         let mut pushed: Vec<Action> = Vec::new();
@@ -2311,6 +2542,34 @@ impl App {
                     ui.close();
                 }
                 ui.separator();
+                ui.menu_button("Workspaces", |ui| {
+                    act(
+                        ui,
+                        "Save layout as workspace…",
+                        k(Command::SaveWorkspace),
+                        has_tab,
+                        Action::SaveWorkspace,
+                    );
+                    act(
+                        ui,
+                        "Open workspaces folder",
+                        k(Command::WorkspacesFolder),
+                        true,
+                        Action::OpenWorkspacesFolder,
+                    );
+                    ui.separator();
+                    ui.checkbox(&mut ticks.reopen_layout, "Reopen the last layout at start");
+                    if !workspaces.is_empty() {
+                        ui.separator();
+                    }
+                    for name in &workspaces {
+                        if ui.button(name).clicked() {
+                            pushed.push(Action::OpenWorkspace(name.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
                 for (cmd, label, toward) in [
                     (Command::FocusLeft, "Focus pane left", Toward::Left),
                     (Command::FocusRight, "Focus pane right", Toward::Right),
@@ -2553,6 +2812,7 @@ impl App {
         st.log_timestamps = ticks.timestamps;
         st.highlight = ticks.highlight;
         st.share_connections = ticks.share;
+        st.reopen_last_layout = ticks.reopen_layout;
         if log_click && let Some(t) = self.active_tab() {
             self.actions.push(Action::ToggleLog(t.id));
         }
@@ -3536,6 +3796,89 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        // Not in the first frame either (see the start-up actions).
+        if ctx.cumulative_frame_nr() > 0
+            && let Some(ws) = self.pending_workspace.take()
+        {
+            self.open_workspace(ctx, &ws);
+        }
+        if let Some((name, exists)) = &mut self.save_workspace {
+            let dir = self.paths.config_dir.join("workspaces");
+            let mut done = None;
+            let modal = egui::Modal::new(egui::Id::unique("save-workspace")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading("Save layout as workspace");
+                ui.weak(
+                    "The tabs and split panes, with each pane's connection, folder, name, \
+                     theme and text size. No passwords.",
+                );
+                let r = ui.add(
+                    egui::TextEdit::singleline(name)
+                        .hint_text("Name")
+                        .desired_width(f32::INFINITY),
+                );
+                if !r.has_focus() && name.is_empty() {
+                    r.request_focus();
+                }
+                *exists = crate::workspace::listed(&dir, name.trim()).is_some();
+                if *exists {
+                    ui.colored_label(
+                        LOST,
+                        "A workspace with this name is there: saving replaces it.",
+                    );
+                }
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = !name.trim().is_empty();
+                    let label = if *exists { "Replace" } else { "Save" };
+                    if ui.add_enabled(ok, egui::Button::new(label)).clicked() || (ok && enter) {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+            if modal.should_close() && done.is_none() {
+                done = Some(false);
+            }
+            match done {
+                Some(true) => {
+                    let name = name.trim().to_owned();
+                    self.save_workspace = None;
+                    let result = self
+                        .capture_workspace()
+                        .ok_or_else(|| "nothing to save".to_owned())
+                        .and_then(|ws| {
+                            if !crate::workspace::fits(&ws) {
+                                return Err(format!(
+                                    "a workspace holds at most {} tabs and {} panes",
+                                    crate::workspace::MAX_TABS,
+                                    crate::workspace::MAX_PANES
+                                ));
+                            }
+                            let counts = (ws.tabs.len(), ws.pane_count());
+                            let path = crate::workspace::existing(&dir, &name)
+                                .ok_or_else(|| format!("{name} cannot be a file name"))?;
+                            crate::workspace::write(&path, &ws)
+                                .map_err(|e| e.to_string())
+                                .map(|()| counts)
+                        });
+                    match result {
+                        Ok((tabs, panes)) => self.toast(format!(
+                            "Saved the workspace {name}: {tabs} tab{} with {panes} pane{}. \
+                             Window › Workspaces opens it again.",
+                            if tabs == 1 { "" } else { "s" },
+                            if panes == 1 { "" } else { "s" },
+                        )),
+                        Err(e) => self.toast(format!("The workspace was not saved: {e}")),
+                    }
+                }
+                Some(false) => self.save_workspace = None,
+                None => {}
+            }
+        }
         if let Some(p) = &mut self.palette {
             match p.show(ctx, &self.settings.settings.palette_recent) {
                 Some(Some(target)) => {
@@ -4188,6 +4531,30 @@ impl App {
                     self.palette = Some(PaletteState::new(self.palette_entries()));
                 }
                 Action::KeyBindings => self.key_editor = Some(KeyEditor::default()),
+                Action::OpenWorkspace(name) => {
+                    let dir = self.workspaces_dir();
+                    match crate::workspace::existing(&dir, &name)
+                        .ok_or_else(|| format!("No workspace called {name}"))
+                        .and_then(|p| crate::workspace::read(&p))
+                    {
+                        Ok(ws) => self.open_workspace(ctx, &ws),
+                        Err(e) => self.toast(e),
+                    }
+                }
+                Action::SaveWorkspace => {
+                    if self.capture_workspace().is_some() {
+                        self.save_workspace = Some((String::new(), false));
+                    } else {
+                        self.toast("Nothing to save: no tab is connected to a host");
+                    }
+                }
+                Action::OpenWorkspacesFolder => {
+                    let dir = self.workspaces_dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    if let Err(e) = feroshell_platform::open_in_file_manager(&dir) {
+                        self.toast(format!("Cannot open {}: {e}", dir.display()));
+                    }
+                }
                 Action::OpenDownloadFolder => {
                     let dir = self.settings.settings.download_dir();
                     let _ = std::fs::create_dir_all(&dir);
@@ -4499,6 +4866,12 @@ impl eframe::App for App {
             ));
             self.highlight_applied = Some((s.highlight, s.highlight_rules.clone()));
         }
+        // eframe shows the window after its first frame. Terminals opened
+        // in that frame left the window without any input on X11 (mouse
+        // and keyboard), so what the command line asked for waits a frame.
+        if !self.startup_actions.is_empty() && ctx.cumulative_frame_nr() > 0 {
+            self.actions.append(&mut self.startup_actions);
+        }
         let modal_open = self.editor.is_some()
             || self.quick.is_some()
             || self.modal.is_some()
@@ -4742,6 +5115,19 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.settings.settings.reopen_last_layout {
+            let path = self.last_layout_path();
+            match self.capture_workspace() {
+                Some(ws) => {
+                    if let Err(e) = crate::workspace::write(&path, &ws) {
+                        eprintln!("FeroShell: the layout was not kept: {e}");
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
         if let Err(e) = self.settings.save_if_changed() {
             eprintln!("{e}");
         }

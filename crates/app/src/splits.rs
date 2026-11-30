@@ -96,6 +96,19 @@ pub struct Divider {
     pub area: Rect,
 }
 
+/// A tab's split tree with its panes' ids, for saving (workspaces).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    Pane(u64),
+    Split {
+        dir: Dir,
+        /// The first half's share.
+        ratio: f32,
+        first: Box<Shape>,
+        second: Box<Shape>,
+    },
+}
+
 /// The layout of one tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
@@ -105,6 +118,62 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The split tree.
+    #[must_use]
+    pub fn shape(&self) -> Shape {
+        fn of(n: &Node) -> Shape {
+            match n {
+                Node::Leaf(id) => Shape::Pane(*id),
+                Node::Split {
+                    dir,
+                    ratio,
+                    first,
+                    second,
+                } => Shape::Split {
+                    dir: *dir,
+                    ratio: *ratio,
+                    first: Box::new(of(first)),
+                    second: Box::new(of(second)),
+                },
+            }
+        }
+        of(&self.root)
+    }
+
+    /// A layout of `shape`, `focused` having the keyboard (the first pane
+    /// when it is not in it). Ratios are kept within bounds.
+    #[must_use]
+    pub fn from_shape(shape: &Shape, focused: u64) -> Self {
+        fn node(s: &Shape) -> Node {
+            match s {
+                Shape::Pane(id) => Node::Leaf(*id),
+                Shape::Split {
+                    dir,
+                    ratio,
+                    first,
+                    second,
+                } => Node::Split {
+                    dir: *dir,
+                    ratio: if ratio.is_finite() {
+                        ratio.clamp(MIN_RATIO, 1.0 - MIN_RATIO)
+                    } else {
+                        0.5
+                    },
+                    first: Box::new(node(first)),
+                    second: Box::new(node(second)),
+                },
+            }
+        }
+        let mut l = Self {
+            root: node(shape),
+            focused,
+        };
+        if !l.contains(focused) {
+            l.focused = l.ids()[0];
+        }
+        l
+    }
+
     /// One terminal.
     #[must_use]
     pub fn single(id: u64) -> Self {
@@ -455,6 +524,17 @@ fn set_ratio(n: &mut Node, target: usize, value: f32, index: &mut usize) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shape_round_trips() {
+        let mut l = Layout::single(1);
+        assert!(l.split(1, 2, Dir::Right));
+        assert!(l.split(2, 3, Dir::Down));
+        l.focused = 3;
+        let back = Layout::from_shape(&l.shape(), 3);
+        assert_eq!(back, l);
+        assert_eq!(Layout::from_shape(&l.shape(), 99).focused, 1);
+    }
 
     fn area() -> Rect {
         Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))

@@ -11,9 +11,17 @@
 //! joins a connection it would have made the same way itself. Each
 //! terminal on a connection holds a [`Lease`]; the last one to go
 //! disconnects it.
+//!
+//! Terminals that start together (a workspace, several tabs at once) do
+//! not each log in: the first one [`claim`]s the key and makes the
+//! connection, the others wait for it and then join it (or, when it
+//! failed, the next one tries).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use tokio::sync::watch;
 
 use fero_core::config::{AuthPreference, Profile};
 
@@ -62,6 +70,74 @@ static POOL: LazyLock<Mutex<HashMap<Key, Entry>>> = LazyLock::new(|| Mutex::new(
 
 fn pool() -> std::sync::MutexGuard<'static, HashMap<Key, Entry>> {
     POOL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Connections being made now, each with the claim's number and what
+/// waiters wait on (it ends when the [`Maker`] is dropped).
+type Opening = HashMap<Key, (u64, watch::Receiver<()>)>;
+
+static OPENING: LazyLock<Mutex<Opening>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static CLAIMS: AtomicU64 = AtomicU64::new(1);
+
+fn opening() -> std::sync::MutexGuard<'static, Opening> {
+    OPENING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a terminal does about a connection for its key.
+pub enum Claim {
+    /// One is up: another channel on it.
+    Join(Arc<Session>, Lease),
+    /// Another terminal is making it: wait (`changed()` returns once that
+    /// one is done, made or not), then claim again.
+    Wait(watch::Receiver<()>),
+    /// Make it, then [`Maker::register`] it for the others.
+    Make(Maker),
+}
+
+/// The right to make the connection for a key; waiters go on when it is
+/// dropped.
+pub struct Maker {
+    key: Key,
+    id: u64,
+    _done: watch::Sender<()>,
+}
+
+impl Maker {
+    /// Offer the connection made to the others (see [`register`]).
+    #[must_use]
+    pub fn register(self, session: &Arc<Session>) -> Option<Lease> {
+        register(self.key.clone(), session)
+    }
+}
+
+impl Drop for Maker {
+    fn drop(&mut self) {
+        let mut o = opening();
+        if o.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
+            o.remove(&self.key);
+        }
+    }
+}
+
+/// Join the connection for `key`, wait for the one being made, or make it.
+#[must_use]
+pub fn claim(key: &Key) -> Claim {
+    if let Some((session, lease)) = join(key) {
+        return Claim::Join(session, lease);
+    }
+    let mut o = opening();
+    if let Some((_, rx)) = o.get(key) {
+        return Claim::Wait(rx.clone());
+    }
+    let id = CLAIMS.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = watch::channel(());
+    o.insert(key.clone(), (id, rx));
+    Claim::Make(Maker {
+        key: key.clone(),
+        id,
+        _done: tx,
+    })
 }
 
 /// A terminal's hold on a shared connection.
@@ -185,5 +261,24 @@ mod tests {
             key(&a, &[profile("jump@bastion2")])
         );
         assert_eq!(len(), 0);
+    }
+
+    #[test]
+    fn the_first_claim_makes_the_others_wait() {
+        let k = key(&profile("carol@claims"), &[]);
+        let Claim::Make(maker) = claim(&k) else {
+            panic!("the first claim should make it");
+        };
+        let Claim::Wait(rx) = claim(&k) else {
+            panic!("the second claim should wait");
+        };
+        assert!(rx.has_changed().is_ok(), "still being made");
+        drop(maker);
+        assert!(
+            rx.has_changed().is_err(),
+            "the maker is gone: waiters go on"
+        );
+        // Nothing was made: the next claim makes it.
+        assert!(matches!(claim(&k), Claim::Make(_)));
     }
 }

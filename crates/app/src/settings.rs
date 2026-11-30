@@ -52,6 +52,9 @@ pub struct Settings {
     pub tab_bar: TabBar,
     /// Show the menu bar (View › Hide menu bar, Ctrl+Shift+M).
     pub show_menu_bar: bool,
+    /// Keep the tabs and panes at exit and open them again at start
+    /// (Window › Workspaces › Reopen the last layout at start).
+    pub reopen_last_layout: bool,
     /// New terminals on a host already connected open another channel on
     /// that connection (no second login).
     pub share_connections: bool,
@@ -110,6 +113,7 @@ impl Default for Settings {
             offer_keychain: true,
             tab_bar: TabBar::Auto,
             show_menu_bar: true,
+            reopen_last_layout: false,
             share_connections: true,
             side_pane_open: false,
             side_pane_width: 260.0,

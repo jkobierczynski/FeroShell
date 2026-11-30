@@ -561,9 +561,39 @@ and it opens at once. The status line says *shared connection*.
   share its connection* if a server limits channels per connection
   (OpenSSH's `MaxSessions`, 10 by default) or you want each terminal to
   be independent. It applies to terminals opened afterwards.
-- Terminals that reconnect at the same moment after a drop (automatic
-  reconnect) may each log in again; the next ones you open join one of
-  those connections.
+- Terminals that start together (a workspace, or several reconnecting
+  at once after a drop) log in once: the first makes the connection and
+  the others wait for it and join it. If that login fails, the next one
+  tries on its own.
+
+### Workspaces
+
+A workspace is a saved set of tabs and split panes, each pane on a
+connection, so a working setup opens again in one go.
+
+- **Window › Workspaces › Save layout as workspace…** keeps the open
+  tabs, their splits and sizes, which pane has the focus, and per pane:
+  the saved session or host it is on, its folder (when the shell reports
+  it, see *Shell integration*), its name, its theme, its text size and
+  its tmux session. Played-back recordings and hidden panes are left out.
+  No passwords or keys are stored: a pane logs in as its session does.
+- Open one from **Window › Workspaces** (the saved ones are listed
+  there), from the command palette (type its name), or at start with
+  `feroshell --workspace NAME`. Its tabs open after the ones already
+  open; panes on the same host share one login (see above).
+- **Reopen the last layout at start** (in the same menu) keeps the tabs
+  and panes when FeroShell quits and opens them again next time.
+- Workspaces are files in the config folder's `workspaces` folder
+  (**Open workspaces folder**), one plain-text file per workspace, in
+  FeroSSH's format: a file can be copied between FeroSSH and FeroShell.
+  FeroShell has no local shell and does not run scripts yet, so panes
+  that FeroSSH opens as a local shell or at the connect prompt are left
+  out, and a pane's *Script* and *Command* lines are kept but not run
+  (FeroShell says so when it opens such a workspace). A pane's *Font* line
+  is kept but not used: FeroShell has one terminal font.
+- A connection is named as in the session list (a saved session's or an
+  `~/.ssh/config` host's name), otherwise as `user@host:port`, which
+  opens with the SSH agent.
 
 A tab can hold up to 16 terminals side by side, each its own shell (on a
 shared connection, see above, unless that is turned off).
