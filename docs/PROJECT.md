@@ -446,6 +446,7 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
   in the pane's background with an accent line, a state dot (green,
   amber, grey), title, forwarding badge, close mark, `+`; shown only with
   two or more tabs. FeroShell: rounded pills, blue active fill. S
+- **L5 done (branch `hermes/look-tools`, stacked on `hermes/look-colours`):** `toolpane.rs` (heading with count, search line, table with column titles and lines between the columns, buttons along the bottom); Session manager, Port forwards (Connection · Type · Listen · To · State, details of the selected one under the table) and Key bindings (Action · Shortcut · Menu · Default; Add key…, Remove key, Default, Reset all) as tables; Connection manager buttons at the bottom (Connect, New…, Edit…, Delete…); command palette as a side-pane tool (Name · Shortcut or details · From; Run, Close), opened from a magnifying glass above the pin, Settings off the rail; rail tooltips show the current keys; default tools pane width 320. File transfer and Logs keep their layout (File transfer becomes FeroSSH's two panes in phase 17).
 - **L5 Tools pane as FeroSSH.** Heading with a count at the right, a
   search line with a cue, lists as tables with column headers (Session
   manager: Session · Kind · Tab · State · Details; Connection manager:

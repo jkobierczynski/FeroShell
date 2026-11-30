@@ -120,7 +120,7 @@ impl Default for Settings {
             window_colours: crate::ui_colours::WindowColours::default(),
             share_connections: true,
             side_pane_open: false,
-            side_pane_width: 260.0,
+            side_pane_width: 320.0,
             window_size: [1000.0, 640.0],
             download_dir: String::new(),
             tools_rail: true,

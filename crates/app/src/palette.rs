@@ -53,6 +53,30 @@ pub struct Entry {
     pub keys: String,
 }
 
+impl Entry {
+    /// The table's middle column: a command's shortcut, else what it
+    /// reaches (a connection's destination).
+    #[must_use]
+    pub fn shortcut_or_details(&self) -> &str {
+        match self.target {
+            Target::Command(_) => &self.keys,
+            _ => &self.detail,
+        }
+    }
+
+    /// Where it comes from: a command's menu, the connection manager,
+    /// `~/.ssh/config`, the workspaces.
+    #[must_use]
+    pub fn from(&self) -> &str {
+        match self.target {
+            Target::Command(_) => &self.detail,
+            Target::Session(_) => "Connections",
+            Target::Host(_) => "~/.ssh/config",
+            Target::Workspace(_) => "Workspaces",
+        }
+    }
+}
+
 /// Score `needle` against `hay`: `None` if the letters are not all there
 /// in order; higher is better.
 #[must_use]
@@ -144,6 +168,137 @@ pub struct PaletteState {
 }
 
 impl PaletteState {
+    /// How many entries the search keeps.
+    #[must_use]
+    pub fn count(&self, recent: &[String]) -> usize {
+        rank(&self.entries, &self.query, recent).len()
+    }
+
+    /// Draw it as a tool of the side pane, as FeroSSH's: the search line,
+    /// the entries as a table (Name · Shortcut or details · From), and Run
+    /// and Close along the bottom. `Some(Some(target))`: run that;
+    /// `Some(None)`: closed.
+    pub fn show_in(&mut self, ui: &mut egui::Ui, recent: &[String]) -> Option<Option<Target>> {
+        use crate::toolpane::{self, Column};
+        const COLUMNS: [Column; 3] = [
+            Column::grows("Name", 230.0),
+            Column::grows("Shortcut or details", 140.0),
+            Column::fixed("From", 90.0),
+        ];
+        let mut result = None;
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .id(egui::Id::unique("palette-query"))
+                .hint_text("Type an action, connection or workspace")
+                .desired_width(f32::INFINITY),
+        );
+        if self.focus {
+            r.request_focus();
+            self.focus = false;
+        }
+        if r.changed() {
+            self.selected = 0;
+        }
+        let shown = rank(&self.entries, &self.query, recent);
+        let mut moved = false;
+        if r.has_focus() {
+            let (up, down, page_up, page_down, enter, escape) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown),
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            let last = shown.len().saturating_sub(1);
+            if down {
+                self.selected = (self.selected + 1).min(last);
+            }
+            if page_down {
+                self.selected = (self.selected + 10).min(last);
+            }
+            if up {
+                self.selected = self.selected.saturating_sub(1);
+            }
+            if page_up {
+                self.selected = self.selected.saturating_sub(10);
+            }
+            moved = up || down || page_up || page_down;
+            // Escape clears the search, then closes.
+            if escape {
+                if self.query.is_empty() {
+                    result = Some(None);
+                } else {
+                    self.query.clear();
+                    self.focus = true;
+                }
+            } else if enter {
+                if let Some(e) = shown.get(self.selected) {
+                    result = Some(Some(e.target.clone()));
+                } else {
+                    self.focus = true;
+                }
+            }
+        } else if r.lost_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            && let Some(e) = shown.get(self.selected)
+        {
+            result = Some(Some(e.target.clone()));
+        }
+        self.selected = self.selected.min(shown.len().saturating_sub(1));
+        ui.add_space(4.0);
+        let picked = toolpane::list(ui, |ui| {
+            let x = toolpane::header(ui, &COLUMNS);
+            let mut out = None;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, e) in shown.iter().enumerate() {
+                        let selected = i == self.selected;
+                        let cells = vec![
+                            egui::RichText::new(&e.title),
+                            egui::RichText::new(e.shortcut_or_details()).weak(),
+                            egui::RichText::new(e.from()).weak(),
+                        ];
+                        #[allow(clippy::cast_possible_truncation)]
+                        let resp = toolpane::row(ui, i as u64, &x, cells, selected);
+                        if selected && moved {
+                            resp.scroll_to_me(None);
+                        }
+                        if resp.clicked() {
+                            self.selected = i;
+                            self.focus = true;
+                        }
+                        if resp.double_clicked() {
+                            out = Some(Some(e.target.clone()));
+                        }
+                    }
+                    if shown.is_empty() {
+                        ui.add_space(6.0);
+                        ui.weak("  Nothing matches");
+                    }
+                    toolpane::rest(ui, &x);
+                });
+            out
+        });
+        let chosen = shown.get(self.selected).map(|e| e.target.clone());
+        toolpane::buttons(ui, |ui| {
+            if ui
+                .add_enabled(chosen.is_some(), egui::Button::new("Run"))
+                .clicked()
+            {
+                result = Some(chosen.clone());
+            }
+            if ui.button("Close").clicked() {
+                result = Some(None);
+            }
+        });
+        picked.or(result)
+    }
+
     #[must_use]
     pub fn new(entries: Vec<Entry>) -> Self {
         Self {
@@ -152,93 +307,6 @@ impl PaletteState {
             selected: 0,
             focus: true,
         }
-    }
-
-    /// Draw it. `Some(Some(target))`: picked; `Some(None)`: closed.
-    pub fn show(&mut self, ctx: &egui::Context, recent: &[String]) -> Option<Option<Target>> {
-        let mut result = None;
-        let modal = egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
-            ui.set_width(520.0);
-            // A fixed size, so the box does not jump as the list shrinks.
-            ui.set_min_height(420.0);
-            let field = egui::TextEdit::singleline(&mut self.query)
-                .id(egui::Id::unique("palette-query"))
-                .hint_text("Type an action, a session or a host")
-                .desired_width(f32::INFINITY);
-            let r = ui.add(field);
-            if self.focus {
-                r.request_focus();
-                self.focus = false;
-            }
-            if r.changed() {
-                self.selected = 0;
-            }
-            let shown = rank(&self.entries, &self.query, recent);
-            let (up, down, enter, escape) = ui.input_mut(|i| {
-                (
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                    i.key_pressed(egui::Key::Enter),
-                    i.key_pressed(egui::Key::Escape),
-                )
-            });
-            if down && self.selected + 1 < shown.len() {
-                self.selected += 1;
-            }
-            if up {
-                self.selected = self.selected.saturating_sub(1);
-            }
-            self.selected = self.selected.min(shown.len().saturating_sub(1));
-            if escape {
-                result = Some(None);
-            } else if enter {
-                result = Some(shown.get(self.selected).map(|e| e.target.clone()));
-                if result == Some(None) {
-                    // Nothing matches: keep it open.
-                    result = None;
-                    self.focus = true;
-                }
-            }
-            if !self.query.trim().is_empty() || !recent.is_empty() {
-                ui.add_space(4.0);
-            }
-            egui::ScrollArea::vertical()
-                .max_height(360.0)
-                .show(ui, |ui| {
-                    if shown.is_empty() {
-                        ui.weak("Nothing matches");
-                    }
-                    for (i, e) in shown.iter().enumerate() {
-                        let selected = i == self.selected;
-                        let resp = ui
-                            .horizontal(|ui| {
-                                let mut title = egui::RichText::new(&e.title);
-                                if selected {
-                                    title = title.strong();
-                                }
-                                let label = ui.add(
-                                    egui::Button::selectable(selected, title)
-                                        .shortcut_text(e.keys.as_str()),
-                                );
-                                ui.weak(&e.detail);
-                                label
-                            })
-                            .inner;
-                        if selected && (down || up) {
-                            resp.scroll_to_me(None);
-                        }
-                        if resp.clicked() {
-                            result = Some(Some(e.target.clone()));
-                        }
-                    }
-                });
-            ui.add_space(4.0);
-            ui.weak("↑↓ choose · Enter run · Esc close · letters in any order of words: splr finds Split right");
-        });
-        if modal.should_close() && result.is_none() {
-            result = Some(None);
-        }
-        result
     }
 }
 
@@ -258,6 +326,8 @@ pub struct KeyEditor {
     filter: String,
     waiting: Option<Waiting>,
     message: Option<String>,
+    /// The action selected in the table.
+    selected: Option<Command>,
 }
 
 /// What the editor changed.
@@ -333,21 +403,13 @@ impl KeyEditor {
             }
         }
         let modal = egui::Modal::new(egui::Id::unique("key-bindings")).show(ctx, |ui| {
-            ui.set_width(640.0);
+            ui.set_width(700.0);
             ui.heading("Key bindings");
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter by action or key")
-                        .desired_width(260.0),
-                );
-                if ui.button("Reset all").clicked() {
-                    for c in Command::ALL {
-                        keymap.reset(*c);
-                    }
-                    outcome = Some(EditorOutcome::Changed);
-                }
-            });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Search actions and keys")
+                    .desired_width(f32::INFINITY),
+            );
             if let Some(m) = &self.message {
                 ui.label(egui::RichText::new(m).color(crate::ui_colours::on(ui, egui::Color32::from_rgb(0xe0, 0xa0, 0x40))));
             }
@@ -365,61 +427,126 @@ impl KeyEditor {
                     }
                 });
             }
-            ui.separator();
+            ui.add_space(4.0);
             let needle = self.filter.to_lowercase();
-            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                egui::Grid::new("keys-grid").num_columns(3).striped(true).show(ui, |ui| {
-                    let mut menu = "";
-                    for cmd in Command::ALL {
-                        let info = cmd.info();
-                        let labels = keymap.labels(*cmd);
-                        if !needle.is_empty()
-                            && !info.title.to_lowercase().contains(&needle)
-                            && !labels.to_lowercase().contains(&needle)
-                        {
-                            continue;
-                        }
-                        if info.menu != menu {
-                            menu = info.menu;
-                            ui.label(egui::RichText::new(menu).strong());
-                            ui.end_row();
-                        }
-                        ui.label(info.title);
-                        ui.horizontal(|ui| {
-                            for chord in keymap.chords(*cmd).to_vec() {
-                                let b = ui
-                                    .small_button(format!("{}  ×", chord.label(keymap.mac())))
-                                    .on_hover_text("Click to remove this key");
-                                if b.clicked() {
-                                    keymap.remove(*cmd, chord);
-                                    outcome = Some(EditorOutcome::Changed);
-                                }
+            let shown: Vec<Command> = Command::ALL
+                .iter()
+                .copied()
+                .filter(|c| {
+                    needle.is_empty()
+                        || c.info().title.to_lowercase().contains(&needle)
+                        || keymap.labels(*c).to_lowercase().contains(&needle)
+                        || c.info().menu.to_lowercase().contains(&needle)
+                })
+                .collect();
+            if self.selected.is_none_or(|c| !shown.contains(&c)) {
+                self.selected = shown.first().copied();
+            }
+            // FeroSSH's table: Action · Shortcut · Menu · Default.
+            {
+                use crate::toolpane::{self, Column};
+                const COLUMNS: [Column; 4] = [
+                    Column::grows("Action", 220.0),
+                    Column::grows("Shortcut", 170.0),
+                    Column::fixed("Menu", 80.0),
+                    Column::grows("Default", 150.0),
+                ];
+                let x = toolpane::header(ui, &COLUMNS);
+                egui::ScrollArea::vertical()
+                    .max_height(380.0)
+                    .min_scrolled_height(380.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (n, cmd) in shown.iter().enumerate() {
+                            let info = cmd.info();
+                            let now = keymap.labels(*cmd);
+                            let default: Vec<String> = cmd
+                                .defaults(keymap.mac())
+                                .iter()
+                                .map(|c| c.label(keymap.mac()))
+                                .collect();
+                            let changed =
+                                keymap.chords(*cmd) != cmd.defaults(keymap.mac()).as_slice();
+                            let mut shortcut = if self.waiting == Some(Waiting::Key(*cmd)) {
+                                egui::RichText::new("Press a key… (Esc: cancel)").italics()
+                            } else {
+                                egui::RichText::new(now)
+                            };
+                            if changed {
+                                shortcut = shortcut.strong();
                             }
-                            if self.waiting == Some(Waiting::Key(*cmd)) {
-                                ui.label(egui::RichText::new("Press a key… (Esc: cancel)").italics());
+                            let cells = vec![
+                                egui::RichText::new(info.title),
+                                shortcut,
+                                egui::RichText::new(info.menu).weak(),
+                                egui::RichText::new(default.join(", ")).weak(),
+                            ];
+                            #[allow(clippy::cast_possible_truncation)]
+                            let r = toolpane::row(ui, n as u64, &x, cells, self.selected == Some(*cmd));
+                            if r.clicked() {
+                                self.selected = Some(*cmd);
                             }
-                        });
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Add key").clicked() {
+                            if r.double_clicked() {
                                 self.waiting = Some(Waiting::Key(*cmd));
                                 self.message = None;
                             }
-                            if keymap.chords(*cmd) != cmd.defaults(keymap.mac()).as_slice()
-                                && ui.small_button("Default").clicked()
-                            {
-                                keymap.reset(*cmd);
-                                outcome = Some(EditorOutcome::Changed);
+                        }
+                        toolpane::rest(ui, &x);
+                    });
+            }
+            ui.separator();
+            let sel = self.selected;
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(sel.is_some(), |ui| {
+                    if ui
+                        .button("Add key…")
+                        .on_hover_text("Press the new key next (double-click a row does the same)")
+                        .clicked()
+                        && let Some(c) = sel
+                    {
+                        self.waiting = Some(Waiting::Key(c));
+                        self.message = None;
+                    }
+                    let keys: Vec<_> = sel.map(|c| keymap.chords(c).to_vec()).unwrap_or_default();
+                    ui.add_enabled_ui(!keys.is_empty(), |ui| {
+                        ui.menu_button("Remove key", |ui| {
+                            for chord in keys {
+                                if ui.button(chord.label(keymap.mac())).clicked()
+                                    && let Some(c) = sel
+                                {
+                                    keymap.remove(c, chord);
+                                    outcome = Some(EditorOutcome::Changed);
+                                    ui.close();
+                                }
                             }
                         });
-                        ui.end_row();
+                    });
+                    let changed = sel.is_some_and(|c| {
+                        keymap.chords(c) != c.defaults(keymap.mac()).as_slice()
+                    });
+                    if ui
+                        .add_enabled(changed, egui::Button::new("Default"))
+                        .clicked()
+                        && let Some(c) = sel
+                    {
+                        keymap.reset(c);
+                        outcome = Some(EditorOutcome::Changed);
+                    }
+                });
+                if ui.button("Reset all").clicked() {
+                    for c in Command::ALL {
+                        keymap.reset(*c);
+                    }
+                    outcome = Some(EditorOutcome::Changed);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        outcome = Some(EditorOutcome::Close);
                     }
                 });
             });
-            ui.separator();
-            ui.weak("Keys are shown the same in the menus, the command palette and here. Changes are saved at once.");
-            if ui.button("Close").clicked() {
-                outcome = Some(EditorOutcome::Close);
-            }
+            ui.weak("Keys show the same in the menus, the command palette and here. Changes are saved at once.");
         });
         if modal.should_close() && self.waiting.is_none() && outcome.is_none() {
             outcome = Some(EditorOutcome::Close);
