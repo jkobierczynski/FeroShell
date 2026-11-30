@@ -335,6 +335,12 @@ impl SidePane {
             }
             sub.push_str(&format!("via {}", via.join(", ")));
         }
+        if let Some(proxy) = &p.proxy {
+            if !sub.is_empty() {
+                sub.push(' ');
+            }
+            sub.push_str(&format!("via {} proxy", proxy.kind.label()));
+        }
         if !p.forwards.is_empty() {
             if !sub.is_empty() {
                 sub.push_str(" · ");
@@ -345,7 +351,7 @@ impl SidePane {
         if h.blocked.is_some() {
             ui.colored_label(
                 crate::ui_colours::on(ui, egui::Color32::from_rgb(0xe0, 0x60, 0x50)),
-                RichText::new("ProxyCommand: not supported").small(),
+                RichText::new("ProxyCommand: runs a program, not supported").small(),
             );
         } else if !sub.is_empty() {
             ui.weak(RichText::new(sub).small());
@@ -441,6 +447,12 @@ impl SidePane {
                                     sub.push(' ');
                                 }
                                 sub.push_str(&format!("via {}", via.join(", ")));
+                            }
+                            if let Some(proxy) = &p.proxy {
+                                if !sub.is_empty() {
+                                    sub.push(' ');
+                                }
+                                sub.push_str(&format!("via {} proxy", proxy.kind.label()));
                             }
                             if !p.forwards.is_empty() {
                                 if !sub.is_empty() {

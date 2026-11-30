@@ -10,6 +10,7 @@
 
 use eframe::egui::{self, Color32, Key, RichText};
 use fero_core::config::{AuthPreference, JumpHost, MAX_JUMPS, Profile, ProfileList};
+use fero_core::proxy::ProxyServer;
 use zeroize::Zeroizing;
 
 use crate::forwards::{AddForward, exposure_warning};
@@ -150,6 +151,27 @@ pub fn prompt(
                 let r = secret_field(ui, &mut state.secret, &mut state.focus_requested);
                 ui.weak("Passwords are never saved.");
                 let (ok, cancel) = buttons(ui, "Log in", true);
+                if ok || (r.lost_focus() && enter_pressed(ui)) {
+                    answer = Some(Answer::Secret {
+                        value: std::mem::take(&mut state.secret),
+                        remember: false,
+                    });
+                } else if cancel {
+                    answer = Some(Answer::Cancel);
+                }
+            }
+            Prompt::ProxyPassword { proxy, retry } => {
+                ui.heading("Proxy password");
+                ui.label(format!("Password for the proxy {proxy}"));
+                if *retry {
+                    ui.colored_label(
+                        crate::ui_colours::on(ui, WARN),
+                        "The proxy refused it. Try again.",
+                    );
+                }
+                let r = secret_field(ui, &mut state.secret, &mut state.focus_requested);
+                ui.weak("Kept in memory until FeroShell closes; never saved.");
+                let (ok, cancel) = buttons(ui, "Connect", true);
                 if ok || (r.lost_focus() && enter_pressed(ui)) {
                     answer = Some(Answer::Secret {
                         value: std::mem::take(&mut state.secret),
@@ -361,6 +383,8 @@ pub struct Editor {
     /// Jump host being added: a saved session's id, or a destination.
     jump_pick: Option<String>,
     jump_destination: String,
+    /// The proxy URL as typed.
+    proxy: String,
     /// Port forward being added.
     add_forward: AddForward,
 }
@@ -390,6 +414,11 @@ impl Editor {
             _ => String::new(),
         };
         Self {
+            proxy: profile
+                .proxy
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             port: profile.port.to_string(),
             keepalive: profile.keepalive_secs.to_string(),
             auth_kind: auth_index(&profile.auth),
@@ -420,6 +449,14 @@ impl Editor {
         p.user = p.user.trim().to_owned();
         p.group = p.group.trim().to_owned();
         p.tmux_session = p.tmux_session.trim().to_owned();
+        p.proxy = match self.proxy.trim() {
+            "" => None,
+            text => Some(ProxyServer::parse(text).ok_or_else(|| {
+                "the proxy must be socks5://[user@]host[:port] or http://[user@]host[:port], \
+                 without a password"
+                    .to_owned()
+            })?),
+        };
         if p.name.trim().is_empty() {
             p.name = p.destination();
         }
@@ -506,6 +543,25 @@ impl Editor {
             "Connect through these hosts, in order (SSH ProxyJump). The connection to this \
              session stays end-to-end encrypted. Each jump host's host key is checked and it \
              asks for its own login; a host typed here uses the SSH agent, or asks for a password.",
+        );
+    }
+
+    /// The SOCKS 5 or HTTP proxy, as a URL.
+    fn proxy_editor(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Proxy");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.proxy)
+                    .hint_text("none, or socks5://user@proxy:1080")
+                    .desired_width(260.0),
+            );
+        });
+        ui.weak(
+            "Reach the host through a SOCKS 5 or HTTP proxy: socks5://[user@]host[:port] \
+             (port 1080 if left out) or http://[user@]host[:port] (8080). With a user name, \
+             the proxy's password is asked for once and kept in memory until FeroShell \
+             closes, never saved. The proxy only sees encrypted SSH. Not together with jump \
+             hosts: give the first jump host the proxy instead.",
         );
     }
 
@@ -603,6 +659,8 @@ impl Editor {
                     ui.weak("Attach to this tmux session (created if needed) on connect: its windows become tabs and its panes splits, and a reconnect reattaches. Needs tmux 3.0 or later on the server.");
                     ui.separator();
                     self.jump_editor(ui, list);
+                    ui.separator();
+                    self.proxy_editor(ui);
                     ui.separator();
                     self.forward_editor(ui);
                     if self.auth_kind == 1
