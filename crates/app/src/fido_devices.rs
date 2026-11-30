@@ -20,11 +20,18 @@ compile_error!("the software security key is for debug builds only");
 /// None found, or none can be opened.
 pub fn devices() -> Result<Vec<feroshell_fido::Device>, feroshell_fido::Error> {
     #[cfg(feature = "soft-security-key")]
-    if let Some(key) = soft::key() {
-        return Ok(vec![feroshell_fido::Device::open(
-            key.transport(),
-            "FeroShell software test key".into(),
-        )?]);
+    match soft::key() {
+        Some(Ok(key)) => {
+            return Ok(vec![feroshell_fido::Device::open(
+                key.transport(),
+                "FeroShell software test key".into(),
+            )?]);
+        }
+        // Asked for and broken: say so rather than use real keys.
+        Some(Err(e)) => {
+            return Err(feroshell_fido::Error::Io(std::io::Error::other(e.clone())));
+        }
+        None => {}
     }
     feroshell_fido::devices()
 }
@@ -37,30 +44,32 @@ mod soft {
 
     use feroshell_fido::soft::{Config, SoftKey, Touch};
 
-    pub fn key() -> Option<&'static SoftKey> {
-        static KEY: OnceLock<Option<SoftKey>> = OnceLock::new();
+    /// `None` when not asked for; the error when the file is unusable.
+    pub fn key() -> Option<&'static Result<SoftKey, String>> {
+        static KEY: OnceLock<Option<Result<SoftKey, String>>> = OnceLock::new();
         KEY.get_or_init(|| {
             let path = std::env::var_os("FEROSHELL_SOFT_SECURITY_KEY")?;
             let master = match master(Path::new(&path)) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!(
-                        "FeroShell: software security key {}: {e}",
+                    let e = format!(
+                        "software security key file {} (FEROSHELL_SOFT_SECURITY_KEY): {e}",
                         Path::new(&path).display()
                     );
-                    return None;
+                    eprintln!("FeroShell: {e}");
+                    return Some(Err(e));
                 }
             };
             eprintln!(
                 "FeroShell: using the software security key in {} instead of real security keys",
                 Path::new(&path).display()
             );
-            Some(SoftKey::new(Config {
+            Some(Ok(SoftKey::new(Config {
                 pin: std::env::var("FEROSHELL_SOFT_SECURITY_KEY_PIN").ok(),
                 touch: Touch::After(Duration::from_secs(2)),
                 master: Some(master),
                 ..Config::default()
-            }))
+            })))
         })
         .as_ref()
     }
