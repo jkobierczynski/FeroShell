@@ -748,13 +748,13 @@ Used: `Host`, `Match` (`all`, `host`, `originalhost`, `user`, `localuser`,
 `tagged`, `canonical`, `final`), `Include`, `HostName` (with `%h`),
 `User`, `Port`, the first `IdentityFile` (otherwise the SSH agent),
 `ServerAliveInterval`, `ProxyJump` (each jump host is looked up in the
-config too), `ProxyCommand` when it only runs a proxy tool (see
-[Proxies](#proxies)), `LocalForward`, `RemoteForward`, `DynamicForward`,
+config too), `ProxyCommand` (see [Proxies](#proxies)), `LocalForward`, `RemoteForward`, `DynamicForward`,
 `GatewayPorts` and `ClearAllForwardings`. `Match exec` never matches, so
 reading the config runs nothing.
 
-Not supported yet: any other `ProxyCommand` (such hosts are marked and do
-not connect, rather than connecting around the proxy), and keywords such as
+Not supported yet: a `ProxyCommand` that needs a shell (such hosts are
+marked and do not connect, rather than connecting around the proxy), and
+keywords such as
 `RemoteCommand`, `ForwardAgent`, `CertificateFile` or
 `StrictHostKeyChecking`; hovering a host lists the ones it sets that
 FeroShell does not use. Host keys are always checked against
@@ -813,9 +813,36 @@ ProxyCommand connect -S proxy:1080 %h %p          # -H for HTTP
 ```
 
 `nc -P user` and `connect -S user@proxy:1080` give the proxy user. Without a
-port, `nc` and `ncat` use 1080 for SOCKS and 3128 for HTTP. Any other
-`ProxyCommand` (one that runs a shell, another tool, or uses tokens such as
-`%r`) is still not supported. SOCKS 4 is not supported.
+port, `nc` and `ncat` use 1080 for SOCKS and 3128 for HTTP. SOCKS 4 is not
+supported.
+
+### Other ProxyCommands
+
+Any other `ProxyCommand` (such as `ssh -W %h:%p gateway`, a corporate tunnel
+tool, or `nc %h %p`) is run as a program, the first time only after you
+allow it:
+
+- FeroShell shows the command line (as the config has it, before `%h`, `%p`,
+  `%r`, `%n` and `%%` are filled in) and asks whether to run it. Allowed
+  lines are remembered in `approved-proxy-commands.txt` in the config
+  folder; delete a line there to be asked again. A changed line is asked
+  about again.
+- It runs **without a shell**, with your rights, in FeroShell's window
+  process: outside the workers' sandbox, as it has to reach what the sandbox
+  cannot. The connection goes through its input and output and stays
+  encrypted end to end; the host key is checked as always.
+- The line is split into words as `sh` would (single and double quotes,
+  backslashes), but a line that needs a shell (a pipe, `;`, `&`,
+  redirection, `$` outside single quotes, backquotes, `*`, `~`) is not run;
+  OpenSSH runs it through your shell, FeroShell does not. Write it as one
+  program with arguments, or wrap it yourself: `sh -c '...' %h %p`.
+- The program is a full path or found in the folders on `PATH`, never in
+  the current folder. On Windows no console window opens.
+- If the connection fails, the end of what the program printed on its
+  error output is shown with the error.
+- Such a host cannot be saved as a session (*Save as session…* refuses),
+  as a saved session cannot hold a command and would connect around it.
+  The same goes for a host whose jump host goes through a proxy.
 
 ## Port forwarding
 

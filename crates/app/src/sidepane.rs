@@ -286,7 +286,12 @@ impl SidePane {
             "{} (from ~/.ssh/config)\nDouble-click to connect",
             p.destination()
         );
-        if let Some(why) = &h.blocked {
+        if !p.proxy_command.is_empty() {
+            hover.push_str(&format!(
+                "\n\nThrough the ProxyCommand: {}\n(asked once before it first runs)",
+                crate::proxycmd::line(&p.proxy_command)
+            ));
+        } else if let Some(why) = &h.blocked {
             hover.push_str(&format!("\n\nCannot connect: {why}"));
         }
         if !h.ignored.is_empty() {
@@ -348,10 +353,16 @@ impl SidePane {
             let n = p.forwards.len();
             sub.push_str(&format!("{n} forward{}", if n == 1 { "" } else { "s" }));
         }
-        if h.blocked.is_some() {
+        if !p.proxy_command.is_empty() {
+            if !sub.is_empty() {
+                sub.push(' ');
+            }
+            sub.push_str("via ProxyCommand");
+        }
+        if h.blocked.is_some() && p.proxy_command.is_empty() {
             ui.colored_label(
                 crate::ui_colours::on(ui, egui::Color32::from_rgb(0xe0, 0x60, 0x50)),
-                RichText::new("ProxyCommand: runs a program, not supported").small(),
+                RichText::new("ProxyCommand: needs a shell, not supported").small(),
             );
         } else if !sub.is_empty() {
             ui.weak(RichText::new(sub).small());
