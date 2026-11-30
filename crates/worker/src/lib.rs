@@ -190,9 +190,11 @@ async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
                 if x11.is_some() {
                     pass_x11_channels(w, mux).await;
                 }
-                let options = fero_core::ssh::ChannelOptions::default().with_agent(agent).with_x11(
-                    x11.map(|x| fero_core::ssh::X11Request::mit_cookie(&x.cookie, x.screen)),
-                );
+                let options = fero_core::ssh::ChannelOptions::default()
+                    .with_agent(agent)
+                    .with_x11(
+                        x11.map(|x| fero_core::ssh::X11Request::mit_cookie(&x.cookie, x.screen)),
+                    );
                 open_shell(w, mux, req, chan, command, pty, &options, stream).await;
             }
         }
