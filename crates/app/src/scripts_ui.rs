@@ -15,7 +15,7 @@ use std::path::Path;
 
 use eframe::egui::{self, RichText};
 use feroshell_script::steps::{self, Arg, Place};
-use feroshell_script::{Snippet, store};
+use feroshell_script::{Snippet, library, store};
 
 /// What the page asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,9 +68,21 @@ pub struct Page {
     confirm: Option<usize>,
     /// What the last action did.
     pub status: Option<String>,
+    /// How the built-in example scripts stand against the folder.
+    library: Option<library::Status>,
+    /// Whether to ask to add the missing examples.
+    library_ask: bool,
+    /// "Not now" was chosen: not asked again until FeroShell restarts.
+    library_later: bool,
+    /// The "Built-in…" choices are open.
+    library_menu: bool,
     /// The frame the page was last drawn in: a gap means it was hidden
     /// and is shown again, so the folder is read afresh.
     last_frame: Option<u64>,
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 /// Host patterns as typed: separated by spaces or commas.
@@ -122,10 +134,105 @@ pub fn arg_value(snippet: &Snippet, values: &[(u8, String)], n: u8) -> String {
 
 impl Page {
     /// Reads the folder again.
+    /// The question about the built-in example scripts: asked by itself
+    /// when some are missing (until declined), or opened from the
+    /// "Built-in…" button.
+    fn library_ui(&mut self, ui: &mut egui::Ui, dir: &Path) {
+        let Some(st) = self.library else {
+            return;
+        };
+        if self.library_ask && !self.library_menu {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(format!(
+                    "{} example script{} from FeroShell's built-in library {} not in your \
+                     scripts folder. Add them (under {})? Your own scripts are left alone.",
+                    st.missing,
+                    plural(st.missing),
+                    if st.missing == 1 { "is" } else { "are" },
+                    library::FOLDER
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Add them").clicked() {
+                        self.write_library(dir, false);
+                    }
+                    if ui.button("Not now").clicked() {
+                        self.library_ask = false;
+                        self.library_later = true;
+                    }
+                    if ui
+                        .button("Don't ask again")
+                        .on_hover_text("Asked again only if a newer FeroShell brings more")
+                        .clicked()
+                    {
+                        self.library_ask = false;
+                        if let Err(e) = library::decline(dir, st.missing) {
+                            self.status = Some(format!("Could not remember that: {e}"));
+                        }
+                    }
+                });
+            });
+        }
+        if self.library_menu {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(format!(
+                    "The built-in library has {} script{}: {} in your folder, {} missing.",
+                    st.total(),
+                    plural(st.total()),
+                    st.present,
+                    st.missing
+                ));
+                ui.horizontal(|ui| {
+                    if st.missing > 0
+                        && ui
+                            .button(format!("Add the {} missing", st.missing))
+                            .clicked()
+                    {
+                        self.write_library(dir, false);
+                    }
+                    if st.present > 0
+                        && ui
+                            .button("Overwrite all")
+                            .on_hover_text(
+                                "Also puts back the built-in version of the ones you have \
+                                 changed; your changes to them are lost",
+                            )
+                            .clicked()
+                    {
+                        self.write_library(dir, true);
+                    }
+                    if ui.button("Close").clicked() {
+                        self.library_menu = false;
+                    }
+                });
+            });
+        }
+    }
+
+    /// Writes the built-in examples, then reads the folder again.
+    fn write_library(&mut self, dir: &Path, overwrite: bool) {
+        let status = match library::write(dir, overwrite) {
+            Ok(w) if w.kept > 0 => format!(
+                "Added {} example script{}; left your {} alone",
+                w.written,
+                plural(w.written),
+                w.kept
+            ),
+            Ok(w) => format!("Wrote {} example script{}", w.written, plural(w.written)),
+            Err(e) => format!("Could not write the example scripts: {e}"),
+        };
+        self.library_menu = false;
+        self.reload(dir);
+        self.library_ask = false;
+        self.status = Some(status);
+    }
+
     pub fn reload(&mut self, dir: &Path) {
         let (snippets, problems) = store::load(dir);
         self.snippets = snippets;
         self.problems = problems;
+        let st = library::status(dir);
+        self.library_ask = !self.library_later && library::should_ask(dir, st);
+        self.library = Some(st);
         self.loaded = true;
         self.selected = None;
         self.confirm = None;
@@ -221,7 +328,15 @@ impl Page {
             {
                 self.reload(dir);
             }
+            if ui
+                .small_button("Built-in…")
+                .on_hover_text("Add or restore the example scripts that ship with FeroShell")
+                .clicked()
+            {
+                self.library_menu = !self.library_menu;
+            }
         });
+        self.library_ui(ui, dir);
         if let Some(s) = &self.status {
             ui.label(RichText::new(s).weak());
         }

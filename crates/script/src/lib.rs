@@ -6,6 +6,7 @@
 //! ([`store`]) and host patterns ([`pattern`]). The app runs them.
 
 pub mod file;
+pub mod library;
 pub mod pattern;
 pub mod record;
 pub mod runner;
