@@ -28,12 +28,13 @@ pub enum RailItem {
 
 /// The tools, top to bottom; the command palette sits at the bottom, above
 /// the pin (FeroSSH's order). Settings is a menu, as in FeroSSH.
-const TOP: [Page; 7] = [
+const TOP: [Page; 8] = [
     Page::Sessions,
     Page::Live,
     Page::Files,
     Page::Forwards,
     Page::KnownHosts,
+    Page::Scripts,
     Page::ConnectionLog,
     Page::Logs,
 ];
@@ -51,6 +52,7 @@ impl RailItem {
             RailItem::Tool(Page::Palette) => "Command palette",
             RailItem::Tool(Page::ConnectionLog) => "Connection log",
             RailItem::Tool(Page::KnownHosts) => "Known hosts",
+            RailItem::Tool(Page::Scripts) => "Scripts",
             RailItem::Tool(Page::Logs) => "Logs and recordings",
             RailItem::Pin if pinned => "Tools stay open (click: a click in a terminal closes them)",
             RailItem::Pin => "Tools close after use (click: keep them open)",
@@ -245,6 +247,19 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
                 p.add(egui::Shape::line(pts, s));
             }
         }
+        // A scroll of code: a page with a prompt and two lines.
+        RailItem::Tool(Page::Scripts) => {
+            p.rect_stroke(
+                Rect::from_min_max(at(0.05, 0.05), at(0.95, 0.95)),
+                2.0,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            p.line_segment([at(0.22, 0.3), at(0.4, 0.45)], s);
+            p.line_segment([at(0.4, 0.45), at(0.22, 0.6)], s);
+            p.line_segment([at(0.5, 0.6), at(0.78, 0.6)], s);
+            p.line_segment([at(0.22, 0.78), at(0.78, 0.78)], s);
+        }
         // A bulleted list (FeroSSH's icon for the connection log).
         RailItem::Tool(Page::ConnectionLog) => {
             for y in [0.15, 0.5, 0.85] {
@@ -304,6 +319,7 @@ mod tests {
                 RailItem::Tool(Page::Files),
                 RailItem::Tool(Page::Forwards),
                 RailItem::Tool(Page::KnownHosts),
+                RailItem::Tool(Page::Scripts),
                 RailItem::Tool(Page::ConnectionLog),
                 RailItem::Tool(Page::Logs),
                 RailItem::Pin,
@@ -311,8 +327,8 @@ mod tests {
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
-        assert_eq!(l[7].1.max.y, 596.0, "the pin is lowest");
-        assert!(l[8].1.max.y < l[7].1.min.y);
+        assert_eq!(l[8].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[9].1.max.y < l[8].1.min.y);
     }
 
     #[test]

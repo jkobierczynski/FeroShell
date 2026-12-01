@@ -511,7 +511,16 @@ struct Shared {
     serial: u64,
     /// Shell integration marks of the shell (`None`) and each tmux pane.
     scanners: Mutex<HashMap<Option<PaneId>, crate::shell::Scanner>>,
+    /// The shell's output since [`SessionHandle::take_tap`], while a
+    /// script waits for text (`None`: not kept).
+    tap: Mutex<Option<Vec<u8>>>,
+    /// Keys the user typed into the shell so far, so a script running in
+    /// it stops when they type (see [`SessionHandle::keys_typed`]).
+    keys_typed: AtomicU64,
 }
+
+/// The most output a script tap keeps between frames.
+const MAX_TAP: usize = 256 * 1024;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -546,6 +555,8 @@ impl Shared {
             log,
             serial: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             scanners: Mutex::new(HashMap::new()),
+            tap: Mutex::new(None),
+            keys_typed: AtomicU64::new(0),
         })
     }
 
@@ -912,6 +923,36 @@ impl SessionHandle {
         self.shared.bell.swap(false, Ordering::Relaxed)
     }
 
+    /// Keeps the shell's output for [`Self::take_tap`] (`true`), or
+    /// stops (`false`).
+    pub fn set_tap(&self, on: bool) {
+        *lock(&self.shared.tap) = on.then(Vec::new);
+    }
+
+    /// How many keys the user typed into the shell so far.
+    #[must_use]
+    pub fn keys_typed(&self) -> u64 {
+        self.shared.keys_typed.load(Ordering::Relaxed)
+    }
+
+    /// The shell's output since the last call, while tapped.
+    #[must_use]
+    pub fn take_tap(&self) -> Vec<u8> {
+        lock(&self.shared.tap)
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Writes `text` into the terminal here only: not sent, logged or
+    /// tapped (a script's own messages).
+    pub fn show_local(&self, text: &str) {
+        let mut t = lock(&self.terminal);
+        t.advance(text.as_bytes());
+        // A query in it is answered to nobody. (The host's own output
+        // has its answers taken as it is fed, under this lock.)
+        let _ = t.take_responses();
+    }
     /// The tmux session in control mode, if any.
     #[must_use]
     pub fn tmux(&self) -> Option<TmuxView> {
@@ -1019,6 +1060,7 @@ impl SessionHandle {
     /// first (`~.`, `~C`, `~#`, `~?`), then sent as `bytes`.
     pub fn typed(&self, typed: crate::escape::Typed, bytes: Vec<u8>) {
         use crate::escape::Outcome;
+        self.shared.keys_typed.fetch_add(1, Ordering::Relaxed);
         // Escapes belong to the shell; in tmux control mode, or when not
         // connected, keys go their usual way.
         if self.tmux().is_some() || !matches!(self.status(), Status::Connected(_)) {
@@ -2076,6 +2118,16 @@ fn feed_terminal(
         }
         if let Some(rec) = logs.recording.as_mut() {
             rec.write(bytes);
+        }
+        drop(logs);
+        if let Some(tap) = lock(&shared.tap).as_mut() {
+            // A script reads it each frame; output it missed is dropped
+            // from the front.
+            tap.extend_from_slice(bytes);
+            if tap.len() > MAX_TAP {
+                let cut = tap.len() - MAX_TAP;
+                tap.drain(..cut);
+            }
         }
     }
     for e in events {

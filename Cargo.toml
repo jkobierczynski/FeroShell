@@ -21,6 +21,7 @@ feroshell-seatbelt = { path = "crates/seatbelt" }
 feroshell-appcontainer = { path = "crates/appcontainer" }
 feroshell-dragout = { path = "crates/dragout" }
 feroshell-zmodem = { path = "crates/zmodem" }
+feroshell-script = { path = "crates/script" }
 feroshell-sealed = { path = "crates/sealed" }
 tokio = { version = "1", default-features = false }
 
