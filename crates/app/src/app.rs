@@ -2784,6 +2784,9 @@ impl App {
         let mods = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
         let dir = self.paths.scripts();
         for (n, key) in (1u8..).zip(KEYS) {
+            if ctx.input(|i| i.key_pressed(key)) {
+                eprintln!("DBG {key:?} {:?}", ctx.input(|i| i.modifiers));
+            }
             if !ctx.input(|i| i.key_pressed(key) && i.modifiers.matches_exact(mods)) {
                 continue;
             }
@@ -2796,7 +2799,11 @@ impl App {
                 Some(crate::scripts_ui::Pick::Run { snippet, values }) => {
                     self.run_script(&snippet, &values);
                 }
-                None if self.scripts_page.asking() => {}
+                // Its arguments are asked in the Scripts page.
+                None if self.scripts_page.asking() => {
+                    self.side_pane_open = true;
+                    self.side_pane.page = Page::Scripts;
+                }
                 None => self.toast(format!(
                     "No script with {} is for this host",
                     feroshell_script::steps::hotkey_name(n)
@@ -3035,17 +3042,13 @@ impl App {
 
     /// Feeds the running scripts the host's output and their time; a key
     /// the user types in a terminal stops the script there. Draws the
-    /// script editor and the arguments prompt.
+    /// script editor.
     fn tick_scripts(&mut self, ctx: &egui::Context) {
         let active = self.tabs.get(self.active).map(|t| t.id);
         if active != self.focus_trail.0 {
             self.focus_trail = (active, self.focus_trail.0);
         }
-        if let Some(crate::scripts_ui::Pick::Run { snippet, values }) =
-            self.scripts_page.windows(ctx, &self.paths.scripts())
-        {
-            self.run_script(&snippet, &values);
-        }
+        self.scripts_page.windows(ctx, &self.paths.scripts());
         if self.script_runs.is_empty() {
             return;
         }
