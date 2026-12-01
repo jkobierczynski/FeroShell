@@ -89,9 +89,9 @@ pub struct SessionConfig {
     /// up, instead of logging in again ([`crate::connections`]).
     pub share: bool,
     /// The file of allowed `ProxyCommand` lines ([`crate::proxycmd`]).
-    pub proxy_approvals: PathBuf,
+    pub proxy_approvals: crate::proxycmd::Approvals,
     /// The file of allowed password command lines ([`crate::passwordcmd`]).
-    pub password_approvals: PathBuf,
+    pub password_approvals: crate::proxycmd::Approvals,
     /// The escape character typed keys are read for (`None`: off).
     pub escape: Option<u8>,
     /// ZMODEM is offered ([`crate::zmodem`]); shared with the settings, so
@@ -334,6 +334,8 @@ pub enum Prompt {
     ProxyCommand {
         /// The command line.
         line: String,
+        /// Allowing is remembered on disk (not when portable: this run only).
+        kept: bool,
     },
     /// Run this password command (its line, tokens not filled in) for a
     /// login? Allowed lines are remembered.
@@ -342,6 +344,8 @@ pub enum Prompt {
         line: String,
         /// `user@host` of the login it is for.
         destination: String,
+        /// Allowing is remembered on disk (not when portable: this run only).
+        kept: bool,
     },
     /// A program on the server asks the forwarded agent for a signature.
     AgentSign(crate::agent_fwd::Question),
@@ -2410,7 +2414,7 @@ async fn authenticate(
     session: &Session,
     profile: &Profile,
     offer_keychain: bool,
-    password_approvals: &std::path::Path,
+    password_approvals: &crate::proxycmd::Approvals,
     secrets: &Arc<dyn Secrets>,
     shared: &Arc<Shared>,
 ) -> Result<(), Failure> {
@@ -2475,14 +2479,17 @@ async fn through_command(
     shared: &Arc<Shared>,
 ) -> Result<(Transport, crate::proxycmd::Errors), Failure> {
     let line = crate::proxycmd::line(&profile.proxy_command);
-    if !crate::proxycmd::approved(&cfg.proxy_approvals, &line) {
+    if !cfg.proxy_approvals.approved(&line) {
         let answer = shared
-            .ask(Prompt::ProxyCommand { line: line.clone() })
+            .ask(Prompt::ProxyCommand {
+                line: line.clone(),
+                kept: cfg.proxy_approvals.file().is_some(),
+            })
             .await;
         if !matches!(answer, Answer::Allow(true)) {
             return Err(Failure::Other("the ProxyCommand was not run".into()));
         }
-        if let Err(e) = crate::proxycmd::approve(&cfg.proxy_approvals, &line) {
+        if let Err(e) = cfg.proxy_approvals.approve(&line) {
             shared.notice(format!("Could not remember the allowed ProxyCommand: {e}"));
         }
     }
@@ -2593,7 +2600,7 @@ async fn through_proxy(
 struct CommandPassword {
     line: String,
     profile: Profile,
-    approvals: PathBuf,
+    approvals: crate::proxycmd::Approvals,
     shared: Arc<Shared>,
     /// `None` once handed out (or when the command gave none).
     state: tokio::sync::Mutex<Option<()>>,
@@ -2602,7 +2609,7 @@ struct CommandPassword {
 impl CommandPassword {
     fn new(
         profile: &Profile,
-        approvals: &std::path::Path,
+        approvals: impl Into<crate::proxycmd::Approvals>,
         shared: &Arc<Shared>,
     ) -> Option<Arc<Self>> {
         let line = profile.password_command.trim();
@@ -2610,7 +2617,7 @@ impl CommandPassword {
             Arc::new(Self {
                 line: line.to_owned(),
                 profile: profile.clone(),
-                approvals: approvals.to_owned(),
+                approvals: approvals.into(),
                 shared: shared.clone(),
                 state: tokio::sync::Mutex::new(Some(())),
             })
@@ -2623,18 +2630,19 @@ impl CommandPassword {
         let mut state = self.state.lock().await;
         state.take()?;
         let destination = self.profile.destination();
-        if !crate::proxycmd::approved(&self.approvals, &self.line) {
+        if !self.approvals.approved(&self.line) {
             let answer = self
                 .shared
                 .ask(Prompt::PasswordCommand {
                     line: self.line.clone(),
                     destination: destination.clone(),
+                    kept: self.approvals.file().is_some(),
                 })
                 .await;
             if !matches!(answer, Answer::Allow(true)) {
                 return None;
             }
-            if let Err(e) = crate::proxycmd::approve(&self.approvals, &self.line) {
+            if let Err(e) = self.approvals.approve(&self.line) {
                 self.shared.notice(format!(
                     "Could not remember the allowed password command: {e}"
                 ));
@@ -3083,7 +3091,7 @@ mod tests {
             );
             assert!(matches!(
                 lock(&asked).as_slice(),
-                [Prompt::PasswordCommand { line, destination }]
+                [Prompt::PasswordCommand { line, destination, kept: true }]
                     if line == "printf \"correct horse\\nignored\"" && destination == "alice@pw.test"
             ));
             assert!(crate::proxycmd::approved(

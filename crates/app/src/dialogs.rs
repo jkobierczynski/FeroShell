@@ -210,7 +210,7 @@ pub fn prompt(
                     answer = Some(Answer::Cancel);
                 }
             }
-            Prompt::ProxyCommand { line } => {
+            Prompt::ProxyCommand { line, kept } => {
                 ui.heading("Run a ProxyCommand?");
                 ui.add_space(4.0);
                 ui.label("The SSH config says to reach this host through a program (ProxyCommand):");
@@ -231,16 +231,20 @@ pub fn prompt(
                      or a window, and sends the connection through its input and output. Only \
                      allow a program you know.",
                 );
-                ui.weak("Allowed lines are remembered in approved-proxy-commands.txt.");
+                let ok_label = remembered_label(ui, *kept, "approved-proxy-commands.txt");
                 // No Enter shortcut: allowing must be a deliberate click.
-                let (ok, cancel) = buttons(ui, "Run it now and from now on", true);
+                let (ok, cancel) = buttons(ui, ok_label, true);
                 if ok {
                     answer = Some(Answer::Allow(true));
                 } else if cancel {
                     answer = Some(Answer::Allow(false));
                 }
             }
-            Prompt::PasswordCommand { line, destination } => {
+            Prompt::PasswordCommand {
+                line,
+                destination,
+                kept,
+            } => {
                 ui.heading("Run a password command?");
                 ui.add_space(4.0);
                 ui.label(format!(
@@ -264,9 +268,9 @@ pub fn prompt(
                      in with the first line it prints. Only allow a program you know: a saved \
                      session or an imported one could name any program.",
                 );
-                ui.weak("Allowed lines are remembered in approved-password-commands.txt.");
+                let ok_label = remembered_label(ui, *kept, "approved-password-commands.txt");
                 // No Enter shortcut: allowing must be a deliberate click.
-                let (ok, cancel) = buttons(ui, "Run it now and from now on", true);
+                let (ok, cancel) = buttons(ui, ok_label, true);
                 if ok {
                     answer = Some(Answer::Allow(true));
                 } else if cancel {
@@ -1253,5 +1257,16 @@ pub fn shorten(text: &str, max: usize) -> String {
         let mut s: String = text.chars().take(max.saturating_sub(1)).collect();
         s.push('…');
         s
+    }
+}
+
+/// Says where an allowed command line is remembered; the allow button.
+fn remembered_label(ui: &mut egui::Ui, kept: bool, file: &str) -> &'static str {
+    if kept {
+        ui.weak(format!("Allowed lines are remembered in {file}."));
+        "Run it now and from now on"
+    } else {
+        ui.weak("Portable FeroShell remembers this only until it quits.");
+        "Run it"
     }
 }

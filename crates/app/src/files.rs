@@ -562,12 +562,19 @@ async fn run_transfer(
     }
 }
 
+/// Where Edit locally keeps its copies when set: portable FeroShell keeps
+/// them in its own folder, not on the PC it runs on.
+pub static EDIT_BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// A fresh folder for one Edit locally, readable by this user only; edit
-/// folders older than a week are removed. Under the temp folder on Windows
-/// and macOS (each user has their own); elsewhere `/tmp` is shared, so
-/// under `$XDG_CACHE_HOME/feroshell/edit` (`~/.cache/...`).
+/// folders older than a week are removed. In [`EDIT_BASE`] when set; else
+/// under the temp folder on Windows and macOS (each user has their own);
+/// elsewhere `/tmp` is shared, so under `$XDG_CACHE_HOME/feroshell/edit`
+/// (`~/.cache/...`).
 fn edit_folder() -> std::io::Result<PathBuf> {
-    let base = if cfg!(any(windows, target_os = "macos")) {
+    let base = if let Some(base) = EDIT_BASE.get() {
+        base.clone()
+    } else if cfg!(any(windows, target_os = "macos")) {
         std::env::temp_dir().join("FeroShell-edit")
     } else {
         std::env::var_os("XDG_CACHE_HOME")

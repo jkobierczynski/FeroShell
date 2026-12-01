@@ -128,7 +128,8 @@ fn main() -> eframe::Result {
             a => destination = Some(a.to_owned()),
         }
     }
-    let Some(paths) = feroshell_platform::Paths::standard() else {
+    // A `FeroShell-data` folder beside the program makes it portable.
+    let Some(paths) = feroshell_platform::Paths::detect() else {
         eprintln!("FeroShell: cannot find the home directory");
         std::process::exit(1);
     };
