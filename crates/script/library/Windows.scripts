@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): Windows, for PowerShell (a local PowerShell
 # tab, a WinRM session or SSH to a Windows host whose shell is
 # PowerShell). Each Snippet block becomes one file in

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): network devices (Cisco IOS and Juniper Junos
 # show commands), for serial and SSH sessions to switches, routers and
 # firewalls. Each Snippet block becomes one file in

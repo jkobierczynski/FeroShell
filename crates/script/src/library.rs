@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jurgen Kobierczynski
+
 //! The example scripts that ship inside FeroShell: the same few hundred
 //! one-liners FeroSSH ships, for Linux, system administration, Windows,
 //! networking, databases, containers, the cloud, security and more. They

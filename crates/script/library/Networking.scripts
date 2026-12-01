@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): networking (Linux unless the name says
 # otherwise). Each Snippet block becomes one file in
 # the scripts folder, Library/Networking.

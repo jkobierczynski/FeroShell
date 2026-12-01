@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): virtualization (Proxmox VE, KVM/libvirt via
 # virsh, VMware ESXi). Run these on the hypervisor host. Each Snippet
 # block becomes one file in

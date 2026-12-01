@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): DevOps (infrastructure as code, configuration
 # management, CI, service units). Containers and Kubernetes live in their
 # own category, and cloud CLIs in Cloud. Each Snippet block becomes one

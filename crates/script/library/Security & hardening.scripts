@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): security and hardening (firewalls, SELinux,
 # auditd, fail2ban, file permissions). Mostly Linux; many need root. Each
 # Snippet block becomes one file in

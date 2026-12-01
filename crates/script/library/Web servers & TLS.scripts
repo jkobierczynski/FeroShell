@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): web servers and TLS (nginx, Apache, openssl
 # certificate checks). Mostly Linux. Each Snippet block becomes one file
 # in the scripts folder, Library/Web servers & TLS.

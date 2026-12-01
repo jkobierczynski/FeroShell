@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): cloud (AWS, Azure and Google Cloud command
 # lines). You need the matching CLI installed and signed in. Each Snippet
 # block becomes one file in the scripts folder, Library/Cloud.

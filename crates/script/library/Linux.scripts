@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # FeroShell script library (from FeroSSH): Linux. Each Snippet block becomes one file in
 # the scripts folder, Library/Linux. $1..$9 and ${1:default} are
 # asked for when the script runs; $$ types a plain $.
