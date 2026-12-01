@@ -44,6 +44,7 @@ mod localfs;
 mod logging;
 mod newkey;
 mod palette;
+mod passwordcmd;
 mod profiles;
 mod proxycmd;
 mod rail;
