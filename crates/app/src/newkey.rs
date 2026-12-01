@@ -410,7 +410,7 @@ fn sentence(text: &str) -> String {
     s
 }
 
-fn default_comment() -> String {
+pub fn default_comment() -> String {
     let user = std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_default();
@@ -432,10 +432,14 @@ fn default_comment() -> String {
 
 /// `~/.ssh/id_ed25519_sk` (or `id_ecdsa_sk`), with `_2`, `_3` if taken.
 fn free_path(kind: KeyType) -> PathBuf {
-    let base = match kind {
+    free_path_named(match kind {
         KeyType::Ed25519 => "id_ed25519_sk",
         KeyType::EcdsaP256 => "id_ecdsa_sk",
-    };
+    })
+}
+
+/// `~/.ssh/<base>`, with `_2`, `_3` if it or its `.pub` is taken.
+pub fn free_path_named(base: &str) -> PathBuf {
     let dir = feroshell_platform::home_dir()
         .unwrap_or_default()
         .join(".ssh");
