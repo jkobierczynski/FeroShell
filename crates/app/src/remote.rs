@@ -256,6 +256,18 @@ pub fn worker_path() -> PathBuf {
         return PathBuf::from(p);
     }
     let name = format!("feroshell-worker{}", std::env::consts::EXE_SUFFIX);
+    // Unit tests run from a folder below target/<profile> (deps, or
+    // build/<package>/<hash>/out); the worker is in target/<profile>.
+    #[cfg(test)]
+    if let Some(p) = std::env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .skip(2)
+            .take(4)
+            .map(|d| d.join(&name))
+            .find(|p| p.is_file())
+    }) {
+        return p;
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(&name)))

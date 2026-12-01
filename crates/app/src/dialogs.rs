@@ -240,6 +240,39 @@ pub fn prompt(
                     answer = Some(Answer::Allow(false));
                 }
             }
+            Prompt::PasswordCommand { line, destination } => {
+                ui.heading("Run a password command?");
+                ui.add_space(4.0);
+                ui.label(format!(
+                    "The session {} gets its password from this command:",
+                    fero_core::sanitize::single_line(destination)
+                ));
+                ui.add_space(4.0);
+                // No bidi controls: they could show one program while
+                // another runs.
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(fero_core::sanitize::single_line(line))
+                            .monospace()
+                            .strong(),
+                    )
+                    .selectable(true),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    "FeroShell runs it with your rights, without a shell or a window, and logs \
+                     in with the first line it prints. Only allow a program you know: a saved \
+                     session or an imported one could name any program.",
+                );
+                ui.weak("Allowed lines are remembered in approved-password-commands.txt.");
+                // No Enter shortcut: allowing must be a deliberate click.
+                let (ok, cancel) = buttons(ui, "Run it now and from now on", true);
+                if ok {
+                    answer = Some(Answer::Allow(true));
+                } else if cancel {
+                    answer = Some(Answer::Allow(false));
+                }
+            }
             Prompt::AgentSign(q) => {
                 ui.heading("Agent forwarding: sign?");
                 ui.add_space(4.0);
@@ -575,6 +608,39 @@ fn auth_editor(ui: &mut egui::Ui, kind: &mut usize, key_path: &mut String) {
     }
 }
 
+/// The "Password from" row: a password manager's command line, with
+/// ready-made commands to start from ([`crate::passwordcmd`]).
+fn password_command_editor(ui: &mut egui::Ui, line: &mut String) {
+    ui.label("Password from");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(line)
+                .hint_text("the prompt, or a password manager's command")
+                .font(egui::TextStyle::Monospace)
+                .desired_width(ui.available_width() - 90.0),
+        )
+        .on_hover_text(
+            "Logs in with the first line this command prints. %n is the session's name, \
+             %h the host, %u the user, %p the port. No shell; FeroShell asks before it \
+             first runs a command.",
+        );
+        egui::ComboBox::from_id_salt("password-template")
+            .selected_text("Template")
+            .width(80.0)
+            .show_ui(ui, |ui| {
+                for t in crate::passwordcmd::TEMPLATES {
+                    if ui.selectable_label(false, t.name).clicked() {
+                        *line = t.command.to_owned();
+                    }
+                }
+                if ui.selectable_label(false, "Ask (no command)").clicked() {
+                    line.clear();
+                }
+            });
+    });
+    ui.end_row();
+}
+
 /// State of the profile editor.
 #[derive(Debug, Clone)]
 pub struct Editor {
@@ -855,6 +921,9 @@ impl Editor {
                         ui.end_row();
                         ui.label("Authentication");
                         auth_editor(ui, &mut self.auth_kind, &mut self.key_path);
+                        if matches!(self.auth_kind, 2 | 3) || !self.profile.password_command.is_empty() {
+                            password_command_editor(ui, &mut self.profile.password_command);
+                        }
                     });
                 ui.weak("If this method fails and the server offers them, FeroShell asks for a one-time code or password next.");
                 ui.collapsing("Advanced", |ui| {

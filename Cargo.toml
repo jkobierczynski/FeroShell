@@ -12,7 +12,7 @@ repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
 # Pinned to a reviewed fero-core commit (main).
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "6bd920281cdf769df188f2112e2a6e07faf3ef97" }
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "2ea9e6f45ff1d459cb1b5279710f58ff1ff350cc" }
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
 feroshell-fido = { path = "crates/fido" }

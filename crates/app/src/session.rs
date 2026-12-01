@@ -90,6 +90,8 @@ pub struct SessionConfig {
     pub share: bool,
     /// The file of allowed `ProxyCommand` lines ([`crate::proxycmd`]).
     pub proxy_approvals: PathBuf,
+    /// The file of allowed password command lines ([`crate::passwordcmd`]).
+    pub password_approvals: PathBuf,
     /// The escape character typed keys are read for (`None`: off).
     pub escape: Option<u8>,
     /// ZMODEM is offered ([`crate::zmodem`]); shared with the settings, so
@@ -332,6 +334,14 @@ pub enum Prompt {
     ProxyCommand {
         /// The command line.
         line: String,
+    },
+    /// Run this password command (its line, tokens not filled in) for a
+    /// login? Allowed lines are remembered.
+    PasswordCommand {
+        /// The command line.
+        line: String,
+        /// `user@host` of the login it is for.
+        destination: String,
     },
     /// A program on the server asks the forwarded agent for a signature.
     AgentSign(crate::agent_fwd::Question),
@@ -1347,7 +1357,7 @@ impl crate::remote::HostKeyAsker for UiHostKeys {
 }
 
 /// Asks the UI keyboard-interactive questions.
-struct UiKbd(Arc<Shared>);
+struct UiKbd(Arc<Shared>, Option<Arc<CommandPassword>>);
 
 impl KbdInteractivePrompter for UiKbd {
     fn respond<'a>(
@@ -1355,6 +1365,19 @@ impl KbdInteractivePrompter for UiKbd {
         request: &'a KbdRequest,
     ) -> BoxFuture<'a, Option<Vec<Zeroizing<String>>>> {
         Box::pin(async move {
+            // A lone password prompt takes the password command's password
+            // (once: a refused one is not sent again).
+            let prompts: Vec<(String, bool)> = request
+                .prompts
+                .iter()
+                .map(|p| (p.prompt.clone(), p.echo))
+                .collect();
+            if let Some(c) = &self.1
+                && crate::passwordcmd::answers_kbd(&prompts)
+                && let Some(pw) = c.take().await
+            {
+                return Some(vec![pw]);
+            }
             match self
                 .0
                 .ask(Prompt::KeyboardInteractive(request.clone()))
@@ -2339,7 +2362,15 @@ async fn connect_one(
         shared.notice(note);
     }
     shared.set_status(Status::Authenticating);
-    authenticate(&session, profile, cfg.offer_keychain, secrets, shared).await?;
+    authenticate(
+        &session,
+        profile,
+        cfg.offer_keychain,
+        &cfg.password_approvals,
+        secrets,
+        shared,
+    )
+    .await?;
     // What happens just after the login (a known_hosts update from the
     // server's list of its host keys) is told for a little while.
     let notes = session.note_drain();
@@ -2379,11 +2410,13 @@ async fn authenticate(
     session: &Session,
     profile: &Profile,
     offer_keychain: bool,
+    password_approvals: &std::path::Path,
     secrets: &Arc<dyn Secrets>,
     shared: &Arc<Shared>,
 ) -> Result<(), Failure> {
     let mut notes = Vec::new();
     let pref = &profile.auth;
+    let from_command = CommandPassword::new(profile, password_approvals, shared);
     let mut result = match pref {
         AuthPreference::Agent => match session.authenticate_agent(Arc::new(SystemAgent)).await {
             Ok(r) => r,
@@ -2395,8 +2428,12 @@ async fn authenticate(
         AuthPreference::KeyFile { path } => {
             key_file(session, path, offer_keychain, secrets, shared).await?
         }
-        AuthPreference::Password => password(session, profile, shared).await?,
-        AuthPreference::KeyboardInteractive => keyboard(session, shared).await?,
+        AuthPreference::Password => {
+            password(session, profile, from_command.as_ref(), shared).await?
+        }
+        AuthPreference::KeyboardInteractive => {
+            keyboard(session, from_command.clone(), shared).await?
+        }
         _ => session.auth_methods().await.map_err(other)?,
     };
     // Fall back to (or continue with, after partial success) the methods
@@ -2405,13 +2442,13 @@ async fn authenticate(
         && remaining(&result).contains(&AuthMethod::KeyboardInteractive)
         && *pref != AuthPreference::KeyboardInteractive
     {
-        result = keyboard(session, shared).await?;
+        result = keyboard(session, from_command.clone(), shared).await?;
     }
     if !result.is_success()
         && remaining(&result).contains(&AuthMethod::Password)
         && *pref != AuthPreference::Password
     {
-        result = password(session, profile, shared).await?;
+        result = password(session, profile, from_command.as_ref(), shared).await?;
     }
     if result.is_success() {
         return Ok(());
@@ -2550,17 +2587,105 @@ async fn through_proxy(
     )))
 }
 
+/// The password of a profile's password command ([`crate::passwordcmd`]),
+/// fetched the first time a login asks for it and handed out once: a
+/// refused password is not sent again, the user is asked instead.
+struct CommandPassword {
+    line: String,
+    profile: Profile,
+    approvals: PathBuf,
+    shared: Arc<Shared>,
+    /// `None` once handed out (or when the command gave none).
+    state: tokio::sync::Mutex<Option<()>>,
+}
+
+impl CommandPassword {
+    fn new(
+        profile: &Profile,
+        approvals: &std::path::Path,
+        shared: &Arc<Shared>,
+    ) -> Option<Arc<Self>> {
+        let line = profile.password_command.trim();
+        (!line.is_empty()).then(|| {
+            Arc::new(Self {
+                line: line.to_owned(),
+                profile: profile.clone(),
+                approvals: approvals.to_owned(),
+                shared: shared.clone(),
+                state: tokio::sync::Mutex::new(Some(())),
+            })
+        })
+    }
+
+    /// The password, the first time; `None` after that, or when the
+    /// command was not allowed or gave none (the user is told why).
+    async fn take(&self) -> Option<Zeroizing<String>> {
+        let mut state = self.state.lock().await;
+        state.take()?;
+        let destination = self.profile.destination();
+        if !crate::proxycmd::approved(&self.approvals, &self.line) {
+            let answer = self
+                .shared
+                .ask(Prompt::PasswordCommand {
+                    line: self.line.clone(),
+                    destination: destination.clone(),
+                })
+                .await;
+            if !matches!(answer, Answer::Allow(true)) {
+                return None;
+            }
+            if let Err(e) = crate::proxycmd::approve(&self.approvals, &self.line) {
+                self.shared.notice(format!(
+                    "Could not remember the allowed password command: {e}"
+                ));
+            }
+        }
+        let p = &self.profile;
+        let tokens = crate::passwordcmd::Tokens {
+            name: &p.name,
+            host: &p.host,
+            user: &p.user,
+            port: p.port,
+        };
+        let (program, args) = crate::passwordcmd::command(&self.line, &tokens)?;
+        match crate::passwordcmd::run(&program, &args).await {
+            Ok(pw) => Some(pw),
+            Err(e) => {
+                self.shared.notice(format!(
+                    "The password command for {destination} gave no password ({e}); asking instead."
+                ));
+                None
+            }
+        }
+    }
+}
+
 async fn password(
     session: &Session,
     profile: &Profile,
+    from_command: Option<&Arc<CommandPassword>>,
     shared: &Arc<Shared>,
 ) -> Result<AuthResult, Failure> {
     let mut last = session.auth_methods().await.map_err(other)?;
+    let mut refused = false;
+    if let Some(c) = from_command
+        && let Some(pw) = c.take().await
+    {
+        last = session.authenticate_password(&pw).await.map_err(other)?;
+        if last.is_success() || !remaining(&last).contains(&AuthMethod::Password) {
+            return Ok(last);
+        }
+        shared.notice(format!(
+            "{} refused the password from the password command; asking instead.",
+            profile.destination()
+        ));
+        refused = true;
+    }
     for attempt in 0..ATTEMPTS {
         let answer = shared
             .ask(Prompt::Password {
                 destination: profile.destination(),
-                retry: attempt > 0,
+                retry: refused || attempt > 0,
             })
             .await;
         let Answer::Secret { value, .. } = answer else {
@@ -2574,8 +2699,12 @@ async fn password(
     Ok(last)
 }
 
-async fn keyboard(session: &Session, shared: &Arc<Shared>) -> Result<AuthResult, Failure> {
-    let prompter: Arc<dyn KbdInteractivePrompter> = Arc::new(UiKbd(shared.clone()));
+async fn keyboard(
+    session: &Session,
+    from_command: Option<Arc<CommandPassword>>,
+    shared: &Arc<Shared>,
+) -> Result<AuthResult, Failure> {
+    let prompter: Arc<dyn KbdInteractivePrompter> = Arc::new(UiKbd(shared.clone(), from_command));
     let mut last = None;
     for _ in 0..ATTEMPTS {
         let r = match session
@@ -2780,6 +2909,312 @@ impl crate::agent::SecurityKeyUi for UiSecurityKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The password source ([`crate::passwordcmd`]) against an in-process
+    /// russh server: an unprivileged OpenSSH server cannot check passwords.
+    #[cfg(unix)]
+    mod password_command {
+        use super::*;
+        use fero_core::ssh::PrivateKey;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        use russh::server::{self, Auth, Response};
+        use russh::{MethodKind, MethodSet};
+        use std::borrow::Cow;
+
+        const GOOD: &str = "correct horse";
+
+        fn server_key() -> PrivateKey {
+            // Fixed seed: a test-only key that never leaves this process.
+            PrivateKey::from(Ed25519Keypair::from_seed(&[9u8; 32]))
+        }
+
+        #[derive(Clone)]
+        struct Server;
+
+        impl server::Handler for Server {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                password: &str,
+            ) -> Result<Auth, Self::Error> {
+                Ok(if password == GOOD {
+                    Auth::Accept
+                } else {
+                    Auth::Reject {
+                        proceed_with_methods: Some(MethodSet::from(
+                            &[MethodKind::Password, MethodKind::KeyboardInteractive][..],
+                        )),
+                        partial_success: false,
+                    }
+                })
+            }
+
+            async fn auth_keyboard_interactive<'a>(
+                &'a mut self,
+                _: &str,
+                _: &str,
+                response: Option<Response<'a>>,
+            ) -> Result<Auth, Self::Error> {
+                Ok(match response {
+                    None => Auth::Partial {
+                        name: Cow::Borrowed(""),
+                        instructions: Cow::Borrowed(""),
+                        prompts: Cow::Owned(vec![(Cow::Borrowed("Password: "), false)]),
+                    },
+                    Some(r) => {
+                        let a: Vec<Vec<u8>> = r.map(|b| b.to_vec()).collect();
+                        if a == [GOOD.as_bytes().to_vec()] {
+                            Auth::Accept
+                        } else {
+                            Auth::reject()
+                        }
+                    }
+                })
+            }
+        }
+
+        /// A login session with the in-process server, through the real
+        /// worker; `None` (test skipped) when the worker is not built,
+        /// unless CI requires it.
+        async fn connect(dir: &std::path::Path) -> Option<Session> {
+            if !crate::remote::worker_path().exists() {
+                assert!(
+                    std::env::var_os("FEROSHELL_REQUIRE_SSHD").is_none(),
+                    "no worker at {}",
+                    crate::remote::worker_path().display()
+                );
+                eprintln!("skipped: build feroshell-worker first");
+                return None;
+            }
+            let (client, server_end) = tokio::io::duplex(64 * 1024);
+            let config = Arc::new(server::Config {
+                keys: vec![server_key()],
+                auth_rejection_time: Duration::from_millis(0),
+                auth_rejection_time_initial: Some(Duration::from_millis(0)),
+                ..Default::default()
+            });
+            tokio::spawn(async move {
+                if let Ok(s) = server::run_stream(config, server_end, Server).await {
+                    let _ = s.await;
+                }
+            });
+            let known_hosts = dir.join("known_hosts");
+            let public = server_key().public_key().to_openssh().unwrap();
+            std::fs::write(&known_hosts, format!("pw.test {public}\n")).unwrap();
+            let shared = Shared::new(Arc::new(|| {}), None, Vec::new(), SessionLog::default());
+            let stream: Box<dyn crate::remote::AsyncStream> = Box::new(client);
+            Some(
+                Session::connect(
+                    &Profile::new("web", "pw.test", "alice").connect_options(),
+                    Transport::Ready(Arc::new(Mutex::new(Some((stream, Vec::new()))))),
+                    &known_hosts,
+                    Arc::new(UiHostKeys(shared)),
+                    crate::remote::HostKeyChecks {
+                        update_host_keys: false,
+                        verify_dns: VerifyDns::No,
+                    },
+                )
+                .await
+                .unwrap(),
+            )
+        }
+
+        /// What the user was asked, answered by `reply`.
+        type Asked = Arc<Mutex<Vec<Prompt>>>;
+
+        /// Answers every prompt the login raises with `reply`.
+        fn answering(shared: &Arc<Shared>, reply: fn(&Prompt) -> Answer) -> Asked {
+            let asked: Asked = Arc::default();
+            let (shared, seen) = (shared.clone(), asked.clone());
+            tokio::spawn(async move {
+                loop {
+                    let p = lock(&shared.prompt).take();
+                    if let Some(p) = p {
+                        lock(&seen).push(p.prompt.clone());
+                        let _ = p.reply.send(reply(&p.prompt));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            asked
+        }
+
+        fn setup(command: &str) -> (Profile, tempfile_dir::Dir, Arc<Shared>) {
+            let mut profile = Profile::new("web", "pw.test", "alice");
+            profile.password_command = command.into();
+            let dir = tempfile_dir::Dir::new();
+            let shared = Shared::new(Arc::new(|| {}), None, Vec::new(), SessionLog::default());
+            (profile, dir, shared)
+        }
+
+        fn allow_then_good(p: &Prompt) -> Answer {
+            match p {
+                Prompt::PasswordCommand { .. } => Answer::Allow(true),
+                _ => Answer::Secret {
+                    value: Zeroizing::new(GOOD.into()),
+                    remember: false,
+                },
+            }
+        }
+
+        fn deny_then_good(p: &Prompt) -> Answer {
+            match p {
+                Prompt::PasswordCommand { .. } => Answer::Allow(false),
+                _ => allow_then_good(p),
+            }
+        }
+
+        #[tokio::test]
+        async fn asks_once_then_logs_in_with_the_commands_password() {
+            let (profile, dir, shared) = setup("printf \"correct horse\\nignored\"");
+            let approvals = crate::passwordcmd::approvals_path(&dir.0);
+            let asked = answering(&shared, allow_then_good);
+            let Some(session) = connect(&dir.0).await else {
+                return;
+            };
+            let c = CommandPassword::new(&profile, &approvals, &shared);
+            assert!(
+                password(&session, &profile, c.as_ref(), &shared)
+                    .await
+                    .unwrap()
+                    .is_success()
+            );
+            assert!(matches!(
+                lock(&asked).as_slice(),
+                [Prompt::PasswordCommand { line, destination }]
+                    if line == "printf \"correct horse\\nignored\"" && destination == "alice@pw.test"
+            ));
+            assert!(crate::proxycmd::approved(
+                &approvals,
+                &profile.password_command
+            ));
+            // Allowed now: the next login asks nothing.
+            lock(&asked).clear();
+            let Some(session) = connect(&dir.0).await else {
+                return;
+            };
+            let c = CommandPassword::new(&profile, &approvals, &shared);
+            assert!(
+                password(&session, &profile, c.as_ref(), &shared)
+                    .await
+                    .unwrap()
+                    .is_success()
+            );
+            assert!(lock(&asked).is_empty());
+            assert!(lock(&shared.notices).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_refused_or_missing_password_falls_back_to_the_prompt() {
+            // Wrong password: said so, then asked (as a retry).
+            let (profile, dir, shared) = setup("printf wrong");
+            let approvals = crate::passwordcmd::approvals_path(&dir.0);
+            let asked = answering(&shared, allow_then_good);
+            let Some(session) = connect(&dir.0).await else {
+                return;
+            };
+            let c = CommandPassword::new(&profile, &approvals, &shared);
+            assert!(
+                password(&session, &profile, c.as_ref(), &shared)
+                    .await
+                    .unwrap()
+                    .is_success()
+            );
+            assert!(matches!(
+                lock(&asked).as_slice(),
+                [
+                    Prompt::PasswordCommand { .. },
+                    Prompt::Password { retry: true, .. }
+                ]
+            ));
+            assert!(lock(&shared.notices)[0].contains("refused the password"));
+
+            // The command fails: its error is shown, then the prompt.
+            let (profile, dir, shared) = setup("sh -c \"echo vault locked >&2; exit 1\"");
+            let approvals = crate::passwordcmd::approvals_path(&dir.0);
+            let asked = answering(&shared, allow_then_good);
+            let Some(session) = connect(&dir.0).await else {
+                return;
+            };
+            let c = CommandPassword::new(&profile, &approvals, &shared);
+            assert!(
+                password(&session, &profile, c.as_ref(), &shared)
+                    .await
+                    .unwrap()
+                    .is_success()
+            );
+            assert!(matches!(
+                lock(&asked).as_slice(),
+                [
+                    Prompt::PasswordCommand { .. },
+                    Prompt::Password { retry: false, .. }
+                ]
+            ));
+            let notices = lock(&shared.notices).clone();
+            assert!(
+                notices[0].contains("sh ended with status 1: vault locked"),
+                "{notices:?}"
+            );
+
+            // Not allowed: not run, not remembered, just the prompt.
+            let (profile, dir, shared) = setup("printf \"correct horse\"");
+            let approvals = crate::passwordcmd::approvals_path(&dir.0);
+            let asked = answering(&shared, deny_then_good);
+            let Some(session) = connect(&dir.0).await else {
+                return;
+            };
+            let c = CommandPassword::new(&profile, &approvals, &shared);
+            assert!(
+                password(&session, &profile, c.as_ref(), &shared)
+                    .await
+                    .unwrap()
+                    .is_success()
+            );
+            assert_eq!(lock(&asked).len(), 2);
+            assert!(!crate::proxycmd::approved(
+                &approvals,
+                &profile.password_command
+            ));
+        }
+
+        #[tokio::test]
+        async fn answers_a_keyboard_interactive_password_prompt() {
+            let (profile, dir, shared) = setup("printf \"correct horse\"");
+            let approvals = crate::passwordcmd::approvals_path(&dir.0);
+            crate::proxycmd::approve(&approvals, &profile.password_command).unwrap();
+            let asked = answering(&shared, allow_then_good);
+            let Some(session) = connect(&dir.0).await else {
+                return;
+            };
+            let c = CommandPassword::new(&profile, &approvals, &shared);
+            assert!(keyboard(&session, c, &shared).await.unwrap().is_success());
+            assert!(lock(&asked).is_empty());
+        }
+
+        /// A scratch folder removed afterwards.
+        mod tempfile_dir {
+            pub struct Dir(pub std::path::PathBuf);
+            impl Dir {
+                pub fn new() -> Self {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let p = std::env::temp_dir().join(format!(
+                        "feroshell-pwcmd-{}-{}",
+                        std::process::id(),
+                        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ));
+                    std::fs::create_dir_all(&p).unwrap();
+                    Self(p)
+                }
+            }
+            impl Drop for Dir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+        }
+    }
 
     #[test]
     fn legacy_hint_only_when_the_server_offers_an_older_algorithm() {
