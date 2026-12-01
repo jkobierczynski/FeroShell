@@ -470,6 +470,10 @@ enum Action {
     SaveWorkspace,
     /// Make an SSH key on a FIDO2 security key.
     NewSecurityKey,
+    /// Make an Ed25519 key file.
+    NewKeyFile,
+    /// Add a public key to this tab's server.
+    CopyKey(u64),
     OpenWorkspacesFolder,
     /// Move the active tab this many places along the tab bar.
     MoveTabBy(isize),
@@ -688,6 +692,10 @@ pub struct App {
     /// The key bindings editor, while open.
     key_editor: Option<KeyEditor>,
     new_security_key: Option<crate::newkey::NewSecurityKey>,
+    new_key_file: Option<crate::keyfile::NewKeyFile>,
+    copy_key: Option<crate::keyfile::CopyKey>,
+    /// The `.pub` of the key file made last, for the copy dialog.
+    made_key: Option<std::path::PathBuf>,
 }
 
 /// A tab dragged from the tab strip, as FeroSSH's: along the strip it
@@ -804,6 +812,9 @@ impl App {
             palette: None,
             key_editor: None,
             new_security_key: None,
+            new_key_file: None,
+            copy_key: None,
+            made_key: None,
         };
         for w in [settings_warning, profiles_warning].into_iter().flatten() {
             app.toast(w);
@@ -2617,6 +2628,10 @@ impl App {
             .get(self.active)
             .is_some_and(|t| t.font_size.is_some());
         let in_tmux = self.tabs.get(self.active).is_some_and(|t| t.tmux.active);
+        // A terminal connection, which can run the copy command.
+        let runs_commands = self.active_tab().is_some_and(|t| {
+            t.playback.is_none() && t.profile.kind != fero_core::config::Kind::Sftp
+        });
         let logging = self
             .active_tab()
             .is_some_and(|t| t.session.log_path().is_some());
@@ -2926,6 +2941,7 @@ impl App {
                     true,
                     Action::ShowLogs,
                 );
+                act(ui, "New key file…", None, true, Action::NewKeyFile);
                 act(ui, "New security key…", None, true, Action::NewSecurityKey);
                 ui.separator();
                 act(
@@ -3231,6 +3247,13 @@ impl App {
                         );
                     });
                 }
+                act(
+                    ui,
+                    "Copy public key to server…",
+                    None,
+                    runs_commands,
+                    Action::CopyKey(id),
+                );
                 ui.separator();
                 ui.checkbox(&mut ticks.highlight, "Highlight keywords");
                 ui.checkbox(&mut ticks.share, "New tabs and panes share the connection");
@@ -4480,6 +4503,19 @@ impl App {
         {
             self.new_security_key = None;
         }
+        if let Some(d) = &mut self.new_key_file
+            && matches!(d.show(ctx), crate::keyfile::Outcome::Close)
+        {
+            if let Some(p) = d.made() {
+                self.made_key = Some(p);
+            }
+            self.new_key_file = None;
+        }
+        if let Some(d) = &mut self.copy_key
+            && matches!(d.show(ctx), crate::keyfile::Outcome::Close)
+        {
+            self.copy_key = None;
+        }
         if let Some(ed) = &mut self.key_editor {
             match ed.show(ctx, &mut self.keymap) {
                 Some(EditorOutcome::Changed) => {
@@ -5119,6 +5155,23 @@ impl App {
                 Action::Play(path) => self.play(ctx, &path),
                 Action::NewSecurityKey => {
                     self.new_security_key = Some(crate::newkey::NewSecurityKey::new());
+                }
+                Action::NewKeyFile => self.new_key_file = Some(crate::keyfile::NewKeyFile::new()),
+                Action::CopyKey(id) => {
+                    if let Some(t) = self.tab_index(id).and_then(|i| self.tabs.get(i)) {
+                        let p = &t.profile;
+                        let target = if p.user.is_empty() {
+                            p.host.clone()
+                        } else {
+                            format!("{}@{}", p.user, p.host)
+                        };
+                        self.copy_key = Some(crate::keyfile::CopyKey::new(
+                            target,
+                            t.session.exec_opener(),
+                            self.runtime.handle().clone(),
+                            self.made_key.clone(),
+                        ));
+                    }
                 }
                 Action::ShowLogs => {
                     self.side_pane_open = true;
