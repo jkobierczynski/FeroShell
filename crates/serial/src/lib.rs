@@ -103,6 +103,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::thread;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
 
     use super::{BREAK_MS, LineSettings, Output, READ_CHUNK, READ_WAIT_MS};
