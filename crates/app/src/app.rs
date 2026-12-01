@@ -472,6 +472,10 @@ enum Action {
     NewSecurityKey,
     /// Make an Ed25519 key file.
     NewKeyFile,
+    /// Write the sessions, themes and workspaces to an encrypted file.
+    ExportSessions,
+    /// Read an encrypted export.
+    ImportSessions,
     /// Add a public key to this tab's server.
     CopyKey(u64),
     OpenWorkspacesFolder,
@@ -694,6 +698,8 @@ pub struct App {
     key_editor: Option<KeyEditor>,
     new_security_key: Option<crate::newkey::NewSecurityKey>,
     new_key_file: Option<crate::keyfile::NewKeyFile>,
+    export_dialog: Option<crate::portable::ExportDialog>,
+    import_dialog: Option<crate::portable::ImportDialog>,
     copy_key: Option<crate::keyfile::CopyKey>,
     /// The `.pub` of the key file made last, for the copy dialog.
     made_key: Option<std::path::PathBuf>,
@@ -815,6 +821,8 @@ impl App {
             key_editor: None,
             new_security_key: None,
             new_key_file: None,
+            export_dialog: None,
+            import_dialog: None,
             copy_key: None,
             made_key: None,
         };
@@ -1284,6 +1292,33 @@ impl App {
             Some((colour, amount)) => theme.tinted(colour, amount),
             None => theme,
         }
+    }
+
+    /// Takes an opened export in: its sessions (saved), theme and
+    /// workspace files, and its settings when `with_settings`.
+    fn import_bundle(
+        &mut self,
+        bundle: &crate::portable::Bundle,
+        with_settings: bool,
+    ) -> Result<String, String> {
+        let mut list = self.profiles.list.clone();
+        let mut said = crate::portable::apply(bundle, &mut list, &self.paths.config_dir)?;
+        let before = std::mem::replace(&mut self.profiles.list, list);
+        if let Err(e) = self.profiles.save() {
+            self.profiles.list = before;
+            return Err(e);
+        }
+        if with_settings && let Some(s) = &bundle.settings {
+            let window_size = self.settings.settings.window_size;
+            self.settings.settings = s.clone().sanitized();
+            self.settings.settings.window_size = window_size;
+            // Now: an idle window draws no frame to save them on.
+            self.settings.save_if_changed()?;
+            said.push_str(" Your settings were replaced.");
+        }
+        self.themes = crate::theme::Library::load(&self.paths.config_dir.join("themes"));
+        self.themes_read = std::time::Instant::now();
+        Ok(said)
     }
 
     /// Read the theme files again, at most every few seconds (the theme
@@ -2744,6 +2779,15 @@ impl App {
                     k(Command::OpenDownloadFolder),
                     true,
                     Action::OpenDownloadFolder,
+                );
+                ui.separator();
+                act(ui, "Export sessions…", None, true, Action::ExportSessions);
+                act(
+                    ui,
+                    "Import encrypted sessions…",
+                    None,
+                    true,
+                    Action::ImportSessions,
                 );
                 ui.separator();
                 act(ui, "Exit", k(Command::Quit), true, Action::Quit);
@@ -4514,6 +4558,23 @@ impl App {
         {
             self.new_security_key = None;
         }
+        if let Some(d) = &mut self.export_dialog
+            && matches!(d.show(ctx), crate::portable::Outcome::Close)
+        {
+            self.export_dialog = None;
+        }
+        if let Some(d) = &mut self.import_dialog {
+            match d.show(ctx, &self.profiles.list, &self.paths.config_dir) {
+                crate::portable::Outcome::Open => {}
+                crate::portable::Outcome::Close => self.import_dialog = None,
+                crate::portable::Outcome::Import(bundle, with_settings) => {
+                    let r = self.import_bundle(&bundle, with_settings);
+                    if let Some(d) = &mut self.import_dialog {
+                        d.finished(r);
+                    }
+                }
+            }
+        }
         if let Some(d) = &mut self.new_key_file
             && matches!(d.show(ctx), crate::keyfile::Outcome::Close)
         {
@@ -5168,6 +5229,16 @@ impl App {
                     self.new_security_key = Some(crate::newkey::NewSecurityKey::new());
                 }
                 Action::NewKeyFile => self.new_key_file = Some(crate::keyfile::NewKeyFile::new()),
+                Action::ExportSessions => {
+                    self.export_dialog = Some(crate::portable::ExportDialog::new(
+                        &self.profiles.list,
+                        &self.paths.config_dir,
+                        &self.settings.settings,
+                    ));
+                }
+                Action::ImportSessions => {
+                    self.import_dialog = Some(crate::portable::ImportDialog::new());
+                }
                 Action::CopyKey(id) => {
                     if let Some(t) = self.tab_index(id).and_then(|i| self.tabs.get(i)) {
                         let p = &t.profile;

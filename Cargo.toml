@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/appcontainer", "crates/dragout", "crates/fido", "crates/ipc", "crates/platform", "crates/seatbelt", "crates/worker", "crates/zmodem"]
+members = ["crates/app", "crates/appcontainer", "crates/dragout", "crates/fido", "crates/ipc", "crates/platform", "crates/sealed", "crates/seatbelt", "crates/worker", "crates/zmodem"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -21,6 +21,7 @@ feroshell-seatbelt = { path = "crates/seatbelt" }
 feroshell-appcontainer = { path = "crates/appcontainer" }
 feroshell-dragout = { path = "crates/dragout" }
 feroshell-zmodem = { path = "crates/zmodem" }
+feroshell-sealed = { path = "crates/sealed" }
 tokio = { version = "1", default-features = false }
 
 [workspace.lints.rust]

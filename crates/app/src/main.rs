@@ -45,6 +45,7 @@ mod logging;
 mod newkey;
 mod palette;
 mod passwordcmd;
+mod portable;
 mod profiles;
 mod proxycmd;
 mod rail;
