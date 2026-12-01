@@ -331,6 +331,10 @@ enum Modal {
     ConfirmDelete(String),
     ConfirmKillPane(u64, PaneId),
     ConfirmKillWindow(u64, WindowId),
+    /// Session › tmux › Switch tmux session.
+    TmuxSessions(u64),
+    /// Session › tmux › Detach other clients.
+    ConfirmDetachOthers(u64),
     /// An OSC 8 link whose text does not say where it goes.
     ConfirmLink(crate::render::Link),
 }
@@ -554,6 +558,10 @@ enum Action {
     ImportSessions,
     /// Add a public key to this tab's server.
     CopyKey(u64),
+    /// Session › tmux › Attach tmux, in this tab's shell.
+    AttachTmux(u64),
+    /// Session › tmux › Switch tmux session: list them and pick.
+    TmuxSessions(u64),
     OpenWorkspacesFolder,
     /// Move the active tab this many places along the tab bar.
     MoveTabBy(isize),
@@ -3482,18 +3490,45 @@ impl App {
                     );
                     act(ui, "Check a log for changes…", None, true, Action::ShowLogs);
                 });
+                // A shell tab (not a recording, file transfer only, serial
+                // console or Telnet): attached to tmux or not.
                 let tmux_tab = self
                     .tabs
                     .get(self.active)
-                    .filter(|t| t.tmux.active)
-                    .map(|t| (t.id, t.tmux_focus()));
-                if let Some((tid, focus)) = tmux_tab {
+                    .filter(|t| {
+                        t.playback.is_none() && t.profile.kind == fero_core::config::Kind::Terminal
+                    })
+                    .map(|t| (t.id, t.tmux.active, t.tmux_focus()));
+                if let Some((tid, attached, focus)) = tmux_tab {
                     ui.menu_button("tmux", |ui| {
+                        act(ui, "Attach tmux", None, !attached, Action::AttachTmux(tid));
+                        act(
+                            ui,
+                            "Switch tmux session…",
+                            None,
+                            attached,
+                            Action::TmuxSessions(tid),
+                        );
+                        act(
+                            ui,
+                            "Detach tmux",
+                            None,
+                            attached,
+                            Action::Tmux(tid, TmuxCmd::Detach),
+                        );
+                        act(
+                            ui,
+                            "Detach other clients…",
+                            None,
+                            attached,
+                            Action::ShowModal(Modal::ConfirmDetachOthers(tid)),
+                        );
+                        ui.separator();
                         act(
                             ui,
                             "New window",
                             None,
-                            true,
+                            attached,
                             Action::Tmux(tid, TmuxCmd::NewWindow),
                         );
                         act(
@@ -3531,15 +3566,8 @@ impl App {
                             ui,
                             "Show control-mode panel",
                             None,
-                            true,
+                            attached,
                             Action::TmuxShow(tid, None),
-                        );
-                        act(
-                            ui,
-                            "Detach tmux",
-                            None,
-                            true,
-                            Action::Tmux(tid, TmuxCmd::Detach),
                         );
                     });
                 }
@@ -5028,6 +5056,93 @@ impl App {
                     None => false,
                 }
             }
+            Modal::ConfirmDetachOthers(tab) => {
+                let tab = *tab;
+                match dialogs::confirm(
+                    ctx,
+                    "detach-others",
+                    "Detach the other clients?",
+                    "Everyone else attached to this tmux session (another FeroShell, a \
+                     terminal) is detached; the session keeps running. tmux then sizes its \
+                     windows to this tab again.",
+                    "Detach others",
+                ) {
+                    Some(true) => {
+                        self.actions.push(Action::Tmux(tab, TmuxCmd::DetachOthers));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Modal::TmuxSessions(tab) => {
+                let tab = *tab;
+                let view = self
+                    .tab_index(tab)
+                    .and_then(|i| self.tabs[i].session.tmux());
+                match view {
+                    None => true,
+                    Some(view) => {
+                        let mut done = false;
+                        let mut open = true;
+                        egui::Window::new("Switch tmux session")
+                            .collapsible(false)
+                            .resizable(false)
+                            .open(&mut open)
+                            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                            .show(ctx, |ui| {
+                                match &view.sessions {
+                                    None => {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label("Asking tmux…");
+                                        });
+                                    }
+                                    Some(names) => {
+                                        egui::ScrollArea::vertical().max_height(320.0).show(
+                                            ui,
+                                            |ui| {
+                                                for n in names {
+                                                    let here = *n == view.session;
+                                                    let label = if here {
+                                                        format!("{n}  (this tab)")
+                                                    } else {
+                                                        n.clone()
+                                                    };
+                                                    let b = ui.add_enabled(
+                                                        !here,
+                                                        egui::Button::new(label)
+                                                            .min_size(egui::vec2(260.0, 0.0)),
+                                                    );
+                                                    if b.clicked() {
+                                                        self.actions.push(Action::Tmux(
+                                                            tab,
+                                                            TmuxCmd::SwitchSession(n.clone()),
+                                                        ));
+                                                        done = true;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    if ui.button("New session").clicked() {
+                                        self.actions.push(Action::Tmux(tab, TmuxCmd::NewSession));
+                                        done = true;
+                                    }
+                                    if ui.button("Cancel").clicked()
+                                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                    {
+                                        done = true;
+                                    }
+                                });
+                            });
+                        done || !open
+                    }
+                }
+            }
             Modal::ConfirmKillWindow(tab, window) => {
                 let (tab, window) = (*tab, *window);
                 match dialogs::confirm(
@@ -5399,6 +5514,20 @@ impl App {
                         if let Some(w) = window {
                             tab.session.tmux_command(TmuxCmd::SelectWindow(w));
                         }
+                    }
+                }
+                Action::AttachTmux(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        let t = &self.tabs[i];
+                        if let Err(why) = t.session.attach_tmux(&t.profile) {
+                            self.toast(why);
+                        }
+                    }
+                }
+                Action::TmuxSessions(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.tabs[i].session.tmux_command(TmuxCmd::ListSessions);
+                        self.modal = Some(Modal::TmuxSessions(id));
                     }
                 }
                 Action::Tmux(id, c) => {

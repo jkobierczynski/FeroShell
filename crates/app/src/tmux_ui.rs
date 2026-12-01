@@ -309,6 +309,7 @@ mod tests {
     fn view(active: Option<u32>, windows: &[(u32, &str)]) -> TmuxView {
         TmuxView {
             session: "s".into(),
+            sessions: None,
             windows: windows
                 .iter()
                 .map(|(id, layout)| TmuxWindow {
