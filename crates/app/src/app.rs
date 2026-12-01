@@ -37,10 +37,84 @@ use crate::view::TerminalView;
 use crate::view::{MenuItem, TermIo};
 use fero_core::tmux::{PaneId, Split, WindowId};
 
+/// What `main` read from the command line.
+pub struct Start {
+    /// A session name or `[user@]host[:port]` to connect to.
+    pub destination: Option<String>,
+    /// Open this workspace at start (`--workspace NAME`).
+    pub workspace: Option<String>,
+}
+
+impl Start {
+    /// Reads the sessions and settings through `persist` (the vault once
+    /// it is open).
+    #[must_use]
+    pub fn startup(self, persist: Arc<crate::vault::Persist>) -> Startup {
+        let paths = persist.paths().clone();
+        let settings = SettingsFile::load_persisted(persist.clone());
+        let profiles =
+            ProfileStore::load(Arc::new(crate::vault::PersistStorage::new(persist.clone())));
+        let default_user = feroshell_platform::user_name().unwrap_or_else(|| "user".into());
+        let home = feroshell_platform::home_dir().unwrap_or_default();
+        let ssh_config = SshConfig::load(paths.ssh_config.clone(), &home, &default_user);
+        let connect = self
+            .destination
+            .map(|d| resolve_destination(&d, &profiles.0, &ssh_config, &default_user));
+        Startup {
+            paths,
+            persist,
+            settings,
+            profiles,
+            ssh_config,
+            connect,
+            workspace: self.workspace,
+        }
+    }
+}
+
+/// The window: the lock screen until the master password is typed, then
+/// FeroShell.
+pub enum Root {
+    Locked(Box<crate::vault_ui::LockScreen>, Start),
+    Open(Box<App>),
+    /// Between the two, for one moment.
+    Opening,
+}
+
+impl eframe::App for Root {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Root::Locked(lock, _) = self
+            && let Some(persist) = lock.show(ui)
+        {
+            let Root::Locked(_, start) = std::mem::replace(self, Root::Opening) else {
+                unreachable!()
+            };
+            let startup = start.startup(persist);
+            let [w, h] = startup.settings.0.settings.window_size;
+            let ctx = ui.ctx().clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(w, h)));
+            *self = Root::Open(Box::new(App::new(&ctx, startup)));
+            ctx.request_repaint();
+            return;
+        }
+        if let Root::Open(app) = self {
+            app.ui(ui, frame);
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let Root::Open(app) = self {
+            app.on_exit(gl);
+        }
+    }
+}
+
 /// Everything the app needs from `main`.
 pub struct Startup {
     /// Where files live.
     pub paths: Paths,
+    /// Plain files or the master password vault.
+    pub persist: Arc<crate::vault::Persist>,
     /// Loaded settings (plus a warning to show, if any).
     pub settings: (SettingsFile, Option<String>),
     /// Loaded profiles (plus a warning).
@@ -474,6 +548,8 @@ enum Action {
     NewKeyFile,
     /// Write the sessions, themes and workspaces to an encrypted file.
     ExportSessions,
+    /// Settings › Master password…
+    MasterPassword,
     /// Read an encrypted export.
     ImportSessions,
     /// Add a public key to this tab's server.
@@ -617,6 +693,12 @@ pub struct App {
     connlog_page: crate::connlog_ui::Page,
     known_hosts_page: crate::known_hosts_ui::Page,
     keychain: Arc<dyn Secrets>,
+    /// The OS keychain itself (`keychain` goes to the vault when set).
+    os_keychain: Arc<dyn Secrets>,
+    /// Plain files or the master password vault.
+    persist: Arc<crate::vault::Persist>,
+    /// Settings › Master password…
+    vault_dialog: Option<crate::vault_ui::VaultDialog>,
     settings: SettingsFile,
     profiles: ProfileStore,
     /// The built-in themes and the theme files.
@@ -748,7 +830,110 @@ impl App {
     /// # Panics
     /// If the tokio runtime cannot be created.
     #[must_use]
-    pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
+    /// Where remembered key passphrases go, for messages.
+    fn keychain_name(&self) -> &'static str {
+        if self.persist.is_vault() {
+            "the master password vault"
+        } else {
+            Keychain::backend_name()
+        }
+    }
+
+    /// Settings › Master password…
+    fn open_vault_dialog(&mut self) {
+        let mut passphrases = Vec::new();
+        if !self.persist.is_vault() {
+            // What the vault is to hold must be written first.
+            if let Err(e) = self.settings.save_now() {
+                self.toast(e);
+                return;
+            }
+            let key_files: Vec<String> = self
+                .profiles
+                .list
+                .profiles
+                .iter()
+                .filter_map(|p| match &p.auth {
+                    fero_core::config::AuthPreference::KeyFile { path } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect();
+            // A keychain prompt here is acceptable: the user asked.
+            passphrases = crate::vault::known_passphrases(&key_files, &*self.os_keychain);
+        }
+        self.vault_dialog = Some(crate::vault_ui::VaultDialog::new(
+            self.persist.clone(),
+            passphrases,
+        ));
+    }
+
+    /// Acts on a finished master password change; says how it went.
+    fn vault_done(&mut self, done: crate::vault_ui::Done) -> Result<String, String> {
+        use crate::vault_ui::Done;
+        // The connection log moved: read it from where it is now.
+        self.connlog.reload();
+        match done {
+            Done::Set { taken, left } => {
+                let mut msg = format!(
+                    "The master password is set. FeroShell asks for it at each start. \
+                     Kept in {}.",
+                    self.persist.vault_path().display()
+                );
+                let mut kept = 0;
+                for id in &taken {
+                    if self.os_keychain.delete(id).is_err() {
+                        kept += 1;
+                    }
+                }
+                if kept > 0 {
+                    msg.push_str(&format!(
+                        "\n{} could not be removed from the keychain.",
+                        crate::portable::count(kept, "key passphrase", "key passphrases")
+                    ));
+                }
+                for l in left {
+                    msg.push('\n');
+                    msg.push_str(&l);
+                }
+                Ok(msg)
+            }
+            Done::Changed => Ok("The master password was changed.".into()),
+            Done::Removed(passphrases) => {
+                let mut failed = 0;
+                for (account, p) in &passphrases {
+                    let ok = crate::vault::secret_id(account)
+                        .is_some_and(|id| self.os_keychain.set(&id, p).is_ok());
+                    if !ok {
+                        failed += 1;
+                    }
+                }
+                let mut msg = String::from(
+                    "The master password was removed: the sessions, settings and connection \
+                     log are plain files again.",
+                );
+                if !passphrases.is_empty() {
+                    msg.push_str(&format!(
+                        " {} went back to {}.",
+                        crate::portable::count(
+                            passphrases.len() - failed,
+                            "remembered key passphrase",
+                            "remembered key passphrases"
+                        ),
+                        Keychain::backend_name()
+                    ));
+                }
+                if failed > 0 {
+                    msg.push_str(&format!(
+                        " {} could not be stored there and must be typed again.",
+                        crate::portable::count(failed, "passphrase", "passphrases")
+                    ));
+                }
+                Ok(msg)
+            }
+        }
+    }
+
+    pub fn new(egui_ctx: &egui::Context, startup: Startup) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("feroshell-ssh")
@@ -759,19 +944,26 @@ impl App {
         let (profiles, profiles_warning) = startup.profiles;
         let font_family = settings.settings.font_family().to_owned();
         let (keymap, key_problems) = Keymap::with_overrides(&settings.settings.key_bindings);
-        fonts::set_sizes(&cc.egui_ctx);
-        if let Err(e) = fonts::install(&cc.egui_ctx, &font_family) {
+        fonts::set_sizes(egui_ctx);
+        if let Err(e) = fonts::install(egui_ctx, &font_family) {
             eprintln!("{e}");
         }
         let themes = crate::theme::Library::load(&startup.paths.config_dir.join("themes"));
+        let os_keychain: Arc<dyn Secrets> = Arc::new(Keychain::new());
         let mut app = Self {
             runtime,
             zmodem: Arc::new(std::sync::atomic::AtomicBool::new(settings.settings.zmodem)),
-            connlog: crate::connlog::Store::open(startup.paths.connection_log.clone()),
+            connlog: crate::connlog::Store::persisted(startup.persist.clone()),
             connlog_page: crate::connlog_ui::Page::default(),
             known_hosts_page: crate::known_hosts_ui::Page::default(),
             paths: startup.paths,
-            keychain: Arc::new(Keychain::new()),
+            keychain: Arc::new(crate::vault::PersistSecrets::new(
+                startup.persist.clone(),
+                os_keychain.clone(),
+            )),
+            os_keychain,
+            persist: startup.persist,
+            vault_dialog: None,
             side_pane_open: settings.settings.side_pane_open,
             themes,
             theme_preview: None,
@@ -2941,6 +3133,7 @@ impl App {
                     true,
                     Action::KeyBindings,
                 );
+                act(ui, "Master password…", None, true, Action::MasterPassword);
                 act(
                     ui,
                     "All settings…",
@@ -4363,7 +4556,7 @@ impl App {
         }
         self.retries(ctx);
         self.connlog_track(None);
-        let keychain_name = Keychain::backend_name();
+        let keychain_name = self.keychain_name();
         let mut toasts = Vec::new();
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let (desktop, bell_desktop) = (
@@ -4562,6 +4755,18 @@ impl App {
             && matches!(d.show(ctx), crate::portable::Outcome::Close)
         {
             self.export_dialog = None;
+        }
+        if let Some(d) = &mut self.vault_dialog {
+            match d.show(ctx) {
+                crate::vault_ui::Outcome::Open => {}
+                crate::vault_ui::Outcome::Close => self.vault_dialog = None,
+                crate::vault_ui::Outcome::Finished(done) => {
+                    let r = self.vault_done(done);
+                    if let Some(d) = &mut self.vault_dialog {
+                        d.report(r);
+                    }
+                }
+            }
         }
         if let Some(d) = &mut self.import_dialog {
             match d.show(ctx, &self.profiles.list, &self.paths.config_dir) {
@@ -5239,6 +5444,7 @@ impl App {
                 Action::ImportSessions => {
                     self.import_dialog = Some(crate::portable::ImportDialog::new());
                 }
+                Action::MasterPassword => self.open_vault_dialog(),
                 Action::CopyKey(id) => {
                     if let Some(t) = self.tab_index(id).and_then(|i| self.tabs.get(i)) {
                         let p = &t.profile;
@@ -5818,7 +6024,7 @@ impl eframe::App for App {
                 config_dir: &paths.config_dir,
                 known_hosts: &paths.known_hosts,
                 ssh_config: &paths.ssh_config,
-                keychain: Keychain::backend_name(),
+                keychain: self.keychain_name(),
                 log_dir: &paths.log_dir,
                 log_folder: &log_folder,
                 custom_themes: &custom_themes,

@@ -67,12 +67,12 @@ mod theme;
 mod tmux_ui;
 mod toolpane;
 mod ui_colours;
+mod vault;
+mod vault_ui;
 mod view;
 mod workspace;
 mod x11;
 mod zmodem;
-
-use std::sync::Arc;
 
 use eframe::egui;
 
@@ -132,14 +132,17 @@ fn main() -> eframe::Result {
         eprintln!("FeroShell: cannot find the home directory");
         std::process::exit(1);
     };
-    let settings = settings::SettingsFile::load(Some(paths.settings()));
-    let profiles = profiles::ProfileStore::load(Arc::new(paths.storage()));
-    let default_user = feroshell_platform::user_name().unwrap_or_else(|| "user".into());
-    let home = feroshell_platform::home_dir().unwrap_or_default();
-    let ssh_config = ssh_hosts::SshConfig::load(paths.ssh_config.clone(), &home, &default_user);
-    let connect =
-        destination.map(|d| app::resolve_destination(&d, &profiles.0, &ssh_config, &default_user));
-    let [w, h] = settings.0.settings.window_size;
+    // With a master password nothing is read before it is typed; the
+    // window opens at the default size then.
+    let locked = vault::exists(&paths);
+    let [w, h] = if locked {
+        settings::Settings::default().window_size
+    } else {
+        settings::SettingsFile::load(Some(paths.settings()))
+            .0
+            .settings
+            .window_size
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -154,17 +157,21 @@ fn main() -> eframe::Result {
             }),
         ..Default::default()
     };
-    let startup = app::Startup {
-        paths,
-        settings,
-        profiles,
-        ssh_config,
-        connect,
+    let start = app::Start {
+        destination,
         workspace,
     };
     eframe::run_native(
         "FeroShell",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, startup)) as Box<dyn eframe::App>)),
+        Box::new(move |cc| {
+            let root = if locked {
+                app::Root::Locked(Box::new(vault_ui::LockScreen::new(paths)), start)
+            } else {
+                let startup = start.startup(vault::Persist::plain(paths));
+                app::Root::Open(Box::new(app::App::new(&cc.egui_ctx, startup)))
+            };
+            Ok(Box::new(root) as Box<dyn eframe::App>)
+        }),
     )
 }

@@ -325,6 +325,8 @@ fn recent_ok(destination: &str) -> bool {
 #[derive(Debug)]
 pub struct SettingsFile {
     path: Option<PathBuf>,
+    /// Plain file or master password vault; `path` is unused when set.
+    persist: Option<std::sync::Arc<crate::vault::Persist>>,
     /// The settings.
     pub settings: Settings,
     saved: Settings,
@@ -361,11 +363,60 @@ impl SettingsFile {
         (
             Self {
                 path,
+                persist: None,
                 saved: settings.clone(),
                 settings,
             },
             warning,
         )
+    }
+
+    /// Load through `persist`: the plain file, or the vault's copy.
+    #[must_use]
+    pub fn load_persisted(
+        persist: std::sync::Arc<crate::vault::Persist>,
+    ) -> (Self, Option<String>) {
+        let mut warning = None;
+        let settings = match persist.read_settings() {
+            Ok(Some(t)) => match toml::from_str::<Settings>(&t) {
+                Ok(s) => s.sanitized(),
+                Err(e) => {
+                    warning = Some(match persist.put_aside_bad_settings() {
+                        Some(p) => format!(
+                            "The settings could not be read ({e}); using defaults. The old \
+                             file was kept as {}.",
+                            p.display()
+                        ),
+                        None => format!("The settings could not be read ({e}); using defaults."),
+                    });
+                    Settings::default()
+                }
+            },
+            Ok(None) => Settings::default(),
+            Err(e) => {
+                warning = Some(format!("cannot read settings: {e}"));
+                Settings::default()
+            }
+        };
+        (
+            Self {
+                path: None,
+                persist: Some(persist),
+                saved: settings.clone(),
+                settings,
+            },
+            warning,
+        )
+    }
+
+    /// Write the settings now, changed or not (before the vault takes
+    /// them, say).
+    ///
+    /// # Errors
+    /// A message if writing failed.
+    pub fn save_now(&mut self) -> Result<(), String> {
+        self.saved = self.settings.clone();
+        self.write()
     }
 
     /// Write the file if the settings changed since the last save.
@@ -377,11 +428,20 @@ impl SettingsFile {
             return Ok(());
         }
         self.saved = self.settings.clone();
+        self.write()
+    }
+
+    fn write(&mut self) -> Result<(), String> {
+        let text = toml::to_string_pretty(&self.settings).map_err(|e| e.to_string())?;
+        let text = format!("# FeroShell settings. Missing keys use their defaults.\n\n{text}");
+        if let Some(p) = &self.persist {
+            return p
+                .write_settings(&text)
+                .map_err(|e| format!("cannot save the settings: {e}"));
+        }
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let text = toml::to_string_pretty(&self.settings).map_err(|e| e.to_string())?;
-        let text = format!("# FeroShell settings. Missing keys use their defaults.\n\n{text}");
         feroshell_platform::write_file_atomic(path, text.as_bytes())
             .map_err(|e| format!("cannot save {}: {e}", path.display()))
     }

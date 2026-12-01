@@ -403,7 +403,7 @@ fn summary(plan: &Plan) -> String {
 
 /// Writes `data` to `path` through a temporary file beside it, readable
 /// by this user only, replacing what is there.
-fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let name = path
         .file_name()
@@ -457,7 +457,7 @@ fn warn(ui: &egui::Ui) -> egui::Color32 {
     crate::ui_colours::on(ui, crate::dialogs::WARN)
 }
 
-fn count(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
