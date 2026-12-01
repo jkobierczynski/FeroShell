@@ -28,11 +28,12 @@ pub enum RailItem {
 
 /// The tools, top to bottom; the command palette sits at the bottom, above
 /// the pin (FeroSSH's order). Settings is a menu, as in FeroSSH.
-const TOP: [Page; 6] = [
+const TOP: [Page; 7] = [
     Page::Sessions,
     Page::Live,
     Page::Files,
     Page::Forwards,
+    Page::KnownHosts,
     Page::ConnectionLog,
     Page::Logs,
 ];
@@ -49,6 +50,7 @@ impl RailItem {
             RailItem::Tool(Page::Settings) => "Settings",
             RailItem::Tool(Page::Palette) => "Command palette",
             RailItem::Tool(Page::ConnectionLog) => "Connection log",
+            RailItem::Tool(Page::KnownHosts) => "Known hosts",
             RailItem::Tool(Page::Logs) => "Logs and recordings",
             RailItem::Pin if pinned => "Tools stay open (click: a click in a terminal closes them)",
             RailItem::Pin => "Tools close after use (click: keep them open)",
@@ -223,6 +225,26 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
                 Color32::from_rgb(0xe0, 0x50, 0x50),
             );
         }
+        // A fingerprint (FeroSSH's icon for known hosts): nested arcs.
+        RailItem::Tool(Page::KnownHosts) => {
+            let c = at(0.5, 0.62);
+            for (i, radius) in [0.12_f32, 0.27, 0.42].into_iter().enumerate() {
+                let rad = radius * w;
+                // The inner arcs open further at the bottom.
+                #[allow(clippy::cast_precision_loss)]
+                let gap = 0.9 - i as f32 * 0.25;
+                let pts: Vec<Pos2> = (0..=16)
+                    .map(|k| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let t = std::f32::consts::PI * (0.5 + gap / 2.0)
+                            + (2.0 * std::f32::consts::PI - std::f32::consts::PI * gap) * k as f32
+                                / 16.0;
+                        c + egui::vec2(t.cos(), t.sin()) * rad
+                    })
+                    .collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+        }
         // A bulleted list (FeroSSH's icon for the connection log).
         RailItem::Tool(Page::ConnectionLog) => {
             for y in [0.15, 0.5, 0.85] {
@@ -281,6 +303,7 @@ mod tests {
                 RailItem::Tool(Page::Live),
                 RailItem::Tool(Page::Files),
                 RailItem::Tool(Page::Forwards),
+                RailItem::Tool(Page::KnownHosts),
                 RailItem::Tool(Page::ConnectionLog),
                 RailItem::Tool(Page::Logs),
                 RailItem::Pin,
@@ -288,8 +311,8 @@ mod tests {
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
-        assert_eq!(l[6].1.max.y, 596.0, "the pin is lowest");
-        assert!(l[7].1.max.y < l[6].1.min.y);
+        assert_eq!(l[7].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[8].1.max.y < l[7].1.min.y);
     }
 
     #[test]

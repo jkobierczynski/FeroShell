@@ -611,6 +611,7 @@ pub struct App {
     /// The connection log (Connection log tool).
     connlog: crate::connlog::Store,
     connlog_page: crate::connlog_ui::Page,
+    known_hosts_page: crate::known_hosts_ui::Page,
     keychain: Arc<dyn Secrets>,
     settings: SettingsFile,
     profiles: ProfileStore,
@@ -762,6 +763,7 @@ impl App {
             zmodem: Arc::new(std::sync::atomic::AtomicBool::new(settings.settings.zmodem)),
             connlog: crate::connlog::Store::open(startup.paths.connection_log.clone()),
             connlog_page: crate::connlog_ui::Page::default(),
+            known_hosts_page: crate::known_hosts_ui::Page::default(),
             paths: startup.paths,
             keychain: Arc::new(Keychain::new()),
             side_pane_open: settings.settings.side_pane_open,
@@ -2561,6 +2563,7 @@ impl App {
                 Action::ShowForwards
             }
             Command::ShowSettings => Action::ShowPage(Page::Settings),
+            Command::ShowKnownHosts => Action::ShowPage(Page::KnownHosts),
             Command::ZoomIn => Action::Zoom(1.0),
             Command::ZoomOut => Action::Zoom(-1.0),
             Command::ZoomReset => Action::ZoomReset,
@@ -2933,6 +2936,13 @@ impl App {
                     k(Command::ShowForwards),
                     has_tab,
                     Action::ShowForwards,
+                );
+                act(
+                    ui,
+                    "Known hosts",
+                    k(Command::ShowKnownHosts),
+                    true,
+                    Action::ShowPage(Page::KnownHosts),
                 );
                 act(
                     ui,
@@ -5679,6 +5689,7 @@ impl eframe::App for App {
                 (Page::Live, Command::Sessions),
                 (Page::Files, Command::ShowFiles),
                 (Page::Forwards, Command::ShowForwards),
+                (Page::KnownHosts, Command::ShowKnownHosts),
                 (Page::Palette, Command::Palette),
             ]
             .into_iter()
@@ -5762,7 +5773,13 @@ impl eframe::App for App {
             // pane of its own, most of the window wide, so the other tools
             // keep their width.
             let wide = self.side_pane.page == Page::ConnectionLog;
-            let (panel_id, width) = if wide {
+            let (panel_id, width) = if self.side_pane.page == Page::KnownHosts {
+                // A wide list too (FeroSSH's columns).
+                (
+                    "side-known-hosts",
+                    crate::known_hosts_ui::width().min(ui.available_width() * 0.8),
+                )
+            } else if wide {
                 let table: f32 = crate::connlog::Column::ALL.iter().map(|c| c.width()).sum();
                 (
                     "side-connlog",
@@ -5867,6 +5884,12 @@ impl eframe::App for App {
                     }
                     if self.side_pane.page == Page::ConnectionLog {
                         connlog_pick = self.connlog_page.show(ui, &self.connlog);
+                    }
+                    if self.side_pane.page == Page::KnownHosts
+                        && let Some(crate::known_hosts_ui::Pick::Copy(text)) =
+                            self.known_hosts_page.show(ui, &paths.known_hosts)
+                    {
+                        ui.ctx().copy_text(text);
                     }
                     if self.side_pane.page == Page::Forwards {
                         let tab = self.tabs.get(self.active);
