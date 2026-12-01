@@ -38,6 +38,7 @@ mod input;
 mod keyfile;
 mod keygen;
 mod keys;
+mod known_hosts_ui;
 mod links;
 mod localfs;
 mod logging;
