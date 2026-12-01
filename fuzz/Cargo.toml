@@ -23,6 +23,7 @@ libfuzzer-sys = "0.4"
 feroshell-ipc = { path = "../crates/ipc" }
 feroshell-fido = { path = "../crates/fido" }
 feroshell-zmodem = { path = "../crates/zmodem" }
+feroshell-sealed = { path = "../crates/sealed" }
 
 [[bin]]
 name = "ipc_decode"
@@ -64,6 +65,13 @@ bench = false
 [[bin]]
 name = "zmodem_feed"
 path = "fuzz_targets/zmodem_feed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_open"
+path = "fuzz_targets/sealed_open.rs"
 test = false
 doc = false
 bench = false

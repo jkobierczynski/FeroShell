@@ -1,0 +1,20 @@
+[package]
+name = "feroshell-sealed"
+description = "FeroShell's encrypted file: Argon2id and ChaCha20-Poly1305 (from FeroSSH)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+base64ct = { version = "1", features = ["alloc"] }
+getrandom = "0.4"
+# The same ring russh uses (Jurgen: ring, never aws-lc-rs).
+ring = "0.17"
+zeroize = "1"
+
+[lints]
+workspace = true
