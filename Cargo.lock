@@ -1592,6 +1592,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "feroshell-script"
+version = "0.1.0"
+dependencies = [
+ "fero-core",
+ "zeroize",
+]
+
+[[package]]
 name = "feroshell-sealed"
 version = "0.1.0"
 dependencies = [

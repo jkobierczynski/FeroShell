@@ -1,0 +1,16 @@
+[package]
+name = "feroshell-script"
+description = "Scripts and login scripts without the I/O: steps, arguments, files and the scripts folder (from FeroSSH)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+fero-core.workspace = true
+zeroize = "1"
+
+[lints]
+workspace = true
