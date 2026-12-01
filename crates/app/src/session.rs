@@ -33,6 +33,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+
+use crate::zmodem::{Out as ZmOut, Step as ZmStep, Zmodem};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -90,6 +92,9 @@ pub struct SessionConfig {
     pub proxy_approvals: PathBuf,
     /// The escape character typed keys are read for (`None`: off).
     pub escape: Option<u8>,
+    /// ZMODEM is offered ([`crate::zmodem`]); shared with the settings, so
+    /// turning it on or off takes effect in open tabs.
+    pub zmodem: Arc<AtomicBool>,
     /// The terminal's log (shared with the sessions before and after a
     /// reconnect, so one log covers them all).
     pub log: SessionLog,
@@ -354,6 +359,9 @@ pub enum Prompt {
         /// The proxy refused the previous one.
         retry: bool,
     },
+    /// The server started a ZMODEM transfer (`sz` or `rz`); its output
+    /// waits until this is answered.
+    Zmodem(crate::zmodem::Ask),
 }
 
 /// The user's answer to a [`Prompt`].
@@ -374,6 +382,10 @@ pub enum Answer {
     Allow(bool),
     /// About a forwarded agent's signature.
     Sign(crate::agent_fwd::Decision),
+    /// Receive the server's files into this folder.
+    ZmodemReceive(PathBuf),
+    /// Send these files to the server's `rz`.
+    ZmodemSend(Vec<PathBuf>),
     /// Dialog cancelled.
     Cancel,
 }
@@ -1545,46 +1557,37 @@ async fn run(
     let mut by_user = false;
     // Ended with the escape `~.`.
     let mut escaped = false;
+    let mut zm = Zmodem::new();
+    // The open ZMODEM question: (prompt id, answer).
+    let mut zm_prompt: Option<(u64, oneshot::Receiver<Answer>)> = None;
     loop {
+        let mut step: Option<ZmStep> = None;
+        let zm_wait = zm.patience();
+        let zm_more = zm.wants_more();
         tokio::select! {
+            () = std::future::ready(()), if zm_more => step = Some(zm.more()),
+            () = tokio::time::sleep(zm_wait.unwrap_or_default()), if zm_wait.is_some() => {
+                step = Some(zm.timeout());
+            }
+            a = async { (&mut zm_prompt.as_mut().expect("guarded").1).await }, if zm_prompt.is_some() => {
+                zm_prompt = None;
+                step = Some(match a {
+                    Ok(Answer::ZmodemReceive(dir)) => zm.receive(dir),
+                    Ok(Answer::ZmodemSend(paths)) => zm.send(&paths),
+                    _ => zm.decline("Declined."),
+                });
+            }
             ev = reader.next_event() => match ev {
-                Some(ChannelEvent::Data(d) | ChannelEvent::ExtendedData { data: d, .. }) => {
-                    for seg in demux.feed(&d) {
-                        match seg {
-                            Segment::Terminal(bytes) => {
-                                let responses = feed_terminal(terminal, shared, &bytes, None);
-                                if !responses.is_empty() && ctl.is_none() {
-                                    writer.write(&responses).await.map_err(|e| broken(&session, e))?;
-                                }
-                            }
-                            Segment::ControlStart => {
-                                if let Some(log) = lock(&shared.log).log.as_mut() {
-                                    log.note("tmux control mode: tmux windows are not logged");
-                                }
-                                ctl = Some(start_control(terminal, shared, cfg));
-                            }
-                            Segment::Control(item) => {
-                                if let Some(c) = &mut ctl {
-                                    for e in c.handle(item) {
-                                        tmux_event(c, shared, cfg, e);
-                                    }
-                                }
-                            }
-                            Segment::ControlEnd => {
-                                ctl = None;
-                                detached = true;
-                                end_control(terminal, shared);
-                            }
-                        }
-                    }
-                    if let Some(c) = &mut ctl {
-                        let out = c.take_output();
-                        if !out.is_empty() {
-                            writer.write(&out).await.map_err(|e| broken(&session, e))?;
-                        }
-                    }
-                    (shared.wake)();
+                Some(ChannelEvent::Data(d)) => {
+                    // ZMODEM watches the shell's output (not tmux control
+                    // mode's), and finishes a transfer turned off part way.
+                    step = Some(if ctl.is_none() && (cfg.zmodem.load(Ordering::Relaxed) || !zm.idle()) {
+                        zm.on_server(&d)
+                    } else {
+                        ZmStep::output(d.to_vec())
+                    });
                 }
+                Some(ChannelEvent::ExtendedData { data, .. }) => step = Some(ZmStep::output(data.to_vec())),
                 Some(ChannelEvent::ExitStatus(s)) => exit = Some(s),
                 Some(_) => {}
                 None => break,
@@ -1592,7 +1595,11 @@ async fn run(
             c = cmd.recv() => match c {
                 Some(Cmd::Input(b)) => {
                     if ctl.is_none() {
-                        writer.write(&b).await.map_err(|e| broken(&session, e))?;
+                        // During a transfer typing goes to it (Ctrl+C cancels).
+                        match zm.on_input(&b) {
+                            Some(st) => step = Some(st),
+                            None => writer.write(&b).await.map_err(|e| broken(&session, e))?,
+                        }
                     }
                 }
                 Some(Cmd::Keys(pane, b)) => {
@@ -1649,6 +1656,67 @@ async fn run(
                 }
             },
         }
+        let Some(mut st) = step else { continue };
+        for out in std::mem::take(&mut st.out) {
+            let b = match out {
+                // FeroShell's own line about a transfer: shown, not logged.
+                ZmOut::Note(n) => {
+                    lock(terminal).advance(n.as_bytes());
+                    continue;
+                }
+                ZmOut::Output(b) => b,
+            };
+            for seg in demux.feed(&b) {
+                match seg {
+                    Segment::Terminal(bytes) => {
+                        let responses = feed_terminal(terminal, shared, &bytes, None);
+                        if !responses.is_empty() && ctl.is_none() {
+                            writer
+                                .write(&responses)
+                                .await
+                                .map_err(|e| broken(&session, e))?;
+                        }
+                    }
+                    Segment::ControlStart => {
+                        if let Some(log) = lock(&shared.log).log.as_mut() {
+                            log.note("tmux control mode: tmux windows are not logged");
+                        }
+                        ctl = Some(start_control(terminal, shared, cfg));
+                    }
+                    Segment::Control(item) => {
+                        if let Some(c) = &mut ctl {
+                            for e in c.handle(item) {
+                                tmux_event(c, shared, cfg, e);
+                            }
+                        }
+                    }
+                    Segment::ControlEnd => {
+                        ctl = None;
+                        detached = true;
+                        end_control(terminal, shared);
+                    }
+                }
+            }
+            if let Some(c) = &mut ctl {
+                let out = c.take_output();
+                if !out.is_empty() {
+                    writer.write(&out).await.map_err(|e| broken(&session, e))?;
+                }
+            }
+        }
+        if !st.server.is_empty() {
+            writer
+                .write(&st.server)
+                .await
+                .map_err(|e| broken(&session, e))?;
+        }
+        if let Some(ask) = st.ask {
+            zm_prompt = Some(shared.show(Prompt::Zmodem(ask)));
+        }
+        (shared.wake)();
+    }
+    if let Some((id, _)) = zm_prompt {
+        shared.withdraw(id);
     }
     drop(forwarder);
     // The channel ended without an exit status and not because the tab

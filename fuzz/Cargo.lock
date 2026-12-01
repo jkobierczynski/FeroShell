@@ -355,6 +355,7 @@ version = "0.0.0"
 dependencies = [
  "feroshell-fido",
  "feroshell-ipc",
+ "feroshell-zmodem",
  "libfuzzer-sys",
 ]
 
@@ -365,6 +366,10 @@ dependencies = [
  "tokio",
  "zeroize",
 ]
+
+[[package]]
+name = "feroshell-zmodem"
+version = "0.1.0"
 
 [[package]]
 name = "ff"
