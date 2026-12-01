@@ -1,0 +1,14 @@
+[package]
+name = "feroshell-telnet"
+description = "FeroShell: the Telnet protocol (option negotiation), without the socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

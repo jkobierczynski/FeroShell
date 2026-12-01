@@ -664,6 +664,10 @@ pub struct Editor {
     proxy: String,
     /// Port forward being added.
     add_forward: AddForward,
+    /// A serial profile's speed as typed.
+    speed: String,
+    /// The serial ports found, listed when the port menu first opens.
+    ports: Option<Vec<String>>,
 }
 
 /// What the editor wants done.
@@ -697,6 +701,7 @@ impl Editor {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
             port: profile.port.to_string(),
+            speed: profile.serial.speed.to_string(),
             keepalive: profile.keepalive_secs.to_string(),
             auth_kind: auth_index(&profile.auth),
             key_path,
@@ -706,11 +711,31 @@ impl Editor {
             jump_pick: None,
             jump_destination: String::new(),
             add_forward: AddForward::default(),
+            ports: None,
         }
     }
 
     fn collect(&mut self) -> Result<Profile, String> {
         let mut p = self.profile.clone();
+        if p.kind == fero_core::config::Kind::Serial {
+            p.serial.speed = self
+                .speed
+                .trim()
+                .parse()
+                .ok()
+                .filter(|s| (50..=fero_core::serial::MAX_SPEED).contains(s))
+                .ok_or_else(|| {
+                    "the speed must be a number of bits per second, such as 9600 or 115200"
+                        .to_owned()
+                })?;
+            p.host = p.host.trim().to_owned();
+            p.group = p.group.trim().to_owned();
+            if p.name.trim().is_empty() {
+                p.name = p.host.clone();
+            }
+            p.validate().map_err(|e| e.to_string())?;
+            return Ok(p);
+        }
         p.port = self
             .port
             .trim()
@@ -735,7 +760,11 @@ impl Editor {
             })?),
         };
         if p.name.trim().is_empty() {
-            p.name = p.destination();
+            p.name = if p.kind == fero_core::config::Kind::Telnet {
+                p.host.clone()
+            } else {
+                p.destination()
+            };
         }
         p.validate().map_err(|e| e.to_string())?;
         Ok(p)
@@ -901,8 +930,19 @@ impl Editor {
                             egui::ComboBox::from_id_salt("profile-kind")
                                 .selected_text(kind_label(self.profile.kind))
                                 .show_ui(ui, |ui| {
-                                    for k in [Kind::Terminal, Kind::Sftp] {
+                                    let before = self.profile.kind;
+                                    for k in [Kind::Terminal, Kind::Sftp, Kind::Serial, Kind::Telnet] {
                                         ui.selectable_value(&mut self.profile.kind, k, kind_label(k));
+                                    }
+                                    // The usual port follows the type.
+                                    match (before, self.profile.kind) {
+                                        (b, Kind::Telnet) if b != Kind::Telnet && self.port.trim() == "22" => {
+                                            self.port = feroshell_telnet::DEFAULT_PORT.to_string();
+                                        }
+                                        (Kind::Telnet, k) if k.is_ssh() && self.port.trim() == "23" => {
+                                            self.port = "22".into();
+                                        }
+                                        _ => {}
                                     }
                                 })
                                 .response
@@ -910,16 +950,25 @@ impl Editor {
                                     "SFTP file transfer only: logs in without asking for a shell, \
                                      for accounts that can only move files (ForceCommand \
                                      internal-sftp, chrooted upload users). File transfer opens \
-                                     on the host.",
+                                     on the host. Serial console: a terminal on a COM port or \
+                                     /dev/tty device of this computer. Telnet: for old network \
+                                     gear and console servers; not encrypted.",
                                 );
                         }
                         ui.end_row();
+                        if self.profile.kind == fero_core::config::Kind::Serial {
+                            self.serial_rows(ui);
+                            return;
+                        }
                         ui.label("Host");
                         ui.add(wide(&mut self.profile.host, "server.example.org"));
                         ui.end_row();
                         ui.label("Port");
                         ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
                         ui.end_row();
+                        if self.profile.kind == fero_core::config::Kind::Telnet {
+                            return;
+                        }
                         ui.label("User");
                         ui.add(wide(&mut self.profile.user, ""));
                         ui.end_row();
@@ -929,6 +978,10 @@ impl Editor {
                             password_command_editor(ui, &mut self.profile.password_command);
                         }
                     });
+                if !self.profile.kind.is_ssh() {
+                    self.direct_options(ui);
+                    return;
+                }
                 ui.weak("If this method fails and the server offers them, FeroShell asks for a one-time code or password next.");
                 ui.collapsing("Advanced", |ui| {
                     ui.horizontal(|ui| {
@@ -1178,7 +1231,105 @@ impl QuickConnect {
 fn kind_label(kind: fero_core::config::Kind) -> &'static str {
     match kind {
         fero_core::config::Kind::Sftp => "SFTP file transfer only",
+        fero_core::config::Kind::Serial => "Serial console",
+        fero_core::config::Kind::Telnet => "Telnet (not encrypted)",
         _ => "SSH terminal",
+    }
+}
+
+impl Editor {
+    /// A serial profile's rows: the port and the line.
+    fn serial_rows(&mut self, ui: &mut egui::Ui) {
+        use fero_core::serial::{FRAMINGS, Flow, SPEEDS};
+        ui.label("Serial port");
+        ui.horizontal(|ui| {
+            let hint = if cfg!(windows) {
+                "COM3"
+            } else {
+                "/dev/ttyUSB0"
+            };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.profile.host)
+                    .hint_text(hint)
+                    .desired_width(220.0),
+            );
+            let menu = egui::ComboBox::from_id_salt("serial-ports")
+                .selected_text("found…")
+                .show_ui(ui, |ui| {
+                    let ports = self.ports.get_or_insert_with(feroshell_serial::list);
+                    if ports.is_empty() {
+                        ui.weak("no serial ports found");
+                    }
+                    for p in ports.clone() {
+                        if ui.selectable_label(self.profile.host == p, &p).clicked() {
+                            self.profile.host = p;
+                        }
+                    }
+                });
+            if menu.response.clicked() {
+                // Plugged in since the last look.
+                self.ports = None;
+            }
+        });
+        ui.end_row();
+        ui.label("Speed (bit/s)");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.speed).desired_width(80.0));
+            egui::ComboBox::from_id_salt("serial-speed")
+                .selected_text("common…")
+                .show_ui(ui, |ui| {
+                    for s in SPEEDS {
+                        let s = s.to_string();
+                        if ui.selectable_label(self.speed.trim() == s, &s).clicked() {
+                            self.speed = s;
+                        }
+                    }
+                });
+        });
+        ui.end_row();
+        ui.label("Data, parity, stop");
+        let framing = self.profile.serial.framing();
+        egui::ComboBox::from_id_salt("serial-framing")
+            .selected_text(&framing)
+            .show_ui(ui, |ui| {
+                for f in FRAMINGS {
+                    if ui.selectable_label(framing == f, f).clicked() {
+                        self.profile.serial.set_framing(f);
+                    }
+                }
+            });
+        ui.end_row();
+        ui.label("Flow control");
+        egui::ComboBox::from_id_salt("serial-flow")
+            .selected_text(self.profile.serial.flow.label())
+            .show_ui(ui, |ui| {
+                for f in Flow::ALL {
+                    ui.selectable_value(&mut self.profile.serial.flow, f, f.label());
+                }
+            });
+        ui.end_row();
+    }
+
+    /// The options of a serial console or Telnet.
+    fn direct_options(&mut self, ui: &mut egui::Ui) {
+        if self.profile.kind == fero_core::config::Kind::Telnet {
+            ui.colored_label(
+                crate::ui_colours::on(ui, WARN),
+                "Telnet is not encrypted: what you type, passwords too, can be read on the \
+                 network. Use SSH where the device has it.",
+            );
+            ui.checkbox(
+                &mut self.profile.auto_reconnect,
+                "Reconnect automatically when the connection drops",
+            );
+        } else {
+            ui.weak(
+                "Most switches, routers and boards use 9600 or 115200, 8N1, no flow control. \
+                 ~B sends a break (on Telnet too).",
+            );
+        }
+        ui.checkbox(&mut self.profile.log_session, "Log this session")
+            .on_hover_text("Write the terminal's output to a file from the moment it connects (Settings › Logging says where and how)");
     }
 }
 

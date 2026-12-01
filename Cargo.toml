@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/appcontainer", "crates/dragout", "crates/fido", "crates/ipc", "crates/platform", "crates/sealed", "crates/script", "crates/seatbelt", "crates/worker", "crates/zmodem"]
+members = ["crates/app", "crates/appcontainer", "crates/dragout", "crates/fido", "crates/ipc", "crates/platform", "crates/sealed", "crates/script", "crates/seatbelt", "crates/serial", "crates/telnet", "crates/worker", "crates/zmodem"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -11,8 +11,9 @@ authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
-# Pinned to a reviewed fero-core commit (main).
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "2ea9e6f45ff1d459cb1b5279710f58ff1ff350cc" }
+# Pinned to a fero-core commit: hermes/transports (serial and Telnet
+# profiles), awaiting review; back to main once merged.
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "e58eb19df1181175b72ecdc763c1d8da355f1aec" }
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
 feroshell-fido = { path = "crates/fido" }
@@ -21,6 +22,8 @@ feroshell-seatbelt = { path = "crates/seatbelt" }
 feroshell-appcontainer = { path = "crates/appcontainer" }
 feroshell-dragout = { path = "crates/dragout" }
 feroshell-zmodem = { path = "crates/zmodem" }
+feroshell-telnet = { path = "crates/telnet" }
+feroshell-serial = { path = "crates/serial" }
 feroshell-sealed = { path = "crates/sealed" }
 tokio = { version = "1", default-features = false }
 
