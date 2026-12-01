@@ -471,6 +471,12 @@ async fn run_transfer(
     base.store(offset, Ordering::Relaxed);
     done.store(offset, Ordering::Relaxed);
     let resumed = offset > 0;
+    let read_back = ReadBack {
+        sftp: sftp.clone(),
+        base: base.clone(),
+        done: done.clone(),
+        cancel: cancel.clone(),
+    };
     let wake = ctx.clone();
     let mut last_wake = Instant::now();
     let mut progress = move |n: u64| {
@@ -501,7 +507,9 @@ async fn run_transfer(
                 .await
                 .map_err(|e| e.to_string())?;
             drop(file);
-            let note = match compare(&check, resumed, &remote, &part, &state, &wake).await {
+            let note = match compare(&check, resumed, &remote, &part, &state, &wake, &read_back)
+                .await
+            {
                 Compared::Same(note) => note,
                 Compared::Differ => {
                     let _ = tokio::fs::remove_file(&part).await;
@@ -543,7 +551,7 @@ async fn run_transfer(
                 .await
                 .map_err(|e| e.to_string())?;
             drop(file);
-            match compare(&check, resumed, &remote, &local, &state, &wake).await {
+            match compare(&check, resumed, &remote, &local, &state, &wake, &read_back).await {
                 Compared::Same(note) => Ok(note),
                 Compared::Differ => Err("the SHA-256 sums differ: upload it again".into()),
                 Compared::Unknown(why) => {
@@ -596,6 +604,15 @@ enum Compared {
 
 /// Compare the SHA-256 of `remote` and `local` when asked to or when the
 /// transfer was resumed.
+/// What reading a server's file back to hash it needs: its connection, and
+/// the transfer's progress bar and Cancel.
+struct ReadBack {
+    sftp: Arc<Sftp>,
+    base: Arc<AtomicU64>,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+}
+
 async fn compare(
     check: &Check,
     resumed: bool,
@@ -603,6 +620,7 @@ async fn compare(
     local: &Path,
     state: &Mutex<TState>,
     ctx: &egui::Context,
+    read_back: &ReadBack,
 ) -> Compared {
     if !check.always && !resumed {
         return Compared::Same(None);
@@ -610,13 +628,34 @@ async fn compare(
     *state.lock().unwrap_or_else(PoisonError::into_inner) = TState::Verifying;
     ctx.request_repaint();
     let size = tokio::fs::metadata(local).await.map_or(0, |m| m.len());
-    let theirs = match &check.exec {
+    let mut theirs = match &check.exec {
         Some(exec) => crate::checksum::remote(exec, remote, size).await,
         None => Err("no connection to run sha256sum on".into()),
     };
+    let mut note = "SHA-256 checked";
+    // A resumed transfer must be checked: with no sha256sum (an SFTP-only
+    // account runs no commands), read the server's file back and hash it.
+    // The progress bar shows the reading, from 0 again.
+    if resumed && theirs.is_err() {
+        read_back.base.store(0, Ordering::Relaxed);
+        read_back.done.store(0, Ordering::Relaxed);
+        let (done, cancel, wake) = (
+            read_back.done.clone(),
+            read_back.cancel.clone(),
+            ctx.clone(),
+        );
+        let mut keep_going = move |n: u64| {
+            done.store(n, Ordering::Relaxed);
+            wake.request_repaint();
+            !cancel.load(Ordering::Relaxed)
+        };
+        theirs = crate::checksum::remote_by_reading(&read_back.sftp, remote, &mut keep_going).await;
+        read_back.done.store(size, Ordering::Relaxed);
+        note = "SHA-256 checked (read back over SFTP)";
+    }
     let ours = crate::checksum::local(local).await;
     match (theirs, ours) {
-        (Ok(a), Ok(b)) if a == b => Compared::Same(Some("SHA-256 checked".into())),
+        (Ok(a), Ok(b)) if a == b => Compared::Same(Some(note.into())),
         (Ok(_), Ok(_)) => Compared::Differ,
         (Err(why), _) | (_, Err(why)) if resumed => Compared::Unknown(why),
         (Err(why), _) | (_, Err(why)) => Compared::Same(Some(format!("not checked: {why}"))),
@@ -1184,6 +1223,21 @@ impl Files {
     /// their own connection and finish or fail on their own.
     pub fn forget_tab(&mut self, tab: u64) {
         self.browsers.remove(&tab);
+        self.starts.remove(&tab);
+    }
+
+    /// A tab's connection is gone (dropped, or logging in again): its
+    /// browser opens anew once it is back, in the folder it was in unless
+    /// it follows the shell (whose new start says where it is).
+    pub fn park_tab(&mut self, tab: u64) {
+        // An attempt that never listed anything keeps the folder it was
+        // to open (retries can come one after another).
+        if let Some(b) = self.browsers.remove(&tab)
+            && !b.follow
+            && let Some(dir) = Some(b.cwd).filter(|c| !c.is_empty()).or(b.start)
+        {
+            self.starts.insert(tab, dir);
+        }
     }
 
     /// Show `path` in a tab's browser (an `sftp://` link's folder), and stop
@@ -1842,7 +1896,7 @@ impl Files {
         if let Some(t) = &tab
             && !connected
         {
-            self.forget_tab(t.id);
+            self.park_tab(t.id);
         }
         if let Some(t) = tab.as_ref().filter(|_| connected) {
             self.poll_browser(rt, &ctx, t, &mut out, Some(settings));

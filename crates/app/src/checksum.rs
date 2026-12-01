@@ -9,6 +9,10 @@
 //! login shell, which may be `cmd.exe` or PowerShell, and no one quoting is
 //! safe in all of them. The command is fixed and the name goes to
 //! `xargs -0` on stdin instead.
+//!
+//! A server that runs no commands (an SFTP-only account) cannot hash; a
+//! resumed transfer, which must be checked, then reads the server's file
+//! back over SFTP ([`remote_by_reading`]).
 
 use std::path::Path;
 use std::time::Duration;
@@ -17,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use fero_core::ssh::ChannelEvent;
 
+use crate::remote::RemoteSftp;
 use crate::session::ExecOpener;
 
 /// The command a remote checksum runs. It holds no part of the file's
@@ -61,7 +66,13 @@ pub async fn remote(exec: &ExecOpener, path: &str, size: u64) -> Result<String, 
             .open(COMMAND.to_owned())
             .await
             .map_err(|_| "the connection went".to_owned())?
-            .map_err(|_| NONE.to_owned())?;
+            .map_err(|e| {
+                if e == crate::session::NO_COMMANDS {
+                    e
+                } else {
+                    NONE.to_owned()
+                }
+            })?;
         let (mut reader, writer) = ch.split();
         writer.write(&input).await.map_err(|e| e.to_string())?;
         writer.eof();
@@ -85,6 +96,61 @@ pub async fn remote(exec: &ExecOpener, path: &str, size: u64) -> Result<String, 
         .map_err(|_| "sha256sum took too long".to_owned())?
 }
 
+/// Hashes what is written to it.
+struct HashWriter(Sha256);
+
+impl tokio::io::AsyncWrite for HashWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.0.update(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// The SHA-256 of the server's `path`, read whole over SFTP: for a server
+/// that cannot run `sha256sum`. `keep_going` is told the bytes read so far
+/// and stops the reading when it says `false`.
+///
+/// # Errors
+/// The file could not be read, or the reading was stopped.
+pub async fn remote_by_reading(
+    sftp: &RemoteSftp,
+    path: &str,
+    keep_going: &mut (dyn FnMut(u64) -> bool + Send),
+) -> Result<String, String> {
+    let mut w = HashWriter(Sha256::new());
+    sftp.download(path, 0, &mut w, keep_going)
+        .await
+        .map_err(|e| format!("reading it back failed: {e}"))?;
+    Ok(hex(&w.0.finalize()))
+}
+
+/// Lower-case hex, as `sha256sum` prints it.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
 /// The SHA-256 of the local file `path`.
 ///
 /// # Errors
@@ -105,7 +171,7 @@ pub async fn local(path: &Path) -> Result<String, String> {
             }
             h.update(buf.get(..n).unwrap_or_default());
         }
-        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+        Ok(hex(&h.finalize()))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -116,6 +182,15 @@ mod tests {
     use super::*;
 
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[tokio::test]
+    async fn the_hash_writer_hashes_as_sha256sum_prints() {
+        use tokio::io::AsyncWriteExt;
+        let mut w = HashWriter(Sha256::new());
+        w.write_all(b"a").await.unwrap();
+        w.write_all(b"bc").await.unwrap();
+        assert_eq!(hex(&w.0.finalize()), ABC);
+    }
 
     #[test]
     fn sums_are_read_from_sha256sum_lines() {

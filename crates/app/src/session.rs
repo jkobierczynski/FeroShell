@@ -36,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use fero_core::config::{AuthPreference, Profile};
+use fero_core::config::{AuthPreference, Kind, Profile};
 use fero_core::forward::Forward;
 use fero_core::hostkeys::UnknownHostKey;
 use fero_core::ssh::{
@@ -595,6 +595,10 @@ impl std::fmt::Debug for ExecOpener {
         f.debug_struct("ExecOpener").finish_non_exhaustive()
     }
 }
+
+/// Why a file-transfer-only connection runs no command (a SHA-256 check,
+/// the status bar's sampling).
+pub const NO_COMMANDS: &str = "the connection is for file transfer only: it runs no commands";
 
 impl ExecOpener {
     /// Run `command` on a new exec channel (no PTY), as
@@ -1452,6 +1456,10 @@ async fn run(
         (session, lease, false)
     };
 
+    if cfg.profile.kind == Kind::Sftp {
+        return files_only(cfg, terminal, shared, cmd, session, lease, shared_conn).await;
+    }
+
     // The size may have changed while connecting.
     let (cols, rows) = {
         let t = lock(terminal);
@@ -1500,51 +1508,7 @@ async fn run(
         .open_with_agent(command, &pty, agent, x11.as_deref())
         .await
         .map_err(other)?;
-    let summary = {
-        let n = session.negotiated();
-        let sandbox = match session.sandbox() {
-            feroshell_ipc::Sandbox::On { .. } => " · sandboxed",
-            feroshell_ipc::Sandbox::Off => " · no sandbox",
-            feroshell_ipc::Sandbox::Failed { .. } | feroshell_ipc::Sandbox::Unsupported => "",
-        };
-        let joined = if shared_conn {
-            " · shared connection"
-        } else {
-            ""
-        };
-        let old: Vec<&str> = [&n.kex, &n.cipher, &n.mac]
-            .into_iter()
-            .map(String::as_str)
-            .filter(|a| fero_core::ssh::is_legacy(a))
-            .collect();
-        let legacy = if old.is_empty() {
-            String::new()
-        } else {
-            format!(" · ⚠ older algorithms: {}", old.join(", "))
-        };
-        // The details go in a notice: the status line is short of room.
-        let cert = if n.host_cert.is_empty() {
-            ""
-        } else {
-            shared.notice(format!(
-                "The server proved itself with a host certificate: {}.",
-                n.host_cert
-            ));
-            " · host certificate"
-        };
-        format!(
-            "{} · {} · {}{cert}{sandbox}{joined}{legacy}",
-            n.kex, n.host_key, n.cipher
-        )
-    };
-    *lock(&shared.host_key) = {
-        let n = session.negotiated();
-        if n.host_cert.is_empty() {
-            n.host_key_fingerprint.clone()
-        } else {
-            format!("host certificate: {}", n.host_cert)
-        }
-    };
+    let summary = connected_summary(&session, shared, shared_conn);
     shared.set_status(Status::Connected(summary));
     let mut forwarder = Forwarder::new(
         session.clone(),
@@ -1717,6 +1681,144 @@ async fn run(
         Some(0) => "the shell exited".into(),
         Some(s) => format!("the shell exited with status {s}"),
         None => "the connection was closed".into(),
+    })
+}
+
+/// What the status line says about a connection just made (and the host
+/// key it remembers for the tab).
+fn connected_summary(session: &Session, shared: &Shared, shared_conn: bool) -> String {
+    *lock(&shared.host_key) = {
+        let n = session.negotiated();
+        if n.host_cert.is_empty() {
+            n.host_key_fingerprint.clone()
+        } else {
+            format!("host certificate: {}", n.host_cert)
+        }
+    };
+    {
+        let n = session.negotiated();
+        let sandbox = match session.sandbox() {
+            feroshell_ipc::Sandbox::On { .. } => " · sandboxed",
+            feroshell_ipc::Sandbox::Off => " · no sandbox",
+            feroshell_ipc::Sandbox::Failed { .. } | feroshell_ipc::Sandbox::Unsupported => "",
+        };
+        let joined = if shared_conn {
+            " · shared connection"
+        } else {
+            ""
+        };
+        let old: Vec<&str> = [&n.kex, &n.cipher, &n.mac]
+            .into_iter()
+            .map(String::as_str)
+            .filter(|a| fero_core::ssh::is_legacy(a))
+            .collect();
+        let legacy = if old.is_empty() {
+            String::new()
+        } else {
+            format!(" · ⚠ older algorithms: {}", old.join(", "))
+        };
+        // The details go in a notice: the status line is short of room.
+        let cert = if n.host_cert.is_empty() {
+            ""
+        } else {
+            shared.notice(format!(
+                "The server proved itself with a host certificate: {}.",
+                n.host_cert
+            ));
+            " · host certificate"
+        };
+        format!(
+            "{} · {} · {}{cert}{sandbox}{joined}{legacy}",
+            n.kex, n.host_key, n.cipher
+        )
+    }
+}
+
+/// A file-transfer-only connection, once logged in: no shell is asked for
+/// (an account limited to `internal-sftp` would end the connection with
+/// it). The tab says so; SFTP and exec channels and the profile's forwards
+/// are served until the tab closes or the connection drops.
+async fn files_only(
+    cfg: &SessionConfig,
+    terminal: &Mutex<Terminal>,
+    shared: &Arc<Shared>,
+    mut cmd: mpsc::UnboundedReceiver<Cmd>,
+    session: Arc<Session>,
+    lease: Option<crate::connections::Lease>,
+    shared_conn: bool,
+) -> Result<String, Failure> {
+    let summary = connected_summary(&session, shared, shared_conn);
+    shared.set_status(Status::Connected(format!("file transfer only · {summary}")));
+    let p = &cfg.profile;
+    let text = format!(
+        "\x1b[?25l\r\n  File transfer only: no shell on {}@{}.\r\n  The files are in File transfer. Close the tab to log out.\r\n",
+        p.user, p.host
+    );
+    feed_terminal(terminal, shared, text.as_bytes(), None);
+    (shared.wake)();
+    let mut forwarder = Forwarder::new(
+        session.clone(),
+        shared.forwards.clone(),
+        shared.wake.clone(),
+    );
+    if !shared_conn {
+        for f in &p.forwards {
+            forwarder.add(f.clone(), true);
+        }
+    }
+    for f in &cfg.extra_forwards {
+        forwarder.add(f.clone(), false);
+    }
+    // Nothing to read from: look for a dropped connection now and then.
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut by_user = false;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if session.end_reason().is_some() {
+                    break;
+                }
+            }
+            c = cmd.recv() => match c {
+                Some(Cmd::OpenSftp(reply)) => {
+                    let r = session
+                        .open_sftp()
+                        .await
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(r);
+                    (shared.wake)();
+                }
+                // `internal-sftp` takes an exec channel for its own and
+                // never answers: say no at once.
+                Some(Cmd::Exec(_, reply)) => {
+                    let _ = reply.send(Err(NO_COMMANDS.into()));
+                }
+                Some(Cmd::Forward(c)) => forwarder.command(c),
+                Some(Cmd::Disconnect) | None => {
+                    by_user = true;
+                    break;
+                }
+                // Keys and sizes: no shell to send them to.
+                Some(_) => {}
+            },
+        }
+    }
+    drop(forwarder);
+    if !by_user
+        && let Some(end) = session.end_reason()
+        && end.is_drop()
+    {
+        return Err(Failure::Dropped(end_text(&end)));
+    }
+    if lease.as_ref().is_none_or(crate::connections::Lease::last) {
+        let _ = session.disconnect().await;
+    }
+    drop(lease);
+    Ok(if by_user {
+        "logged out".into()
+    } else {
+        "the connection was closed".into()
     })
 }
 
