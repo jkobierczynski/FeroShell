@@ -693,8 +693,13 @@ pub struct App {
     connlog_page: crate::connlog_ui::Page,
     known_hosts_page: crate::known_hosts_ui::Page,
     keychain: Arc<dyn Secrets>,
-    /// The OS keychain itself (`keychain` goes to the vault when set).
+    /// The OS keychain itself (`keychain` goes to the vault when set);
+    /// none when portable.
     os_keychain: Arc<dyn Secrets>,
+    /// Allowed `ProxyCommand` lines (in memory only when portable).
+    proxy_approvals: crate::proxycmd::Approvals,
+    /// Allowed password command lines (in memory only when portable).
+    password_approvals: crate::proxycmd::Approvals,
     /// Plain files or the master password vault.
     persist: Arc<crate::vault::Persist>,
     /// Settings › Master password…
@@ -911,7 +916,16 @@ impl App {
                     "The master password was removed: the sessions, settings and connection \
                      log are plain files again.",
                 );
-                if !passphrases.is_empty() {
+                if self.paths.portable && !passphrases.is_empty() {
+                    msg.push_str(&format!(
+                        " Portable FeroShell keeps no passwords on this PC: {} must be typed again.",
+                        crate::portable::count(
+                            passphrases.len(),
+                            "remembered key passphrase",
+                            "remembered key passphrases"
+                        )
+                    ));
+                } else if !passphrases.is_empty() {
                     msg.push_str(&format!(
                         " {} went back to {}.",
                         crate::portable::count(
@@ -922,7 +936,7 @@ impl App {
                         Keychain::backend_name()
                     ));
                 }
-                if failed > 0 {
+                if failed > 0 && !self.paths.portable {
                     msg.push_str(&format!(
                         " {} could not be stored there and must be typed again.",
                         crate::portable::count(failed, "passphrase", "passphrases")
@@ -949,7 +963,32 @@ impl App {
             eprintln!("{e}");
         }
         let themes = crate::theme::Library::load(&startup.paths.config_dir.join("themes"));
-        let os_keychain: Arc<dyn Secrets> = Arc::new(Keychain::new());
+        if startup.paths.portable {
+            let _ = crate::files::EDIT_BASE.set(startup.paths.config_dir.join("edit"));
+        }
+        // Portable: nothing goes to this PC's keychain.
+        let os_keychain: Arc<dyn Secrets> = if startup.paths.portable {
+            Arc::new(crate::vault::NoKeychain)
+        } else {
+            Arc::new(Keychain::new())
+        };
+        // Portable: allowed command lines are not kept in a folder that
+        // travels; each run asks again.
+        let (proxy_approvals, password_approvals) = if startup.paths.portable {
+            (
+                crate::proxycmd::Approvals::memory(),
+                crate::proxycmd::Approvals::memory(),
+            )
+        } else {
+            (
+                crate::proxycmd::Approvals::File(crate::proxycmd::approvals_path(
+                    &startup.paths.config_dir,
+                )),
+                crate::proxycmd::Approvals::File(crate::passwordcmd::approvals_path(
+                    &startup.paths.config_dir,
+                )),
+            )
+        };
         let mut app = Self {
             runtime,
             zmodem: Arc::new(std::sync::atomic::AtomicBool::new(settings.settings.zmodem)),
@@ -962,6 +1001,8 @@ impl App {
                 os_keychain.clone(),
             )),
             os_keychain,
+            proxy_approvals,
+            password_approvals,
             persist: startup.persist,
             vault_dialog: None,
             side_pane_open: settings.settings.side_pane_open,
@@ -1342,14 +1383,15 @@ impl App {
                 .with_scrollback_lines(s.scrollback_lines)
                 .with_clipboard_write(s.allow_clipboard_write)
                 .with_title_change(s.allow_title_change),
-            offer_keychain: s.offer_keychain,
+            // Portable: only the vault on the stick can keep them.
+            offer_keychain: s.offer_keychain && (!self.paths.portable || self.persist.is_vault()),
             reattach_tmux: None,
             extra_forwards: Vec::new(),
             mark_reconnect: false,
             start_dir: None,
             share: s.share_connections,
-            proxy_approvals: crate::proxycmd::approvals_path(&self.paths.config_dir),
-            password_approvals: crate::passwordcmd::approvals_path(&self.paths.config_dir),
+            proxy_approvals: self.proxy_approvals.clone(),
+            password_approvals: self.password_approvals.clone(),
             escape: crate::escape::parse_escape_char(&s.escape_char).unwrap_or(Some(b'~')),
             log: SessionLog::default(),
             zmodem: self.zmodem.clone(),
@@ -4841,6 +4883,12 @@ impl App {
                 ui.weak("Secure connections. Forged in Rust.");
                 ui.add_space(6.0);
                 ui.label(format!("fero-core {}", fero_core::VERSION));
+                if self.paths.portable {
+                    ui.label(format!(
+                        "Portable: everything is kept in {}.",
+                        self.paths.config_dir.display()
+                    ));
+                }
                 ui.label("Licensed under the Apache License 2.0.");
                 ui.hyperlink("https://github.com/jkobierczynski/FeroShell");
             }),
@@ -6330,6 +6378,11 @@ impl eframe::App for App {
             for which in [LogSlot::Log, LogSlot::Recording] {
                 t.session.set_file(which, None);
             }
+        }
+        // Portable: leave no sandbox profile registered on this PC.
+        #[cfg(windows)]
+        if self.paths.portable {
+            let _ = feroshell_appcontainer::remove_profile();
         }
     }
 }

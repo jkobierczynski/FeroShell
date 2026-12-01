@@ -106,9 +106,82 @@ pub struct Paths {
     /// on macOS. In the config directory too when `FEROSHELL_CONFIG_DIR`
     /// is set; `FEROSHELL_CONNECTION_LOG` overrides it.
     pub connection_log: PathBuf,
+    /// Portable: everything FeroShell writes is in a `FeroShell-data`
+    /// folder beside the program ([`portable_dir`]).
+    pub portable: bool,
+}
+
+/// The folder beside the program that makes FeroShell portable.
+pub const PORTABLE_DIR: &str = "FeroShell-data";
+
+/// Where a portable folder for the program at `exe` would be: beside the
+/// program, beside the `.app` bundle on macOS, and beside the AppImage
+/// file (`appimage`, from `$APPIMAGE`) on Linux.
+#[must_use]
+pub fn portable_dir_candidate(exe: &Path, appimage: Option<&Path>) -> Option<PathBuf> {
+    if let Some(image) = appimage.filter(|p| p.is_absolute()) {
+        return Some(image.parent()?.join(PORTABLE_DIR));
+    }
+    let dir = exe.parent()?;
+    // `Name.app/Contents/MacOS/name`: beside `Name.app`.
+    if dir.file_name().is_some_and(|n| n == "MacOS")
+        && let Some(contents) = dir
+            .parent()
+            .filter(|c| c.file_name().is_some_and(|n| n == "Contents"))
+        && let Some(bundle) = contents
+            .parent()
+            .filter(|b| b.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+    {
+        return Some(bundle.parent()?.join(PORTABLE_DIR));
+    }
+    Some(dir.join(PORTABLE_DIR))
+}
+
+/// The portable data folder, if a folder (not a file) of that name sits
+/// beside this program.
+#[must_use]
+pub fn portable_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let appimage = if cfg!(target_os = "linux") {
+        env_path("APPIMAGE")
+    } else {
+        None
+    };
+    portable_dir_candidate(&exe, appimage.as_deref()).filter(|d| d.is_dir())
 }
 
 impl Paths {
+    /// The paths of a portable FeroShell keeping everything in `data`:
+    /// settings, sessions and the vault in it, `known_hosts` there
+    /// (instead of `~/.ssh/known_hosts`), logs in `logs` and the
+    /// connection log beside them. `~/.ssh/config` is still read.
+    /// The `FEROSHELL_*` overrides still apply.
+    #[must_use]
+    pub fn portable(data: &Path) -> Self {
+        let home = home_dir().unwrap_or_default();
+        Self {
+            config_dir: env_path("FEROSHELL_CONFIG_DIR").unwrap_or_else(|| data.to_path_buf()),
+            known_hosts: env_path("FEROSHELL_KNOWN_HOSTS")
+                .unwrap_or_else(|| data.join("known_hosts")),
+            ssh_config: env_path("FEROSHELL_SSH_CONFIG")
+                .unwrap_or_else(|| home.join(".ssh").join("config")),
+            log_dir: env_path("FEROSHELL_LOG_DIR").unwrap_or_else(|| data.join("logs")),
+            connection_log: env_path("FEROSHELL_CONNECTION_LOG")
+                .unwrap_or_else(|| data.join("connections.log")),
+            portable: true,
+        }
+    }
+
+    /// [`Paths::portable`] when a portable folder is beside the program,
+    /// else [`Paths::standard`].
+    #[must_use]
+    pub fn detect() -> Option<Self> {
+        match portable_dir() {
+            Some(data) => Some(Self::portable(&data)),
+            None => Self::standard(),
+        }
+    }
+
     /// The standard locations for this OS, or `None` if the home directory
     /// is unknown.
     #[must_use]
@@ -146,6 +219,7 @@ impl Paths {
             dir.join("connections.log")
         });
         Some(Self {
+            portable: false,
             connection_log,
             config_dir,
             known_hosts: env_path("FEROSHELL_KNOWN_HOSTS")
@@ -631,6 +705,61 @@ mod tests {
         assert_eq!(expand_home("~"), home);
         assert_eq!(expand_home("/abs/~x"), PathBuf::from("/abs/~x"));
         assert_eq!(expand_home("~other/x"), PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn portable_folder_places() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(
+            portable_dir_candidate(&p("/opt/fs/feroshell"), None),
+            Some(p("/opt/fs").join(PORTABLE_DIR))
+        );
+        assert_eq!(
+            portable_dir_candidate(
+                &p("/Volumes/USB/FeroShell.app/Contents/MacOS/feroshell"),
+                None
+            ),
+            Some(p("/Volumes/USB").join(PORTABLE_DIR))
+        );
+        // Only a real bundle counts.
+        assert_eq!(
+            portable_dir_candidate(&p("/x/Contents/MacOS/feroshell"), None),
+            Some(p("/x/Contents/MacOS").join(PORTABLE_DIR))
+        );
+        assert_eq!(
+            portable_dir_candidate(
+                &p("/tmp/.mount_abc/usr/bin/feroshell"),
+                Some(&p("/media/usb/FeroShell.AppImage"))
+            ),
+            Some(p("/media/usb").join(PORTABLE_DIR))
+        );
+        // A relative $APPIMAGE is ignored.
+        assert_eq!(
+            portable_dir_candidate(&p("/a/feroshell"), Some(&p("x.AppImage"))),
+            Some(p("/a").join(PORTABLE_DIR))
+        );
+    }
+
+    #[test]
+    fn portable_paths_stay_in_the_folder() {
+        if [
+            "FEROSHELL_CONFIG_DIR",
+            "FEROSHELL_KNOWN_HOSTS",
+            "FEROSHELL_LOG_DIR",
+            "FEROSHELL_CONNECTION_LOG",
+        ]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
+        {
+            return;
+        }
+        let data = std::env::temp_dir().join(PORTABLE_DIR);
+        let p = Paths::portable(&data);
+        assert!(p.portable);
+        for f in [&p.config_dir, &p.known_hosts, &p.log_dir, &p.connection_log] {
+            assert!(f.starts_with(&data), "{f:?}");
+        }
+        assert!(p.ssh_config.ends_with(Path::new(".ssh").join("config")));
     }
 
     #[test]

@@ -55,6 +55,68 @@ pub fn line(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// Where allowed command lines are kept: a file, or (portable FeroShell,
+/// whose folder travels) memory only, so each run asks again.
+#[derive(Debug, Clone)]
+pub enum Approvals {
+    File(PathBuf),
+    Memory(std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>),
+}
+
+impl Approvals {
+    /// Approvals kept for this run only.
+    #[must_use]
+    pub fn memory() -> Self {
+        Approvals::Memory(std::sync::Arc::default())
+    }
+
+    /// Whether `line` was allowed.
+    #[must_use]
+    pub fn approved(&self, line: &str) -> bool {
+        match self {
+            Approvals::File(f) => approved(f, line),
+            Approvals::Memory(m) => m.lock().is_ok_and(|s| s.contains(line)),
+        }
+    }
+
+    /// Remember that `line` is allowed.
+    ///
+    /// # Errors
+    /// When the file cannot be written.
+    pub fn approve(&self, line: &str) -> io::Result<()> {
+        match self {
+            Approvals::File(f) => approve(f, line),
+            Approvals::Memory(m) => {
+                m.lock()
+                    .map_err(|_| io::Error::other("approvals unavailable"))?
+                    .insert(line.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    /// Where they are kept, for the dialog: `None` for memory.
+    #[must_use]
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            Approvals::File(f) => Some(f),
+            Approvals::Memory(_) => None,
+        }
+    }
+}
+
+impl From<&PathBuf> for Approvals {
+    fn from(p: &PathBuf) -> Self {
+        Approvals::File(p.clone())
+    }
+}
+
+impl From<&Approvals> for Approvals {
+    fn from(a: &Approvals) -> Self {
+        a.clone()
+    }
+}
+
 /// Whether `line` was allowed.
 #[must_use]
 pub fn approved(file: &Path, line: &str) -> bool {
@@ -281,6 +343,17 @@ mod tests {
             line(&words(&["tool", "a b", "it's", ""])),
             r"tool 'a b' 'it'\''s' ''"
         );
+    }
+
+    #[test]
+    fn memory_approvals_stay_in_memory() {
+        let a = Approvals::memory();
+        let b = a.clone();
+        assert!(!a.approved("nc %h %p"));
+        a.approve("nc %h %p").unwrap();
+        assert!(b.approved("nc %h %p"));
+        assert!(!Approvals::memory().approved("nc %h %p"));
+        assert_eq!(a.file(), None);
     }
 
     #[test]

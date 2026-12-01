@@ -693,6 +693,27 @@ pub fn secret_id(account: &str) -> Option<SecretId> {
         })
 }
 
+/// No keychain: portable FeroShell keeps nothing on the PC it runs on
+/// (a master password keeps passphrases in the vault on the stick).
+#[derive(Debug, Default)]
+pub struct NoKeychain;
+
+impl Secrets for NoKeychain {
+    fn get(&self, _id: &SecretId) -> io::Result<Option<Zeroizing<String>>> {
+        Ok(None)
+    }
+
+    fn set(&self, _id: &SecretId, _secret: &str) -> io::Result<()> {
+        Err(io::Error::other(
+            "portable FeroShell keeps no passwords on this PC",
+        ))
+    }
+
+    fn delete(&self, _id: &SecretId) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The remembered passphrases of key files FeroShell knows of (the
 /// sessions' key files and the usual ones in `~/.ssh`), by account name,
 /// as found in `keychain`.
@@ -772,6 +793,7 @@ mod tests {
             ssh_config: dir.join("ssh_config"),
             log_dir: dir.join("logs"),
             connection_log: dir.join("state/connections.log"),
+            portable: false,
         }
     }
 
