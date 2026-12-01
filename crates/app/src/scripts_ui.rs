@@ -81,6 +81,80 @@ pub struct Page {
     last_frame: Option<u64>,
 }
 
+/// A category folder in the list: its sub-folders, then its scripts
+/// (indices into the loaded scripts), each in the order first shown.
+#[derive(Default)]
+struct Folder {
+    folders: Vec<(String, Folder)>,
+    scripts: Vec<usize>,
+}
+
+/// Draws the script list as collapsible category folders.
+struct List<'a> {
+    snippets: &'a [Snippet],
+    selected: &'a mut Option<usize>,
+    run: &'a mut Option<usize>,
+    edit: &'a mut Option<usize>,
+    force_open: bool,
+}
+
+impl List<'_> {
+    fn folder(&mut self, ui: &mut egui::Ui, f: &Folder, path: &str) {
+        for (name, sub) in &f.folders {
+            let path = format!("{path}/{name}");
+            let count = sub.count();
+            // The built-in library is big: closed until opened; the
+            // user's own categories start open. egui remembers the choice.
+            let mut header =
+                egui::CollapsingHeader::new(RichText::new(format!("{name}  ({count})")).strong())
+                    .id_salt(("script-folder", &path))
+                    .default_open(!path.starts_with(&format!("/{}", library::FOLDER)));
+            if self.force_open {
+                header = header.open(Some(true));
+            }
+            header.show(ui, |ui| self.folder(ui, sub, &path));
+        }
+        for &i in &f.scripts {
+            self.script(ui, i);
+        }
+    }
+
+    fn script(&mut self, ui: &mut egui::Ui, i: usize) {
+        let Some(s) = self.snippets.get(i) else {
+            return;
+        };
+        let mut label = s.name.clone();
+        if let Some(n) = s.hotkey {
+            label.push_str(&format!("   {}", steps::hotkey_name(n)));
+        }
+        let r = ui
+            .selectable_label(*self.selected == Some(i), label)
+            .on_hover_text(s.lines.join("\n"));
+        if r.clicked() {
+            *self.selected = Some(i);
+        }
+        if r.double_clicked() {
+            *self.run = Some(i);
+        }
+        r.context_menu(|ui| {
+            if ui.button("Run").clicked() {
+                *self.run = Some(i);
+                ui.close();
+            }
+            if ui.button("Edit…").clicked() {
+                *self.edit = Some(i);
+                ui.close();
+            }
+        });
+    }
+}
+
+impl Folder {
+    fn count(&self) -> usize {
+        self.scripts.len() + self.folders.iter().map(|(_, f)| f.count()).sum::<usize>()
+    }
+}
+
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -367,42 +441,32 @@ impl Page {
             .max_height(ui.available_height() - 40.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let mut category: Option<&str> = None;
+                let mut tree = Folder::default();
                 for &i in &shown {
-                    let s = &self.snippets[i];
-                    if category != Some(s.category.as_str()) {
-                        category = Some(s.category.as_str());
-                        let title = if s.category.is_empty() {
-                            "Uncategorized"
-                        } else {
-                            &s.category
+                    let cat = self.snippets[i].category.as_str();
+                    let cat = if cat.is_empty() { "Uncategorized" } else { cat };
+                    let mut f = &mut tree;
+                    for part in cat.split('/').filter(|p| !p.is_empty()) {
+                        let k = match f.folders.iter().position(|(n, _)| n == part) {
+                            Some(k) => k,
+                            None => {
+                                f.folders.push((part.to_owned(), Folder::default()));
+                                f.folders.len() - 1
+                            }
                         };
-                        ui.label(RichText::new(title).strong());
+                        f = &mut f.folders[k].1;
                     }
-                    let mut label = s.name.clone();
-                    if let Some(n) = s.hotkey {
-                        label.push_str(&format!("   {}", steps::hotkey_name(n)));
-                    }
-                    let r = ui
-                        .selectable_label(self.selected == Some(i), label)
-                        .on_hover_text(s.lines.join("\n"));
-                    if r.clicked() {
-                        self.selected = Some(i);
-                    }
-                    if r.double_clicked() {
-                        run = Some(i);
-                    }
-                    r.context_menu(|ui| {
-                        if ui.button("Run").clicked() {
-                            run = Some(i);
-                            ui.close();
-                        }
-                        if ui.button("Edit…").clicked() {
-                            edit = Some(i);
-                            ui.close();
-                        }
-                    });
+                    f.scripts.push(i);
                 }
+                let mut list = List {
+                    snippets: &self.snippets,
+                    selected: &mut self.selected,
+                    run: &mut run,
+                    edit: &mut edit,
+                    // While searching every folder with a match is open.
+                    force_open: !self.filter.trim().is_empty(),
+                };
+                list.folder(ui, &tree, "");
             });
         ui.separator();
         let sel = self.selected.filter(|i| shown.contains(i));
