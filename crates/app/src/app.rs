@@ -274,6 +274,7 @@ struct MenuTicks {
     timestamps: bool,
     highlight: bool,
     share: bool,
+    zmodem: bool,
     reopen_layout: bool,
     window_colours: crate::ui_colours::WindowColours,
 }
@@ -600,6 +601,8 @@ struct Toast {
 /// The application.
 pub struct App {
     runtime: tokio::runtime::Runtime,
+    /// The ZMODEM setting, shared with the sessions.
+    zmodem: Arc<std::sync::atomic::AtomicBool>,
     paths: Paths,
     /// The connection log (Connection log tool).
     connlog: crate::connlog::Store,
@@ -748,6 +751,7 @@ impl App {
         let themes = crate::theme::Library::load(&startup.paths.config_dir.join("themes"));
         let mut app = Self {
             runtime,
+            zmodem: Arc::new(std::sync::atomic::AtomicBool::new(settings.settings.zmodem)),
             connlog: crate::connlog::Store::open(startup.paths.connection_log.clone()),
             connlog_page: crate::connlog_ui::Page::default(),
             paths: startup.paths,
@@ -1134,6 +1138,7 @@ impl App {
             proxy_approvals: crate::proxycmd::approvals_path(&self.paths.config_dir),
             escape: crate::escape::parse_escape_char(&s.escape_char).unwrap_or(Some(b'~')),
             log: SessionLog::default(),
+            zmodem: self.zmodem.clone(),
         }
     }
 
@@ -2648,6 +2653,7 @@ impl App {
             timestamps: st.log_timestamps,
             highlight: st.highlight,
             share: st.share_connections,
+            zmodem: st.zmodem,
             reopen_layout: st.reopen_last_layout,
             window_colours: st.window_colours,
         };
@@ -3228,6 +3234,11 @@ impl App {
                 ui.separator();
                 ui.checkbox(&mut ticks.highlight, "Highlight keywords");
                 ui.checkbox(&mut ticks.share, "New tabs and panes share the connection");
+                ui.checkbox(&mut ticks.zmodem, "ZMODEM transfers (rz, sz)")
+                    .on_hover_text(
+                        "Offer to receive or send files when the server runs sz or rz. \
+                     Every transfer is asked about.",
+                    );
             });
             ui.menu_button("Help", |ui| {
                 act(
@@ -3342,6 +3353,9 @@ impl App {
         st.log_timestamps = ticks.timestamps;
         st.highlight = ticks.highlight;
         st.share_connections = ticks.share;
+        st.zmodem = ticks.zmodem;
+        self.zmodem
+            .store(ticks.zmodem, std::sync::atomic::Ordering::Relaxed);
         st.reopen_last_layout = ticks.reopen_layout;
         st.window_colours = ticks.window_colours;
         if log_click && let Some(t) = self.active_tab() {
@@ -4336,6 +4350,11 @@ impl App {
         for t in toasts {
             self.toast(t);
         }
+        // Only ZMODEM's question uses these.
+        let extra = dialogs::PromptContext {
+            download_dir: self.settings.settings.download_dir(),
+            local_selection: self.files.local_selection(),
+        };
         // Prompts of background tabs wait until the tab is shown.
         if let Some(tab) = self.tabs.get_mut(self.active)
             && let Some((id, prompt)) = tab.session.prompt()
@@ -4352,9 +4371,15 @@ impl App {
                 ),
                 None => tab.title(),
             };
-            if let Some(answer) =
-                dialogs::prompt(ctx, &title, id, &prompt, &mut tab.prompt, keychain_name)
-            {
+            if let Some(answer) = dialogs::prompt(
+                ctx,
+                &title,
+                id,
+                &prompt,
+                &mut tab.prompt,
+                keychain_name,
+                &extra,
+            ) {
                 tab.session.answer(id, answer);
             }
         }

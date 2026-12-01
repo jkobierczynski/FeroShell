@@ -28,6 +28,18 @@ pub struct PromptState {
     remember: bool,
     responses: Vec<Zeroizing<String>>,
     focus_requested: bool,
+    /// The files for a ZMODEM `rz`, one path per line; `None` until filled
+    /// from the Local list's selection.
+    paths: Option<String>,
+}
+
+/// What some questions offer besides the prompt itself.
+#[derive(Debug, Default)]
+pub struct PromptContext {
+    /// Where downloads go.
+    pub download_dir: std::path::PathBuf,
+    /// The files selected in the Files pane's Local list.
+    pub local_selection: Vec<std::path::PathBuf>,
 }
 
 impl PromptState {
@@ -83,6 +95,7 @@ pub fn prompt(
     prompt: &Prompt,
     state: &mut PromptState,
     keychain_name: &str,
+    extra: &PromptContext,
 ) -> Option<Answer> {
     let fields = match prompt {
         Prompt::KeyboardInteractive(r) => r.prompts.len(),
@@ -351,6 +364,58 @@ pub fn prompt(
                 let (ok, cancel) = buttons(ui, "Continue", true);
                 if ok || submit {
                     answer = Some(Answer::Responses(std::mem::take(&mut state.responses)));
+                } else if cancel {
+                    answer = Some(Answer::Cancel);
+                }
+            }
+            Prompt::Zmodem(crate::zmodem::Ask::Receive) => {
+                ui.heading("Receive files (ZMODEM)?");
+                ui.add_space(4.0);
+                ui.label("The server started sending files with sz.");
+                ui.label(format!("They go into {}.", extra.download_dir.display()));
+                ui.weak(
+                    "Existing files are never replaced: a file of the same name arrives as \
+                     \"name (2)\". Ctrl+C in the terminal stops the transfer.",
+                );
+                // No Enter shortcut: receiving must be a deliberate click.
+                let (ok, cancel) = buttons(ui, "Receive", true);
+                if ok {
+                    answer = Some(Answer::ZmodemReceive(extra.download_dir.clone()));
+                } else if cancel {
+                    answer = Some(Answer::Cancel);
+                }
+            }
+            Prompt::Zmodem(crate::zmodem::Ask::Send) => {
+                ui.heading("Send files (ZMODEM)?");
+                ui.add_space(4.0);
+                ui.label("The server's rz waits for files. Send these, one path per line:");
+                let paths = state.paths.get_or_insert_with(|| {
+                    extra
+                        .local_selection
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                ui.add(
+                    egui::TextEdit::multiline(paths)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
+                );
+                ui.weak(
+                    "Filled from the files selected in the Files pane's Local list. \
+                     Folders are not sent.",
+                );
+                let picked: Vec<std::path::PathBuf> = paths
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .collect();
+                let (ok, cancel) = buttons(ui, "Send", !picked.is_empty());
+                if ok {
+                    answer = Some(Answer::ZmodemSend(picked));
                 } else if cancel {
                     answer = Some(Answer::Cancel);
                 }

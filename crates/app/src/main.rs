@@ -64,6 +64,7 @@ mod ui_colours;
 mod view;
 mod workspace;
 mod x11;
+mod zmodem;
 
 use std::sync::Arc;
 

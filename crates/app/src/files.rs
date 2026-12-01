@@ -1219,6 +1219,17 @@ pub struct ActiveTab<'a> {
 }
 
 impl Files {
+    /// The files and folders selected in the Local list.
+    pub fn local_selection(&self) -> Vec<PathBuf> {
+        self.local
+            .listing
+            .items
+            .iter()
+            .filter(|i| self.local.sel.names.contains(&i.name))
+            .map(|i| self.local.listing.path(&self.local.dir, &i.name))
+            .collect()
+    }
+
     /// Forget a tab's browser (closed or reconnected). Running transfers keep
     /// their own connection and finish or fail on their own.
     pub fn forget_tab(&mut self, tab: u64) {

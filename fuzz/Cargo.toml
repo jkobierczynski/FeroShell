@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Fuzz targets for what one FeroShell process accepts from another (the
-# window from an SSH worker and back). Outside the workspace: libFuzzer
+# window from an SSH worker and back), and for what a server can send. Outside the workspace: libFuzzer
 # needs a C++ compiler and nightly Rust, so this builds only in the fuzz
 # CI job, never in the app or its releases.
 #
@@ -22,6 +22,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 feroshell-ipc = { path = "../crates/ipc" }
 feroshell-fido = { path = "../crates/fido" }
+feroshell-zmodem = { path = "../crates/zmodem" }
 
 [[bin]]
 name = "ipc_decode"
@@ -56,6 +57,13 @@ bench = false
 [[bin]]
 name = "fido_answers"
 path = "fuzz_targets/fido_answers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zmodem_feed"
+path = "fuzz_targets/zmodem_feed.rs"
 test = false
 doc = false
 bench = false

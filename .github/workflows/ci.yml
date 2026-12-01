@@ -64,6 +64,15 @@ jobs:
       - name: fmt
         run: cargo fmt --all --check
 
+      # lrzsz's sz and rz for the ZMODEM tests (crates/app/src/zmodem.rs),
+      # which then must not skip.
+      - name: lrzsz
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q lrzsz
+          echo "FEROSHELL_REQUIRE_LRZSZ=1" >> "$GITHUB_ENV"
+
       - name: build
         shell: bash
         run: |
