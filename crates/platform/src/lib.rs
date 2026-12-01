@@ -726,6 +726,8 @@ mod tests {
             portable_dir_candidate(&p("/x/Contents/MacOS/feroshell"), None),
             Some(p("/x/Contents/MacOS").join(PORTABLE_DIR))
         );
+        // AppImage is Linux only; Unix paths are not absolute on Windows.
+        #[cfg(unix)]
         assert_eq!(
             portable_dir_candidate(
                 &p("/tmp/.mount_abc/usr/bin/feroshell"),
