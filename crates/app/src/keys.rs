@@ -65,6 +65,7 @@ pub enum Command {
     ShowFiles,
     ShowForwards,
     ShowKnownHosts,
+    ShowScripts,
     ShowSettings,
     ZoomIn,
     ZoomOut,
@@ -129,6 +130,7 @@ impl Command {
         Command::ShowFiles,
         Command::ShowForwards,
         Command::ShowKnownHosts,
+        Command::ShowScripts,
         Command::ShowLogs,
         Command::Palette,
         Command::ToggleSidePane,
@@ -202,6 +204,7 @@ impl Command {
             Command::ShowFiles => ("show-files", "File transfer", "Tools"),
             Command::ShowForwards => ("show-forwards", "Port forwards", "Tools"),
             Command::ShowKnownHosts => ("show-known-hosts", "Known hosts", "Tools"),
+            Command::ShowScripts => ("show-scripts", "Scripts", "Tools"),
             Command::ShowLogs => ("show-logs", "Logs and recordings", "Tools"),
             Command::Palette => ("command-palette", "Command palette", "Tools"),
             Command::ToggleSidePane => ("side-pane", "Show or hide the tools", "Tools"),
@@ -332,6 +335,8 @@ impl Command {
             Command::ShowForwards => vec![app(Key::P)],
             // Ctrl+Shift+K as in FeroSSH; ⇧⌘K on macOS (⌘K clears).
             Command::ShowKnownHosts => vec![shifted(Key::K)],
+            // Ctrl+Shift+Space as in FeroSSH.
+            Command::ShowScripts => vec![shifted(Key::Space)],
             Command::Palette => vec![app(Key::A)],
             Command::DuplicateTab => vec![app(Key::T)],
             Command::NextTab => vec![Chord::new(Mods::CTRL, Key::Tab)],

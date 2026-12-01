@@ -251,6 +251,13 @@ impl Paths {
         self.config_dir.join("profiles.toml")
     }
 
+    /// The scripts folder (Tools › Scripts): one file per script, in
+    /// folders per category, as FeroSSH's `scripts` folder.
+    #[must_use]
+    pub fn scripts(&self) -> PathBuf {
+        self.config_dir.join("scripts")
+    }
+
     /// The application settings.
     #[must_use]
     pub fn settings(&self) -> PathBuf {
