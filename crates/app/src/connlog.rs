@@ -345,6 +345,8 @@ pub fn reason(shown: &str) -> String {
 #[derive(Debug)]
 pub struct Store {
     path: PathBuf,
+    /// The master password vault, which seals the log while it is set.
+    persist: Option<std::sync::Arc<crate::vault::Persist>>,
     log: Log,
     /// Why the file could not be read or written last, if it could not.
     pub error: Option<String>,
@@ -352,10 +354,12 @@ pub struct Store {
 
 impl Store {
     /// The log at `path` (empty if there is none yet).
+    #[cfg(test)]
     #[must_use]
     pub fn open(path: PathBuf) -> Self {
         let mut s = Store {
             path,
+            persist: None,
             log: Log::default(),
             error: None,
         };
@@ -363,10 +367,31 @@ impl Store {
         s
     }
 
+    /// The log through `persist`: sealed while a master password is set.
+    #[must_use]
+    pub fn persisted(persist: std::sync::Arc<crate::vault::Persist>) -> Self {
+        let mut s = Store {
+            path: persist.paths().connection_log.clone(),
+            persist: Some(persist),
+            log: Log::default(),
+            error: None,
+        };
+        s.reload();
+        s
+    }
+
+    /// The vault, while one is set.
+    fn sealed(&self) -> Option<&crate::vault::Persist> {
+        self.persist.as_deref().filter(|p| p.is_vault())
+    }
+
     /// Where the file is.
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> PathBuf {
+        match self.sealed() {
+            Some(p) => p.log_path(),
+            None => self.path.clone(),
+        }
     }
 
     /// The entries, oldest first.
@@ -377,6 +402,16 @@ impl Store {
 
     /// Read the file again.
     pub fn reload(&mut self) {
+        if let Some(p) = self.sealed() {
+            match p.read_log() {
+                Ok(t) => {
+                    self.log = t.as_deref().map(Log::parse).unwrap_or_default();
+                    self.error = None;
+                }
+                Err(e) => self.error = Some(format!("{}: {e}", p.log_path().display())),
+            }
+            return;
+        }
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
                 self.log = Log::parse(&text);
@@ -392,6 +427,15 @@ impl Store {
 
     /// Add `entry`: to the file at its end, and to the log in memory.
     pub fn add(&mut self, entry: &Entry) {
+        if self.sealed().is_some() {
+            // Sealed, the file is written whole: what other windows added
+            // since is read first.
+            self.reload();
+            self.log.push(entry);
+            let r = self.rewrite();
+            self.error = r.err().map(|e| format!("{}: {e}", self.path().display()));
+            return;
+        }
         self.log.push(entry);
         // An append is one write of one line; the file is written whole
         // only when it has grown well past its limit.
@@ -418,6 +462,11 @@ impl Store {
     }
 
     fn rewrite(&self) -> std::io::Result<()> {
+        if let Some(p) = self.sealed()
+            && p.write_sealed_log(&self.log.to_text())?
+        {
+            return Ok(());
+        }
         feroshell_platform::write_file_atomic(&self.path, self.log.to_text().as_bytes())?;
         private(&self.path)
     }
