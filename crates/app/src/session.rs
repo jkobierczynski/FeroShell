@@ -431,6 +431,8 @@ pub struct TmuxView {
     pub windows: Vec<TmuxWindow>,
     /// The session's active window.
     pub active_window: Option<WindowId>,
+    /// The server's sessions, once listed (Switch tmux session).
+    pub sessions: Option<Vec<String>>,
 }
 
 /// Something for tmux to do.
@@ -452,6 +454,14 @@ pub enum TmuxCmd {
     KillWindow(WindowId),
     /// Leave control mode; the tmux session keeps running.
     Detach,
+    /// List the server's sessions (into [`TmuxView::sessions`]).
+    ListSessions,
+    /// Attach to another session.
+    SwitchSession(String),
+    /// Start a new session and attach to it.
+    NewSession,
+    /// Detach the session's other clients.
+    DetachOthers,
 }
 
 enum Cmd {
@@ -1014,6 +1024,36 @@ impl SessionHandle {
             cmd: self.cmd.clone(),
             shared: self.shared.clone(),
         })
+    }
+
+    /// Session › tmux › Attach tmux: start tmux in control mode in this
+    /// shell, attached to the profile's tmux session or `main` (made if
+    /// missing), as the user would type it. Nothing in control mode
+    /// already or on a full-screen program (the line would go to it).
+    pub fn attach_tmux(&self, profile: &Profile) -> Result<(), &'static str> {
+        if self.tmux().is_some() {
+            return Err("This tab is already attached to tmux");
+        }
+        if !matches!(self.status(), Status::Connected(_)) {
+            return Err("Attach tmux needs a connected shell");
+        }
+        if self
+            .terminal()
+            .term()
+            .mode()
+            .contains(fero_core::term::alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            return Err("A full-screen program is running; leave it first, then Attach tmux");
+        }
+        let line = profile
+            .tmux_command()
+            .unwrap_or_else(|| "tmux -CC new-session -A -s main".to_owned());
+        // Ctrl+U first: whatever was half typed at the prompt goes.
+        let mut bytes = vec![0x15];
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\r');
+        self.send(bytes);
+        Ok(())
     }
 
     /// Ask tmux to do something (control mode only).
@@ -2215,6 +2255,10 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
         TmuxCmd::KillPane(p) => c.kill_pane(p),
         TmuxCmd::KillWindow(w) => c.kill_window(w),
         TmuxCmd::Detach => c.detach(),
+        TmuxCmd::ListSessions => c.list_sessions(),
+        TmuxCmd::SwitchSession(s) => c.switch_session(&s),
+        TmuxCmd::NewSession => c.new_session(),
+        TmuxCmd::DetachOthers => c.detach_others(),
     }
 }
 
@@ -2340,6 +2384,16 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
             }
         }
         E::CommandFailed { message, .. } => shared.notice(format!("tmux: {message}")),
+        E::Sessions(names) => {
+            if let Some(v) = lock(&shared.tmux).as_mut() {
+                v.sessions = Some(names);
+            }
+        }
+        E::DetachedOthers(n) => shared.notice(match n {
+            0 => "No other clients were attached to this tmux session".to_owned(),
+            1 => "Detached 1 other client from this tmux session".to_owned(),
+            n => format!("Detached {n} other clients from this tmux session"),
+        }),
         E::Message(m) => shared.notice(format!("tmux: {m}")),
         _ => {}
     }
