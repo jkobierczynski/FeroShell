@@ -39,6 +39,8 @@ pub struct Settings {
     /// Enter keeps echoed command lines in an encrypted per-host history.
     /// Off unless turned on.
     pub command_suggestions: bool,
+    /// Edit › Right-click pastes, as in PuTTY.
+    pub right_click_paste: bool,
     /// File › Reconnect automatically: log in again by itself when a
     /// connection drops (for profiles that allow it, the default).
     pub auto_reconnect: bool,
@@ -192,6 +194,7 @@ impl Default for Settings {
             scrollback_lines: 10_000,
             copy_on_select: false,
             command_suggestions: false,
+            right_click_paste: false,
             auto_reconnect: true,
             allow_title_change: true,
             desktop_notifications: true,

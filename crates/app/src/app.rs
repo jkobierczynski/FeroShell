@@ -372,6 +372,7 @@ enum Modal {
 struct MenuTicks {
     copy_on_select: bool,
     suggest: bool,
+    right_click_paste: bool,
     auto_reconnect: bool,
     tools_rail: bool,
     tools_pinned: bool,
@@ -655,6 +656,10 @@ enum Action {
     StopAtMatch(u64),
     /// Edit › Follow new output.
     FollowOutput,
+    /// Edit › Save selection as script….
+    SaveSelectionScript,
+    /// Edit › Right-click pastes, from the palette.
+    ToggleRightClickPaste,
     /// Edit › Clear scrollback.
     ClearScrollback,
     /// Edit › Clear command history: the active terminal's host (`false`)
@@ -3265,6 +3270,8 @@ impl App {
                 tab?;
                 Action::FollowOutput
             }
+            Command::SaveSelectionScript => Action::SaveSelectionScript,
+            Command::RightClickPaste => Action::ToggleRightClickPaste,
             Command::ClearScrollback => {
                 tab?;
                 Action::ClearScrollback
@@ -3484,6 +3491,7 @@ impl App {
         let mut ticks = MenuTicks {
             copy_on_select: st.copy_on_select,
             suggest: st.command_suggestions,
+            right_click_paste: st.right_click_paste,
             auto_reconnect: st.auto_reconnect,
             tools_rail: st.tools_rail,
             tools_pinned: st.tools_pinned,
@@ -3665,7 +3673,16 @@ impl App {
                     has_tab,
                     Action::SelectAll,
                 );
+                act(
+                    ui,
+                    "Save selection as script…",
+                    k(Command::SaveSelectionScript),
+                    has_tab,
+                    Action::SaveSelectionScript,
+                );
                 ui.checkbox(&mut ticks.copy_on_select, "Copy on select");
+                ui.checkbox(&mut ticks.right_click_paste, "Right-click pastes")
+                    .on_hover_text("As in PuTTY; Shift+right click brings up the menu");
                 ui.separator();
                 ui.checkbox(&mut ticks.suggest, "Suggest commands as you type")
                     .on_hover_text(
@@ -4353,6 +4370,7 @@ impl App {
         let st = &mut self.settings.settings;
         st.copy_on_select = ticks.copy_on_select;
         st.command_suggestions = ticks.suggest;
+        st.right_click_paste = ticks.right_click_paste;
         st.auto_reconnect = ticks.auto_reconnect;
         st.tools_rail = ticks.tools_rail;
         st.tools_pinned = ticks.tools_pinned;
@@ -5032,7 +5050,10 @@ impl App {
     ) -> bool {
         let font = self.font_of(index);
         let theme = self.theme_of(index);
-        let copy_on_select = self.settings.settings.copy_on_select;
+        let habits = crate::view::Habits {
+            copy_on_select: self.settings.settings.copy_on_select,
+            right_click_paste: self.settings.settings.right_click_paste,
+        };
         let histories = self
             .settings
             .settings
@@ -5095,7 +5116,7 @@ impl App {
                 &w,
                 &font,
                 keyboard && !status.is_finished(),
-                copy_on_select,
+                habits,
                 broadcast_to,
                 true,
             ),
@@ -5112,7 +5133,7 @@ impl App {
                         w,
                         &font,
                         keyboard,
-                        copy_on_select,
+                        habits,
                         broadcast_to,
                         false,
                     ),
@@ -5143,7 +5164,7 @@ impl App {
                 },
                 &font,
                 keyboard && !status.is_finished(),
-                copy_on_select,
+                habits,
             ),
         };
         let clicked = out.clicked;
@@ -6219,6 +6240,34 @@ impl App {
                     }
                 }
                 Action::StopAtMatch(id) => self.ask_stop_at(id),
+                Action::SaveSelectionScript => {
+                    let text = self
+                        .tabs
+                        .get_mut(self.active)
+                        .and_then(|t| match t.tmux_focus() {
+                            Some((_, p)) => t
+                                .session
+                                .tmux_pane(p)
+                                .and_then(|io| t.tmux.view_mut(p).selected_text(&io)),
+                            None => t.view.selected_text(&t.session),
+                        });
+                    if !text.is_some_and(|t| self.scripts_page.new_from(&t)) {
+                        self.toast(
+                            "Select the text for the script in a terminal first, then use \
+                             Edit › Save selection as script",
+                        );
+                    }
+                }
+                Action::ToggleRightClickPaste => {
+                    let st = &mut self.settings.settings;
+                    st.right_click_paste = !st.right_click_paste;
+                    let on = st.right_click_paste;
+                    self.toast(if on {
+                        "A right click pastes (Shift+right click: the menu)"
+                    } else {
+                        "A right click brings up the menu"
+                    });
+                }
                 Action::FollowOutput => {
                     if let Some(t) = self.tabs.get(self.active) {
                         let pane = t.tmux_focus().map(|(_, p)| p);

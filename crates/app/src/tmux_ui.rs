@@ -132,7 +132,7 @@ impl TmuxTab {
         window: &TmuxWindow,
         font: &FontId,
         keyboard: bool,
-        copy_on_select: bool,
+        habits: crate::view::Habits,
         broadcast_to: &[Box<dyn crate::view::TermIo>],
         own_size: bool,
     ) -> ViewOutput {
@@ -208,7 +208,7 @@ impl TmuxTab {
                 &fanout,
                 font,
                 keyboard && focused == Some(p),
-                copy_on_select,
+                habits,
             );
             out.clicked |= o.clicked;
             if o.clicked && focused != Some(p) {
