@@ -155,6 +155,7 @@ impl App {
             name: None,
             // Logged as the gateway's connection, not again.
             hidden_from: None,
+            no_wrap: false,
             connlog: TabLog {
                 generation: 0,
                 up_since: None,

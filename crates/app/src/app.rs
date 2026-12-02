@@ -168,6 +168,9 @@ struct Tab {
     connlog: TabLog,
     /// Where it was when it was hidden, to show it there again.
     hidden_from: Option<HiddenFrom>,
+    /// Word wrap is off in this pane (Window › Word wrap in this pane):
+    /// long lines stay one row, scrolled across.
+    no_wrap: bool,
 }
 
 /// Where a hidden terminal was: its place in its tab's split, and the
@@ -523,6 +526,7 @@ const PANE_RECEIVE: u32 = 5;
 const PANE_CLOSE: u32 = 6;
 const PANE_RENAME: u32 = 9;
 const PANE_HIDE: u32 = 10;
+const PANE_WRAP: u32 = 11;
 const VIEW_MENU_BAR: u32 = 7;
 const VIEW_FULL_SCREEN: u32 = 8;
 /// "Move to tab" entries: this plus the index in `pane_menu_targets`.
@@ -673,6 +677,8 @@ enum Action {
     Broadcast(Scope),
     /// Leave a terminal out of broadcasts, or take it back.
     ToggleReceive(u64),
+    /// Word wrap in this pane on or off.
+    ToggleWrap(u64),
     /// Move a pane somewhere else.
     MovePane(u64, Drop),
     /// Move all panes of a tab (by group) into another tab.
@@ -1304,6 +1310,7 @@ impl App {
             name: None,
             connlog: TabLog::default(),
             hidden_from: None,
+            no_wrap: false,
         };
         self.layouts.insert(tab.group, Layout::single(tab.id));
         self.tabs.push(tab);
@@ -1661,6 +1668,7 @@ impl App {
             name: None,
             connlog: TabLog::default(),
             hidden_from: None,
+            no_wrap: false,
         }
     }
 
@@ -3356,6 +3364,7 @@ impl App {
                 Action::MovePane(id?, Drop::NewTab)
             }
             Command::ShowLastHidden => Action::Show(self.hidden.last()?.id),
+            Command::WordWrap => Action::ToggleWrap(id?),
             Command::OpenDownloadFolder => Action::OpenDownloadFolder,
         })
     }
@@ -3367,6 +3376,12 @@ impl App {
         let has_tab = !self.tabs.is_empty();
         let mut chosen_scope = None;
         let mut log_click = false;
+        let mut wrap_click = false;
+        let mut wraps = self.active_tab().is_none_or(|t| !t.no_wrap);
+        let wrap_label = match keymap.menu_label(Command::WordWrap) {
+            Some(key) => format!("Word wrap in this pane    {key}"),
+            None => "Word wrap in this pane".to_owned(),
+        };
         let mut rec_click = false;
         let split = self.active_is_split();
         let own_size = self
@@ -3818,6 +3833,21 @@ impl App {
                     !self.hidden.is_empty(),
                     Action::Show(self.hidden.last().map_or(0, |t| t.id)),
                 );
+                if ui
+                    .add_enabled(
+                        has_tab,
+                        egui::Checkbox::new(&mut wraps, wrap_label.as_str()),
+                    )
+                    .on_hover_text(
+                        "Off: a line longer than the pane stays one row (up to 512 characters) \
+                         and a scroll bar along the bottom scrolls across; so do Shift+wheel \
+                         and a sideways wheel. Full-screen programs still wrap.",
+                    )
+                    .clicked()
+                {
+                    wrap_click = true;
+                    ui.close();
+                }
                 act(
                     ui,
                     "Join tab into the tab before it",
@@ -4201,6 +4231,9 @@ impl App {
             .store(ticks.zmodem, std::sync::atomic::Ordering::Relaxed);
         st.reopen_last_layout = ticks.reopen_layout;
         st.window_colours = ticks.window_colours;
+        if wrap_click && let Some(t) = self.active_tab() {
+            self.actions.push(Action::ToggleWrap(t.id));
+        }
         if log_click && let Some(t) = self.active_tab() {
             self.actions.push(Action::ToggleLog(t.id));
         }
@@ -4603,6 +4636,7 @@ impl App {
                 let mut menu = vec![
                     MenuItem::Button("Rename session…".into(), PANE_RENAME),
                     MenuItem::Button("Hide".into(), PANE_HIDE),
+                    MenuItem::Check("Word wrap".into(), !self.tabs[i].no_wrap, PANE_WRAP),
                 ];
                 let window = self.window_menu();
                 if !window.is_empty() {
@@ -4697,6 +4731,7 @@ impl App {
             MenuItem::Separator,
             MenuItem::Button("Larger text".into(), PANE_LARGER),
             MenuItem::Button("Smaller text".into(), PANE_SMALLER),
+            MenuItem::Check("Word wrap".into(), !t.no_wrap, PANE_WRAP),
         ];
         if let Some(size) = t.font_size {
             items.push(MenuItem::Button(
@@ -4757,6 +4792,7 @@ impl App {
             PANE_CLOSE => actions.push(Action::ClosePane(id)),
             PANE_RENAME => actions.push(Action::Rename(id)),
             PANE_HIDE => actions.push(Action::Hide(id)),
+            PANE_WRAP => actions.push(Action::ToggleWrap(id)),
             VIEW_MENU_BAR => actions.push(Action::ToggleMenuBar),
             VIEW_FULL_SCREEN => actions.push(Action::ToggleFullScreen),
             n if n >= PANE_INTO_TAB => {
@@ -4865,6 +4901,9 @@ impl App {
         }
         tab.tmux.theme.clone_from(&theme);
         tab.view.theme = theme;
+        // Word wrap as set for this pane (its tmux panes too).
+        tab.session.terminal().set_wrap(!tab.no_wrap);
+        tab.tmux.no_wrap = tab.no_wrap;
         let status = tab.session.status();
         let tmux = tab.session.tmux();
         // The find bar over this terminal, and its matches on screen. A
@@ -5953,6 +5992,11 @@ impl App {
                     }
                     if let Some(first) = ids.first() {
                         self.focus(*first);
+                    }
+                }
+                Action::ToggleWrap(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.tabs[i].no_wrap = !self.tabs[i].no_wrap;
                     }
                 }
                 Action::ToggleReceive(id) => {
