@@ -36,8 +36,9 @@ pub struct TmuxTab {
     /// The window shown; `None` shows the control-mode panel.
     pub window: Option<WindowId>,
     views: HashMap<PaneId, TerminalView>,
-    /// Client size sent to tmux.
-    size: Option<(u16, u16)>,
+    /// Client size sent to tmux (or, for a split window shown as a
+    /// pane, the window's size).
+    pub size: Option<(u16, u16)>,
     /// A different size seen, and since when.
     pending_size: Option<((u16, u16), Instant)>,
     /// tmux's active window when last seen, to follow changes.
@@ -47,6 +48,8 @@ pub struct TmuxTab {
     pub active: bool,
     /// The colours its panes draw with.
     pub theme: crate::theme::Theme,
+    /// Word wrap is off in its panes.
+    pub no_wrap: bool,
 }
 
 impl TmuxTab {
@@ -107,6 +110,13 @@ impl TmuxTab {
             .or(panes.first().copied())
     }
 
+    /// Give `pane` the keyboard now, as a click does; tmux is asked too
+    /// ([`TmuxCmd::SelectPane`]) and confirms a moment later.
+    pub fn focus_pane(&mut self, session: &SessionHandle, pane: PaneId) {
+        self.pending_focus = Some((pane, Instant::now()));
+        session.tmux_command(TmuxCmd::SelectPane(pane));
+    }
+
     /// The view of `pane` (for copy, paste and select all).
     pub fn view_mut(&mut self, pane: PaneId) -> &mut TerminalView {
         self.views.entry(pane).or_default()
@@ -124,6 +134,7 @@ impl TmuxTab {
         keyboard: bool,
         copy_on_select: bool,
         broadcast_to: &[Box<dyn crate::view::TermIo>],
+        own_size: bool,
     ) -> ViewOutput {
         let mut out = ViewOutput::default();
         let ctx = ui.ctx().clone();
@@ -143,7 +154,13 @@ impl TmuxTab {
             if self.size.is_none() || since.elapsed() >= RESIZE_SETTLE {
                 self.size = Some(size);
                 self.pending_size = None;
-                session.tmux_command(TmuxCmd::Resize(size.0, size.1));
+                // A window shown as a native pane is sized on its own;
+                // the gateway's windows take the client's size.
+                session.tmux_command(if own_size {
+                    TmuxCmd::ResizeWindow(window.id, size.0, size.1)
+                } else {
+                    TmuxCmd::Resize(size.0, size.1)
+                });
             } else {
                 ctx.request_repaint_after(RESIZE_SETTLE);
             }
@@ -151,8 +168,12 @@ impl TmuxTab {
         let Some(layout) = &window.layout else {
             return out;
         };
-        ui.painter()
-            .rect_filled(area, 0.0, ui.visuals().extreme_bg_color);
+        ui.painter().rect_filled(area, 0.0, {
+            // The theme's background, so the cells left over below and
+            // right of tmux's panes and the gaps between them match.
+            let bg = self.theme.background;
+            Color32::from_rgb(bg.0, bg.1, bg.2)
+        });
         let focused = self.focused(window);
         let pane_rect = |l: &Layout| {
             Rect::from_min_size(
@@ -170,6 +191,7 @@ impl TmuxTab {
             let Some(io) = session.tmux_pane(p) else {
                 continue;
             };
+            crate::view::TermIo::terminal(&io).set_wrap(!self.no_wrap);
             let view = self.views.entry(p).or_default();
             view.theme.clone_from(&self.theme);
             let fanout = crate::broadcast::Fanout {

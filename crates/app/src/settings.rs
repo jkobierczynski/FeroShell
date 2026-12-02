@@ -93,6 +93,10 @@ pub struct Settings {
     /// Offer ZMODEM transfers (`rz`/`sz`) in terminals. Off by default:
     /// any output could start one, and every one is asked about.
     pub zmodem: bool,
+    /// In panes of a tmux session, the tmux prefix then a window or pane
+    /// key (`c`, `%`, `n`, an arrow …) works FeroShell's tabs and panes
+    /// (Session › tmux › Use tmux keybindings). Off by default.
+    pub tmux_keybindings: bool,
     /// Keys changed in the key bindings editor (only those that differ
     /// from the defaults).
     pub key_bindings: crate::keys::KeyOverrides,
@@ -204,6 +208,7 @@ impl Default for Settings {
             log_format: crate::logging::LogFormat::Text,
             log_timestamps: false,
             zmodem: false,
+            tmux_keybindings: false,
             key_bindings: crate::keys::KeyOverrides::new(),
             palette_recent: Vec::new(),
             recent: Vec::new(),

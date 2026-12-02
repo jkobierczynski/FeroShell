@@ -139,6 +139,78 @@ pub struct TerminalView {
     jumped: Option<(u64, Instant)>,
     /// The find bar's current match.
     pub current_mark: Option<crate::find::Hit>,
+    /// The match last scrolled across to (word wrap off).
+    revealed_mark: Option<crate::find::Hit>,
+    /// Shift+wheel or a sideways wheel not yet worth a whole column.
+    hscroll_acc: f32,
+    /// A scroll bar's thumb being dragged: which, and where in the thumb
+    /// it was grabbed (points from its start).
+    bar_drag: Option<(Bar, f32)>,
+    /// Gliding through the scrollback to a place right-clicked on the
+    /// scroll bar.
+    glide: Option<Glide>,
+}
+
+/// A glide through the scrollback: from one view offset (lines back from
+/// the bottom) to another, along an S-curve.
+#[derive(Debug, Clone, Copy)]
+struct Glide {
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+/// How long a glide takes, in seconds.
+const GLIDE_SECS: f32 = 2.5;
+/// How near the right edge, in points, the pointer shows the scroll bar.
+const NEAR_EDGE: f32 = 24.0;
+
+/// An S-curve from 0 to 1 over `t` in 0..=1: slow, fast, slow (a
+/// logistic curve, stretched to start at 0 and end at 1).
+fn sigmoid(t: f32) -> f32 {
+    const K: f32 = 10.0;
+    let f = |x: f32| 1.0 / (1.0 + (-K * (x - 0.5)).exp());
+    ((f(t) - f(0.0)) / (f(1.0) - f(0.0))).clamp(0.0, 1.0)
+}
+
+/// Scroll terminal `t` so the view is `offset` lines back from the bottom.
+fn scroll_to(t: &mut fero_core::term::Terminal, frame: &Frame, offset: usize) {
+    let now = t.term().grid().display_offset();
+    let offset = offset.min(frame.history);
+    let d = i32::try_from(offset).unwrap_or(0) - i32::try_from(now).unwrap_or(0);
+    if d != 0 {
+        t.scroll(d);
+    }
+}
+
+/// A terminal's scroll bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bar {
+    /// Through the scrollback, on the right.
+    Vertical,
+    /// Across long lines (word wrap off), along the bottom.
+    Horizontal,
+}
+
+/// How thick a scroll bar is, and its thumb's least length, in points.
+const BAR: f32 = 8.0;
+const THUMB_MIN: f32 = 24.0;
+
+/// A thumb `len` long at `pos` (both shares of the track, 0..=1) on
+/// `track`, along `bar`'s direction.
+fn thumb_rect(track: Rect, bar: Bar, len: f32, pos: f32) -> Rect {
+    match bar {
+        Bar::Vertical => {
+            let h = (track.height() * len).max(THUMB_MIN).min(track.height());
+            let y = track.min.y + (track.height() - h) * pos;
+            Rect::from_min_size(Pos2::new(track.min.x, y), Vec2::new(track.width(), h))
+        }
+        Bar::Horizontal => {
+            let w = (track.width() * len).max(THUMB_MIN).min(track.width());
+            let x = track.min.x + (track.width() - w) * pos;
+            Rect::from_min_size(Pos2::new(x, track.min.y), Vec2::new(w, track.height()))
+        }
+    }
 }
 
 /// Cell size in points. The width is the font's exact advance (runs are laid
@@ -324,6 +396,16 @@ impl TerminalView {
             &self.theme,
         );
         paint(ui.painter(), &frame, area, cell, font);
+        // The find bar moved to a match out of view across: show it.
+        if self.current_mark != self.revealed_mark {
+            self.revealed_mark = self.current_mark;
+            if let Some(h) = self.current_mark
+                && !frame.wraps
+            {
+                session.terminal().reveal_column(h.start.1);
+            }
+        }
+        let on_bar = self.scroll_bars(ui, response.id, session, &frame, area);
         let hovered_link = self.link_hover(ui, &response, &frame, area, cell);
         self.paint_prompts(ui, &response, &frame, area, cell);
         if self.stopped_notice(ui, area) {
@@ -350,6 +432,11 @@ impl TerminalView {
             self.keyboard(&ctx, session, &frame, &mut out);
         }
         if claimed {
+            self.dragging = false;
+        } else if on_bar {
+            // The scroll bar has the pointer: no selection, no clicks for
+            // the program; the wheel still scrolls.
+            self.pointer(&ctx, session, &frame, area, cell, copy_on_select, &mut out);
             self.dragging = false;
         } else {
             self.pointer(&ctx, session, &frame, area, cell, copy_on_select, &mut out);
@@ -393,7 +480,7 @@ impl TerminalView {
                 anchor: GridPoint { line, col: 0 },
                 head: GridPoint {
                     line,
-                    col: t.cols().saturating_sub(1),
+                    col: t.grid_columns().saturating_sub(1),
                 },
             }
             .text(&t)
@@ -540,6 +627,24 @@ impl TerminalView {
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
         let mut bytes = Vec::new();
         let mac = cfg!(target_os = "macos");
+        // Typing brings the cursor back into view (word wrap off,
+        // scrolled across).
+        if events
+            .iter()
+            .any(|e| matches!(e, Event::Text(_) | Event::Key { pressed: true, .. }))
+        {
+            self.glide = None;
+        }
+        if frame.hscroll > 0
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Text(_) | Event::Paste(_) | Event::Key { pressed: true, .. }
+                )
+            })
+        {
+            session.terminal().reveal_cursor();
+        }
         for ev in events {
             match ev {
                 Event::Text(t) => {
@@ -639,9 +744,11 @@ impl TerminalView {
                 ((rel.y / cell.y).max(0.0) as usize).min(frame.rows.saturating_sub(1)),
             )
         };
+        // Selections are in the grid's columns (word wrap off: scrolled
+        // across by `hscroll`).
         let to_grid = |pos: Pos2| {
             let (col, row) = to_cell(pos);
-            GridPoint::from_viewport(row, col, frame.display_offset)
+            GridPoint::from_viewport(row, col + frame.hscroll, frame.display_offset)
         };
         let (events, mods, hovered) = ctx.input(|i| {
             (
@@ -765,6 +872,24 @@ impl TerminalView {
                     };
                     self.zoom_acc += notches;
                 }
+                // Word wrap off: Shift+wheel or a sideways wheel scrolls
+                // across the long lines.
+                Event::MouseWheel {
+                    unit,
+                    delta,
+                    modifiers,
+                    ..
+                } if hovered
+                    && frame.line_width > frame.cols
+                    && (delta.x != 0.0 || modifiers.shift) =>
+                {
+                    let d = if delta.x == 0.0 { delta.y } else { delta.x };
+                    self.hscroll_acc -= match unit {
+                        egui::MouseWheelUnit::Line => d * 3.0,
+                        egui::MouseWheelUnit::Page => d * 20.0,
+                        egui::MouseWheelUnit::Point => d / cell.x,
+                    };
+                }
                 Event::MouseWheel { unit, delta, .. } if hovered => {
                     #[allow(clippy::cast_precision_loss)]
                     let lines = match unit {
@@ -784,8 +909,15 @@ impl TerminalView {
             out.zoom = self.zoom_acc.signum();
             self.zoom_acc = 0.0;
         }
+        let across = self.hscroll_acc.trunc();
+        if across != 0.0 {
+            self.hscroll_acc -= across;
+            #[allow(clippy::cast_possible_truncation)]
+            session.terminal().scroll_columns(across as i32);
+        }
         let whole = self.scroll_acc.trunc();
         if whole != 0.0 {
+            self.glide = None;
             self.scroll_acc -= whole;
             #[allow(clippy::cast_possible_truncation)]
             let n = whole as i32;
@@ -815,6 +947,175 @@ impl TerminalView {
         if !bytes.is_empty() {
             session.send_mouse(bytes);
         }
+    }
+
+    /// The see-through scroll bars. The one on the right moves through the
+    /// scrollback: it shows while the view is scrolled back, or while the
+    /// pointer is near the right edge (and there is scrollback, on the
+    /// main screen). The one along the bottom scrolls across long lines
+    /// (word wrap off, a line in view wider than the pane). Brighter under
+    /// the pointer. Dragging a thumb or clicking the track moves at once;
+    /// a right click on the right one's track glides there. Whether the
+    /// pointer is on (or dragging) one, so the terminal leaves the click
+    /// alone.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn scroll_bars(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        session: &dyn TermIo,
+        frame: &Frame,
+        area: Rect,
+    ) -> bool {
+        let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
+        let near_right = pointer.is_some_and(|p| area.contains(p) && p.x >= area.max.x - NEAR_EDGE);
+        let history = frame.history > 0 && !frame.mode.contains(TermMode::ALT_SCREEN);
+        let vertical = history
+            && (frame.display_offset > 0
+                || near_right
+                || self.glide.is_some()
+                || self.bar_drag.is_some_and(|(b, _)| b == Bar::Vertical));
+        if !history {
+            self.glide = None;
+        }
+        let horizontal = frame.line_width > frame.cols;
+        if !vertical && !horizontal {
+            self.bar_drag = None;
+            return false;
+        }
+        let mut on_bar = false;
+        let mut bars = Vec::new();
+        if vertical {
+            let bottom = if horizontal { BAR } else { 0.0 };
+            let track = Rect::from_min_max(
+                Pos2::new(area.max.x - BAR, area.min.y),
+                Pos2::new(area.max.x, area.max.y - bottom),
+            );
+            let total = (frame.history + frame.rows) as f32;
+            let top = (frame.history - frame.display_offset.min(frame.history)) as f32;
+            bars.push((
+                Bar::Vertical,
+                track,
+                frame.rows as f32 / total,
+                top / frame.history.max(1) as f32,
+            ));
+        }
+        if horizontal {
+            let right = if vertical { BAR } else { 0.0 };
+            let track = Rect::from_min_max(
+                Pos2::new(area.min.x, area.max.y - BAR),
+                Pos2::new(area.max.x - right, area.max.y),
+            );
+            let room = (frame.line_width - frame.cols) as f32;
+            bars.push((
+                Bar::Horizontal,
+                track,
+                frame.cols as f32 / frame.line_width as f32,
+                (frame.hscroll as f32 / room).min(1.0),
+            ));
+        }
+        for (bar, track, len, pos) in bars {
+            let thumb = thumb_rect(track, bar, len, pos);
+            let r = ui.interact(
+                track,
+                id.with(("bar", bar == Bar::Vertical)),
+                Sense::click_and_drag(),
+            );
+            let along = |p: Pos2| match bar {
+                Bar::Vertical => p.y - track.min.y,
+                Bar::Horizontal => p.x - track.min.x,
+            };
+            let (track_len, thumb_len, thumb_at) = match bar {
+                Bar::Vertical => (track.height(), thumb.height(), thumb.min.y - track.min.y),
+                Bar::Horizontal => (track.width(), thumb.width(), thumb.min.x - track.min.x),
+            };
+            // Where the thumb's start goes for a pointer at `p` held `grab`
+            // into it, as a share of the track.
+            let share_at = |p: Pos2, grab: f32| {
+                ((along(p) - grab) / (track_len - thumb_len).max(1.0)).clamp(0.0, 1.0)
+            };
+            if r.drag_started() || r.clicked() {
+                let p = pointer.map_or(0.0, along);
+                // On the thumb: drag it from where it was taken; on the
+                // track: the thumb's middle jumps there.
+                let grab = if (thumb_at..thumb_at + thumb_len).contains(&p) {
+                    p - thumb_at
+                } else {
+                    thumb_len / 2.0
+                };
+                self.bar_drag = Some((bar, grab));
+                self.glide = None;
+            }
+            if bar == Bar::Vertical
+                && r.secondary_clicked()
+                && let Some(p) = pointer
+            {
+                // Right click: glide so the thumb's middle comes there.
+                let share = share_at(p, thumb_len / 2.0);
+                let to = frame.history as f32 * (1.0 - share);
+                self.glide = Some(Glide {
+                    from: frame.display_offset as f32,
+                    to,
+                    since: Instant::now(),
+                });
+                self.bar_drag = None;
+            }
+            let dragging = self.bar_drag.is_some_and(|(b, _)| b == bar);
+            if dragging && let Some(p) = pointer {
+                let grab = self.bar_drag.map_or(0.0, |(_, g)| g);
+                let share = share_at(p, grab);
+                let mut t = session.terminal();
+                match bar {
+                    Bar::Vertical => {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let top = (share * frame.history as f32).round() as usize;
+                        scroll_to(&mut t, frame, frame.history - top.min(frame.history));
+                    }
+                    Bar::Horizontal => {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let col = (share * (frame.line_width - frame.cols) as f32).round() as usize;
+                        t.set_hscroll(col);
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+            if dragging && !r.dragged() && !r.drag_started() && !r.clicked() {
+                self.bar_drag = None;
+            }
+            let hot = dragging || r.hovered();
+            on_bar |= hot || r.is_pointer_button_down_on();
+            let alpha = if hot { 150 } else { 60 };
+            let bg = frame.background;
+            // Light on dark themes, dark on light ones.
+            let light = u16::from(bg.0) + u16::from(bg.1) + u16::from(bg.2) < 384;
+            let shade = if light { 220 } else { 40 };
+            let painter = ui.painter();
+            if hot {
+                painter.rect_filled(
+                    track,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(shade, shade, shade, 25),
+                );
+            }
+            painter.rect_filled(
+                thumb.shrink(1.0),
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(shade, shade, shade, alpha),
+            );
+        }
+        // A glide under way: the next step.
+        if let Some(g) = self.glide {
+            let t = g.since.elapsed().as_secs_f32() / GLIDE_SECS;
+            let at = g.from + (g.to - g.from) * sigmoid(t.min(1.0));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            scroll_to(&mut session.terminal(), frame, at.round().max(0.0) as usize);
+            if t >= 1.0 {
+                self.glide = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+        on_bar
     }
 
     fn context_menu(
@@ -1095,5 +1396,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn glides_slow_fast_slow() {
+        assert!(sigmoid(0.0).abs() < 1e-6);
+        assert!((sigmoid(1.0) - 1.0).abs() < 1e-6);
+        assert!((sigmoid(0.5) - 0.5).abs() < 1e-6);
+        // Slow at both ends, fast in the middle.
+        let step = |a: f32, b: f32| sigmoid(b) - sigmoid(a);
+        assert!(step(0.0, 0.1) < 0.03);
+        assert!(step(0.45, 0.55) > 0.2);
+        assert!(step(0.9, 1.0) < 0.03);
+        let mut last = 0.0;
+        for i in 1..=100 {
+            #[allow(clippy::cast_precision_loss)]
+            let v = sigmoid(i as f32 / 100.0);
+            assert!(v >= last);
+            last = v;
+        }
+    }
+
+    #[test]
+    fn thumbs_stay_on_their_track() {
+        let track = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(8.0, 200.0));
+        let t = thumb_rect(track, Bar::Vertical, 0.01, 1.0);
+        assert!(
+            (t.height() - THUMB_MIN).abs() < 1e-3,
+            "never thinner than the least"
+        );
+        assert!((t.max.y - 200.0).abs() < 1e-3);
+        let t = thumb_rect(track, Bar::Vertical, 0.5, 0.0);
+        assert_eq!((t.min.y, t.height()), (0.0, 100.0));
     }
 }

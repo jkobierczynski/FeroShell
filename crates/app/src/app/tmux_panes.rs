@@ -65,21 +65,25 @@ pub(super) struct SyncState {
     fonts: HashMap<WindowId, String>,
 }
 
-/// A split asked of tmux: the window it opens goes beside `target`.
+/// A split asked of tmux: the window it opens goes beside `target`, or
+/// (no `dir`) into a new tab of its own that takes the keyboard (prefix
+/// `c`, asked from `target`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingSplit {
     pub target: u64,
-    pub dir: Dir,
+    pub dir: Option<Dir>,
     pub since: Instant,
 }
 
 /// Where a window that tmux opened goes.
-#[derive(Debug, Clone, Copy)]
-enum Place {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
     /// Beside this pane.
     Beside(u64, Dir),
     /// In a tab of its own.
     NewTab,
+    /// In a tab of its own, asked for here: it takes the keyboard.
+    OwnTab,
 }
 
 impl App {
@@ -150,6 +154,8 @@ impl App {
             find: None,
             name: None,
             // Logged as the gateway's connection, not again.
+            hidden_from: None,
+            no_wrap: false,
             connlog: TabLog {
                 generation: 0,
                 up_since: None,
@@ -246,13 +252,38 @@ impl App {
             self.restore_gateway(gateway);
             return;
         };
+        // A pane whose tmux pane left its window (another client split
+        // the window, then closed the first pane): show what is left.
+        let gw = &self.tmux_gateways[g].session;
+        let mut relink = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let (Some(w), Some(p)) = (t.session.tmux_link(), t.session.tmux_pane_link()) else {
+                continue;
+            };
+            if !t.session.same_connection(gw) {
+                continue;
+            }
+            let gone = view
+                .window(w)
+                .and_then(|w| w.layout.as_ref())
+                .is_some_and(|l| l.find(p).is_none());
+            if gone && let Some(h) = gw.tmux_window(w) {
+                relink.push((i, h));
+            }
+        }
+        for (i, h) in relink {
+            self.tabs[i].session = h;
+        }
         // Splits' windows.
         for (token, window) in self.tmux_gateways[g].session.take_tmux_created() {
             let place = match self.tmux_splits.remove(&token) {
-                Some(s) if self.tab_index(s.target).is_some() => Place::Beside(s.target, s.dir),
+                Some(PendingSplit { dir: None, .. }) => Place::OwnTab,
+                Some(s) if self.tab_index(s.target).is_some() => {
+                    s.dir.map_or(Place::OwnTab, |d| Place::Beside(s.target, d))
+                }
                 _ => Place::NewTab,
             };
-            self.tmux_places.insert((gateway, window), place_key(place));
+            self.tmux_places.insert((gateway, window), place);
         }
         let shown: Vec<WindowId> = self
             .tabs
@@ -274,7 +305,7 @@ impl App {
                 continue;
             }
             let place = match self.tmux_places.get(&(gateway, w.id)) {
-                Some(p) => place_of(*p),
+                Some(p) => *p,
                 // Perhaps the window a split waits for: not yet.
                 None if waiting => continue,
                 None => Place::NewTab,
@@ -333,6 +364,10 @@ impl App {
                     }
                 }
                 Place::NewTab => self.window_in_new_tab(&shell, handle),
+                Place::OwnTab => {
+                    self.window_in_new_tab(&shell, handle);
+                    self.active = self.tabs.len() - 1;
+                }
             }
         }
     }
@@ -395,7 +430,7 @@ impl App {
 
     /// Split the tmux window pane `target`: tmux opens a window (in the
     /// folder its shell is in), which goes beside it.
-    pub(super) fn split_tmux_window(&mut self, target: u64, dir: Dir) {
+    pub(super) fn split_tmux_window(&mut self, target: u64, dir: Option<Dir>) {
         let Some(i) = self.tab_index(target) else {
             return;
         };
@@ -423,6 +458,12 @@ impl App {
                 since: Instant::now(),
             },
         );
+    }
+
+    /// A new tmux window in a tab of its own, asked from the tmux window
+    /// pane `from`; it takes the keyboard when it comes.
+    pub(super) fn new_tmux_window_tab(&mut self, from: u64) {
+        self.split_tmux_window(from, None);
     }
 }
 
@@ -800,23 +841,6 @@ impl Look {
             font_size: t.font_size,
             theme: t.theme.clone(),
         }
-    }
-}
-
-/// [`Place`] as kept in [`App::tmux_places`].
-pub(super) type PlaceKey = Option<(u64, Dir)>;
-
-fn place_key(p: Place) -> PlaceKey {
-    match p {
-        Place::Beside(t, d) => Some((t, d)),
-        Place::NewTab => None,
-    }
-}
-
-fn place_of(k: PlaceKey) -> Place {
-    match k {
-        Some((t, d)) => Place::Beside(t, d),
-        None => Place::NewTab,
     }
 }
 

@@ -34,6 +34,7 @@ use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview,
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 
+mod tmux_keys;
 mod tmux_panes;
 use crate::view::TerminalView;
 use crate::view::{MenuItem, TermIo};
@@ -165,6 +166,19 @@ struct Tab {
     name: Option<String>,
     /// What the connection log has of this terminal's connection.
     connlog: TabLog,
+    /// Where it was when it was hidden, to show it there again.
+    hidden_from: Option<HiddenFrom>,
+    /// Word wrap is off in this pane (Window › Word wrap in this pane):
+    /// long lines stay one row, scrolled across.
+    no_wrap: bool,
+}
+
+/// Where a hidden terminal was: its place in its tab's split, and the
+/// tab's place in the tab bar.
+#[derive(Debug, Clone)]
+struct HiddenFrom {
+    spot: Option<crate::splits::Spot>,
+    tab_at: usize,
 }
 
 /// Where a terminal's connection is in the connection log.
@@ -317,6 +331,11 @@ impl Tab {
 
     /// The shown tmux window and its focused pane, in control mode.
     fn tmux_focus(&self) -> Option<(WindowId, PaneId)> {
+        // A tmux window shown as a pane, split by tmux: its focused pane.
+        if self.session.tmux_link().is_some() {
+            let w = self.session.tmux_split_window()?;
+            return Some((w.id, self.tmux.focused(&w)?));
+        }
         let view = self.session.tmux()?;
         let id = self.tmux.window?;
         let w = view.windows.iter().find(|w| w.id == id)?;
@@ -339,6 +358,9 @@ enum Modal {
     ConfirmDetachOthers(u64),
     /// An OSC 8 link whose text does not say where it goes.
     ConfirmLink(crate::render::Link),
+    /// The tmux keybindings (prefix `?`): the help text, one key per line
+    /// with a tab before what it does.
+    TmuxKeys(String),
 }
 
 /// The settings ticked in the menus.
@@ -355,6 +377,7 @@ struct MenuTicks {
     highlight: bool,
     share: bool,
     zmodem: bool,
+    tmux_keys: bool,
     reopen_layout: bool,
     window_colours: crate::ui_colours::WindowColours,
 }
@@ -503,6 +526,7 @@ const PANE_RECEIVE: u32 = 5;
 const PANE_CLOSE: u32 = 6;
 const PANE_RENAME: u32 = 9;
 const PANE_HIDE: u32 = 10;
+const PANE_WRAP: u32 = 11;
 const VIEW_MENU_BAR: u32 = 7;
 const VIEW_FULL_SCREEN: u32 = 8;
 /// "Move to tab" entries: this plus the index in `pane_menu_targets`.
@@ -653,6 +677,8 @@ enum Action {
     Broadcast(Scope),
     /// Leave a terminal out of broadcasts, or take it back.
     ToggleReceive(u64),
+    /// Word wrap in this pane on or off.
+    ToggleWrap(u64),
     /// Move a pane somewhere else.
     MovePane(u64, Drop),
     /// Move all panes of a tab (by group) into another tab.
@@ -751,9 +777,15 @@ pub struct App {
     tmux_splits: HashMap<u64, tmux_panes::PendingSplit>,
     /// Where windows that tmux opened for a split go, until shown:
     /// (gateway, window) to (pane beside, direction) or a new tab.
-    tmux_places: HashMap<(u64, WindowId), tmux_panes::PlaceKey>,
+    tmux_places: HashMap<(u64, WindowId), tmux_panes::Place>,
     /// The layout kept in each gateway's tmux session.
     tmux_sync: HashMap<u64, tmux_panes::SyncState>,
+    /// The tmux keybindings' state (prefix pressed, repeating, the tab and
+    /// pane that had the keyboard before).
+    tmux_key_state: tmux_keys::KeyState,
+    /// Tabs (by group) showing one pane zoomed to fill them (tmux prefix
+    /// `z`): until `z` again or another pane takes the keyboard.
+    zoomed: HashMap<u64, u64>,
     /// The session manager tool's state.
     session_mgr: crate::sessions::Manager,
     /// Save layout as workspace: the name typed, and whether that name's
@@ -1055,6 +1087,8 @@ impl App {
             tmux_splits: HashMap::new(),
             tmux_places: HashMap::new(),
             tmux_sync: HashMap::new(),
+            tmux_key_state: tmux_keys::KeyState::default(),
+            zoomed: HashMap::new(),
             session_mgr: crate::sessions::Manager::default(),
             save_workspace: None,
             pending_workspace: None,
@@ -1275,6 +1309,8 @@ impl App {
             find: None,
             name: None,
             connlog: TabLog::default(),
+            hidden_from: None,
+            no_wrap: false,
         };
         self.layouts.insert(tab.group, Layout::single(tab.id));
         self.tabs.push(tab);
@@ -1631,6 +1667,8 @@ impl App {
             find: None,
             name: None,
             connlog: TabLog::default(),
+            hidden_from: None,
+            no_wrap: false,
         }
     }
 
@@ -2311,26 +2349,49 @@ impl App {
         Some(tab)
     }
 
-    /// Show terminal `id`; a hidden one goes back beside the panes it was
-    /// hidden from, or into a tab of its own when that tab is gone (or
-    /// full).
+    /// Show terminal `id`. A hidden one goes back where it was: in its
+    /// split, beside the panes it was beside, on the same side and with
+    /// the same share; if those panes are gone, beside the focused pane
+    /// of its tab; if its tab is gone (or full), in a tab of its own at
+    /// the tab's old place in the tab bar.
     fn show_terminal(&mut self, id: u64) {
         if let Some(i) = self.hidden.iter().position(|t| t.id == id) {
             let mut tab = self.hidden.remove(i);
+            let from = tab.hidden_from.take();
             let group = tab.group;
             match self.layouts.get_mut(&group) {
                 Some(l) if l.len() < MAX_PANES => {
-                    let target = l.focused;
-                    l.insert(target, &Layout::single(id), Side::Right);
+                    let back = from
+                        .as_ref()
+                        .and_then(|f| f.spot.as_ref())
+                        .is_some_and(|spot| l.put_back(id, spot));
+                    if !back {
+                        let target = l.focused;
+                        l.insert(target, &Layout::single(id), Side::Right);
+                    }
                     self.tabs.push(tab);
                     self.relocate(id, group);
                 }
-                _ => {
-                    let group = self.next_tab_id;
-                    self.next_tab_id += 1;
+                gone_or_full => {
+                    // Its own tab again (the same one, when it was alone).
+                    let group = if gone_or_full.is_none() {
+                        group
+                    } else {
+                        let g = self.next_tab_id;
+                        self.next_tab_id += 1;
+                        g
+                    };
                     tab.group = group;
                     self.layouts.insert(group, Layout::single(id));
-                    self.tabs.push(tab);
+                    let order = self.tab_groups();
+                    let at = from
+                        .and_then(|f| order.get(f.tab_at).copied())
+                        .and_then(|g| self.tabs.iter().position(|t| t.group == g))
+                        .unwrap_or(self.tabs.len());
+                    self.tabs.insert(at, tab);
+                    if self.active >= at && !self.tabs.is_empty() && at < self.tabs.len() - 1 {
+                        self.active += 1;
+                    }
                 }
             }
         }
@@ -3303,6 +3364,7 @@ impl App {
                 Action::MovePane(id?, Drop::NewTab)
             }
             Command::ShowLastHidden => Action::Show(self.hidden.last()?.id),
+            Command::WordWrap => Action::ToggleWrap(id?),
             Command::OpenDownloadFolder => Action::OpenDownloadFolder,
         })
     }
@@ -3314,6 +3376,12 @@ impl App {
         let has_tab = !self.tabs.is_empty();
         let mut chosen_scope = None;
         let mut log_click = false;
+        let mut wrap_click = false;
+        let mut wraps = self.active_tab().is_none_or(|t| !t.no_wrap);
+        let wrap_label = match keymap.menu_label(Command::WordWrap) {
+            Some(key) => format!("Word wrap in this pane    {key}"),
+            None => "Word wrap in this pane".to_owned(),
+        };
         let mut rec_click = false;
         let split = self.active_is_split();
         let own_size = self
@@ -3366,6 +3434,7 @@ impl App {
             highlight: st.highlight,
             share: st.share_connections,
             zmodem: st.zmodem,
+            tmux_keys: st.tmux_keybindings,
             reopen_layout: st.reopen_last_layout,
             window_colours: st.window_colours,
         };
@@ -3764,6 +3833,21 @@ impl App {
                     !self.hidden.is_empty(),
                     Action::Show(self.hidden.last().map_or(0, |t| t.id)),
                 );
+                if ui
+                    .add_enabled(
+                        has_tab,
+                        egui::Checkbox::new(&mut wraps, wrap_label.as_str()),
+                    )
+                    .on_hover_text(
+                        "Off: a line longer than the pane stays one row (up to 512 characters) \
+                         and a scroll bar along the bottom scrolls across; so do Shift+wheel \
+                         and a sideways wheel. Full-screen programs still wrap.",
+                    )
+                    .clicked()
+                {
+                    wrap_click = true;
+                    ui.close();
+                }
                 act(
                     ui,
                     "Join tab into the tab before it",
@@ -3995,6 +4079,14 @@ impl App {
                             );
                         }
                         ui.separator();
+                        ui.checkbox(&mut ticks.tmux_keys, "Use tmux keybindings")
+                            .on_hover_text(
+                                "In a pane of a tmux session, your tmux prefix (Ctrl+B unless \
+                                 your tmux config says otherwise) then c, %, \", n, p, an \
+                                 arrow and the other window and pane keys work the tabs and \
+                                 panes. The prefix then ? lists them.",
+                            );
+                        ui.separator();
                         act(
                             ui,
                             "Show control-mode panel",
@@ -4134,10 +4226,14 @@ impl App {
         st.highlight = ticks.highlight;
         st.share_connections = ticks.share;
         st.zmodem = ticks.zmodem;
+        st.tmux_keybindings = ticks.tmux_keys;
         self.zmodem
             .store(ticks.zmodem, std::sync::atomic::Ordering::Relaxed);
         st.reopen_last_layout = ticks.reopen_layout;
         st.window_colours = ticks.window_colours;
+        if wrap_click && let Some(t) = self.active_tab() {
+            self.actions.push(Action::ToggleWrap(t.id));
+        }
         if log_click && let Some(t) = self.active_tab() {
             self.actions.push(Action::ToggleLog(t.id));
         }
@@ -4483,6 +4579,17 @@ impl App {
             .get(&active.group)
             .cloned()
             .unwrap_or_else(|| Layout::single(active_id));
+        // A pane zoomed with tmux's `z` fills the tab while it has the
+        // keyboard.
+        let zoom = self
+            .zoomed
+            .get(&group)
+            .copied()
+            .filter(|z| *z == active_id && layout.contains(*z));
+        if zoom.is_none() {
+            self.zoomed.remove(&group);
+        }
+        let layout = zoom.map_or(layout, Layout::single);
         let split = layout.len() > 1;
         let mut area = ui.available_rect_before_wrap();
         let targets = self.broadcast_targets();
@@ -4497,7 +4604,10 @@ impl App {
             crate::view::set_pointer_claimed(ui.ctx(), self.pane_drag_busy());
         }
         // As dragged this frame.
-        let layout = self.layouts.get(&group).cloned().unwrap_or(layout);
+        let layout = match zoom {
+            Some(_) => layout,
+            None => self.layouts.get(&group).cloned().unwrap_or(layout),
+        };
         let mut clicked = None;
         self.pane_rects = layout.rects(area, gap);
         // What the panes' context menus offer to move them into.
@@ -4526,6 +4636,7 @@ impl App {
                 let mut menu = vec![
                     MenuItem::Button("Rename session…".into(), PANE_RENAME),
                     MenuItem::Button("Hide".into(), PANE_HIDE),
+                    MenuItem::Check("Word wrap".into(), !self.tabs[i].no_wrap, PANE_WRAP),
                 ];
                 let window = self.window_menu();
                 if !window.is_empty() {
@@ -4620,6 +4731,7 @@ impl App {
             MenuItem::Separator,
             MenuItem::Button("Larger text".into(), PANE_LARGER),
             MenuItem::Button("Smaller text".into(), PANE_SMALLER),
+            MenuItem::Check("Word wrap".into(), !t.no_wrap, PANE_WRAP),
         ];
         if let Some(size) = t.font_size {
             items.push(MenuItem::Button(
@@ -4680,6 +4792,7 @@ impl App {
             PANE_CLOSE => actions.push(Action::ClosePane(id)),
             PANE_RENAME => actions.push(Action::Rename(id)),
             PANE_HIDE => actions.push(Action::Hide(id)),
+            PANE_WRAP => actions.push(Action::ToggleWrap(id)),
             VIEW_MENU_BAR => actions.push(Action::ToggleMenuBar),
             VIEW_FULL_SCREEN => actions.push(Action::ToggleFullScreen),
             n if n >= PANE_INTO_TAB => {
@@ -4788,6 +4901,9 @@ impl App {
         }
         tab.tmux.theme.clone_from(&theme);
         tab.view.theme = theme;
+        // Word wrap as set for this pane (its tmux panes too).
+        tab.session.terminal().set_wrap(!tab.no_wrap);
+        tab.tmux.no_wrap = tab.no_wrap;
         let status = tab.session.status();
         let tmux = tab.session.tmux();
         // The find bar over this terminal, and its matches on screen. A
@@ -4815,8 +4931,27 @@ impl App {
             tab.view.current_mark = None;
             ui.ctx().request_repaint();
         }
-        let out = match &tmux {
-            Some(view) => {
+        // A tmux window shown as a pane that tmux has split (another client
+        // did): its panes in tmux's layout, sized as one window.
+        let split_window = tab.session.tmux_split_window();
+        if split_window.is_none() && tab.tmux.size.is_some() {
+            // Split no more: the pane sizes its window again.
+            tab.tmux.size = None;
+            tab.session.forget_size();
+        }
+        let out = match (&tmux, split_window) {
+            (_, Some(w)) => tab.tmux.show_window(
+                ui,
+                area,
+                &tab.session,
+                &w,
+                &font,
+                keyboard && !status.is_finished(),
+                copy_on_select,
+                broadcast_to,
+                true,
+            ),
+            (Some(view), None) => {
                 let window = tab
                     .tmux
                     .window
@@ -4831,6 +4966,7 @@ impl App {
                         keyboard,
                         copy_on_select,
                         broadcast_to,
+                        false,
                     ),
                     None => {
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -4850,7 +4986,7 @@ impl App {
                     }
                 }
             }
-            None => tab.view.show(
+            (None, None) => tab.view.show(
                 ui,
                 area,
                 &Fanout {
@@ -5361,6 +5497,25 @@ impl App {
                 ui.label("Licensed under the Apache License 2.0.");
                 ui.hyperlink("https://github.com/jkobierczynski/FeroShell");
             }),
+            Modal::TmuxKeys(text) => dialogs::info(ctx, "tmux-keys", |ui| {
+                let mut lines = text.split('\n');
+                ui.heading(lines.next().unwrap_or_default());
+                egui::Grid::new("tmux-keys").striped(true).show(ui, |ui| {
+                    for line in lines.by_ref() {
+                        if line.is_empty() {
+                            break;
+                        }
+                        let (k, what) = line.split_once('\t').unwrap_or((line, ""));
+                        ui.monospace(k);
+                        ui.label(what);
+                        ui.end_row();
+                    }
+                });
+                for line in lines.filter(|l| !l.is_empty()) {
+                    ui.add_space(4.0);
+                    ui.label(line);
+                }
+            }),
             Modal::Shortcuts => dialogs::info(ctx, "shortcuts", |ui| {
                 ui.heading("Keyboard shortcuts");
                 let height = (ctx.content_rect().height() - 160.0).max(200.0);
@@ -5758,7 +5913,19 @@ impl App {
                     }
                 }
                 Action::Hide(id) => {
-                    if let Some(tab) = self.detach(id) {
+                    let from = self.tab_index(id).map(|i| {
+                        let group = self.tabs[i].group;
+                        HiddenFrom {
+                            spot: self.layouts.get(&group).and_then(|l| l.spot(id)),
+                            tab_at: self
+                                .tab_groups()
+                                .iter()
+                                .position(|g| *g == group)
+                                .unwrap_or(usize::MAX),
+                        }
+                    });
+                    if let Some(mut tab) = self.detach(id) {
+                        tab.hidden_from = from;
                         self.hidden.push(tab);
                         if self.hidden.len() == 1 {
                             self.toast(
@@ -5825,6 +5992,11 @@ impl App {
                     }
                     if let Some(first) = ids.first() {
                         self.focus(*first);
+                    }
+                }
+                Action::ToggleWrap(id) => {
+                    if let Some(i) = self.tab_index(id) {
+                        self.tabs[i].no_wrap = !self.tabs[i].no_wrap;
                     }
                 }
                 Action::ToggleReceive(id) => {
@@ -5986,8 +6158,6 @@ impl App {
                     if let Some(t) = self.tabs.get(self.active) {
                         if t.playback.is_some() {
                             self.toast("A recording being played cannot be split");
-                        } else if let Some((_, p)) = t.tmux_focus() {
-                            t.session.tmux_command(TmuxCmd::Split(p, dir));
                         } else if t.session.tmux_link().is_some() {
                             // A tmux window shown as a pane: tmux opens a
                             // window, which goes beside it.
@@ -5996,7 +6166,9 @@ impl App {
                                 Split::Right => Dir::Right,
                                 Split::Down => Dir::Down,
                             };
-                            self.split_tmux_window(id, d);
+                            self.split_tmux_window(id, Some(d));
+                        } else if let Some((_, p)) = t.tmux_focus() {
+                            t.session.tmux_command(TmuxCmd::Split(p, dir));
                         } else {
                             // The same session again, beside or below, in
                             // the folder the shell is in.
@@ -6560,6 +6732,8 @@ impl eframe::App for App {
                 .active_tab()
                 .is_some_and(|t| t.session.prompt().is_some());
         if !modal_open {
+            // Before the shortcuts: the key after the tmux prefix is tmux's.
+            self.tmux_keys(&ctx);
             self.shortcuts(&ctx);
         }
         // The terminal gets the keyboard unless a text field or dialog has

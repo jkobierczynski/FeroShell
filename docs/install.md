@@ -195,6 +195,30 @@ Plain Ctrl+C, Ctrl+V and every other Ctrl/Alt combination go to the server.
 Double-click selects a word, triple-click a line. When a program uses the
 mouse (htop, vim, tmux), hold Shift to select text or open the context menu.
 
+### Scroll bars and word wrap
+
+Each pane has see-through scroll bars that get brighter under the pointer.
+The one on the right moves through the scrollback. It shows while you are
+scrolled back, or when the pointer comes near the pane's right edge (once
+there is scrollback, and not while a full-screen program such as vim, less
+or htop has the screen). Drag it, or click the track to jump; a right
+click on the track glides there instead, slowly at first and at the end,
+in about two and a half seconds (the wheel or a key stops it).
+
+**Window › Word wrap in this pane** (also *Word wrap* in the pane's
+right-click menu, and in the command palette) turns wrapping off and on
+for that pane only; every pane starts with it on. With it off, a line
+longer than the pane stays on one row instead of going on to the next,
+which keeps long log lines, tables and `ps` output readable; lines that
+had wrapped are joined again. A scroll bar along the bottom then scrolls
+across (only while a line in view is wider than the pane); so do
+Shift+wheel and a sideways wheel, and typing brings the cursor back into
+view. The server is still told the pane's width, so programs format their
+output as before; only lines they print longer than that stay whole, up to
+512 characters (the rest is cut). Full-screen programs still wrap as they
+expect. In tmux panes it works the same way, also for what the pane
+showed before FeroShell attached.
+
 ## Find, command palette and key bindings
 
 **Find** (Ctrl+Shift+F, or Edit › Find in scrollback) opens a bar at the top right of
@@ -615,8 +639,11 @@ can rewrite a log, its chain and the index together. Copy
   output and all. In a split, the other panes take its room; hiding a
   tab's only terminal (or *Hide* on the tab) hides the tab. The tab bar
   then shows *N hidden*.
-- Showing a hidden terminal puts it back beside the panes it was hidden
-  from, or in a tab of its own if that tab is gone.
+- Showing a hidden terminal puts it back where it was: in its split, on
+  the same side of the same panes and with the same share (tmux panes
+  too). If those panes have closed meanwhile it goes beside the focused
+  pane of its tab; a terminal that was a tab of its own comes back as a
+  tab at the same place in the tab bar.
 - A hidden terminal is not reconnected automatically after a drop; show
   it and use Reconnect. Quitting counts hidden terminals among those
   still connected.
@@ -1159,7 +1186,49 @@ so tmux 3.0 or later is needed on the server.
 The tab you started from shows the connection (`· tmux`); its windows follow
 it in the tab bar. Click a pane to type in it. Split with Alt+Shift+= (right)
 or Alt+Shift+- (down), open windows with the `+` next to them, and find
-the rest under Session › tmux. tmux's own key bindings (Ctrl+B …) work too.
+the rest under Session › tmux.
+
+**tmux keybindings.** In control mode tmux never sees its prefix key, so
+Ctrl+B goes to the program in the pane. If your fingers know tmux's keys,
+tick Session › tmux › Use tmux keybindings (off by default). In a pane of a
+tmux session your prefix (Ctrl+B unless your tmux config sets another;
+FeroShell asks tmux, `prefix2` too) followed by one of these keys then works
+the tabs and panes:
+
+| Key after the prefix | Does |
+|---|---|
+| `c` | New tab (a tmux window) |
+| `%` / `"` | Split right / down |
+| `n` / `p` / `l` | Next / previous / last tab |
+| `0`–`9` | Tab by number (counted from tmux's `base-index`) |
+| `o` / `;` | Next pane / last pane |
+| Arrows | Move to the pane in that direction |
+| Ctrl+arrows or Alt+arrows | Resize the pane |
+| `x` / `&` | Close the pane / the tab (asks first) |
+| `!` | Move the pane to a tab of its own |
+| `z` | Zoom the pane to fill its tab; again, or moving to another pane, brings the others back |
+| `d` / `s` or `w` | Detach / switch tmux session |
+| `[` or PageUp, PageDown | Scroll back / forward a page |
+| `:` / `f` | Command palette / find |
+| `?` | This list |
+| The prefix again | Sends the prefix to the program |
+
+Arrows, Ctrl or Alt+arrows, `[`, PageUp and PageDown repeat as in tmux:
+after the first one, press them again without the prefix within tmux's
+`repeat-time` (half a second unless your tmux config sets another). Any
+other key after the prefix does nothing, as in tmux. In tmux layout (tmux
+older than 3.3, or a session FeroSSH keeps in tmux layout) the pane keys
+act on tmux's own panes; resize, zoom and `!` are not available there.
+They never act in a plain SSH tab, which may run a tmux of its own.
+
+With tmux 3.3 or later every tmux window is one pane in FeroShell, sized on
+its own. A window that tmux itself splits (another client ran
+`split-window`, or a plain tmux client is attached too) is shown in that
+pane with tmux's own layout: its panes side by side or stacked as tmux has
+them, with a thin border between, and sized as one window. Click a pane to
+type in it; closing a pane, splitting (a new window beside it) and the tmux
+keybindings work as anywhere else. When the other panes close, it is one
+pane again.
 
 **Detach** (Session › tmux) leaves the tmux session running on the server.
 If the connection drops, Reconnect attaches to the same session again, with

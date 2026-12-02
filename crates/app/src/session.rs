@@ -444,6 +444,9 @@ pub struct TmuxView {
     /// Whether the saved layout has been read since attaching (it is read
     /// before the windows are listed).
     pub options_read: bool,
+    /// The session's key settings, as tmux expands
+    /// [`fero_core::tmux::KEYS_FORMAT`] (`C-b None 0 500`), once read.
+    pub keys: Option<String>,
 }
 
 impl TmuxView {
@@ -1063,6 +1066,25 @@ impl SessionHandle {
         self.link.map(|(_, p)| p)
     }
 
+    /// The tmux window this pane shows, when tmux has split it into more
+    /// than one pane (another client did, or an older FeroSSH): it is
+    /// then shown in tmux's own layout.
+    #[must_use]
+    pub fn tmux_split_window(&self) -> Option<TmuxWindow> {
+        let (w, _) = self.link?;
+        let tmux = lock(&self.shared.tmux);
+        let window = tmux.as_ref()?.window(w)?;
+        (window.layout.as_ref()?.panes().len() > 1).then(|| window.clone())
+    }
+
+    /// Forget the size last sent, so the next [`TermIo::resize`] sends it
+    /// again (after tmux's layout sized the window).
+    ///
+    /// [`TermIo::resize`]: crate::view::TermIo::resize
+    pub fn forget_size(&self) {
+        *lock(&self.size) = (0, 0);
+    }
+
     /// Whether `other` is a pane on the same connection (the gateway or
     /// another of its windows).
     #[must_use]
@@ -1137,7 +1159,7 @@ impl SessionHandle {
                 anchor: crate::selection::GridPoint { line: row, col: 0 },
                 head: crate::selection::GridPoint {
                     line: row,
-                    col: t.cols().saturating_sub(1),
+                    col: t.grid_columns().saturating_sub(1),
                 },
             }
             .text(&t)
@@ -2490,6 +2512,13 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
                 };
             }
             lock(&shared.panes).clear();
+            // For the tmux keybindings (each session has its own prefix).
+            c.read_keys();
+        }
+        E::Keys(k) => {
+            if let Some(v) = lock(&shared.tmux).as_mut() {
+                v.keys = Some(k);
+            }
         }
         E::WindowAdded(_) | E::WindowRenamed { .. } | E::ActivePane { .. } => publish(c, shared),
         E::WindowClosed(_) => {

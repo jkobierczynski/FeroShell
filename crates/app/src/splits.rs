@@ -109,6 +109,21 @@ pub enum Shape {
     },
 }
 
+/// Where a pane was in its tab's layout ([`Layout::spot`]), to put it back
+/// there ([`Layout::put_back`]): beside the panes it shared a split with,
+/// on the same side, with the same share.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spot {
+    dir: Dir,
+    /// The pane was the split's first part (left or top).
+    first: bool,
+    ratio: f32,
+    /// The panes in the split's other part.
+    beside: Vec<u64>,
+    /// The tab's other panes then.
+    others: Vec<u64>,
+}
+
 /// The layout of one tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
@@ -401,6 +416,124 @@ impl Layout {
         set_ratio(&mut self.root, divider.split, ratio, &mut i);
     }
 
+    /// Where terminal `id` is: `None` when it is the only one.
+    #[must_use]
+    pub fn spot(&self, id: u64) -> Option<Spot> {
+        fn find(n: &Node, id: u64, all: &[u64]) -> Option<Spot> {
+            let Node::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } = n
+            else {
+                return None;
+            };
+            let spot = |first_part: bool, other: &Node| {
+                let beside = leaves(other);
+                Spot {
+                    dir: *dir,
+                    first: first_part,
+                    ratio: *ratio,
+                    others: all
+                        .iter()
+                        .copied()
+                        .filter(|i| *i != id && !beside.contains(i))
+                        .collect(),
+                    beside,
+                }
+            };
+            match (&**first, &**second) {
+                (Node::Leaf(l), other) if *l == id => Some(spot(true, other)),
+                (other, Node::Leaf(l)) if *l == id => Some(spot(false, other)),
+                _ => find(first, id, all).or_else(|| find(second, id, all)),
+            }
+        }
+        find(&self.root, id, &leaves(&self.root))
+    }
+
+    /// Put terminal `id` back where `spot` says: beside the largest part
+    /// that holds the panes it was beside (those still here) and none of
+    /// the tab's other panes of then, on its old side with its old share.
+    /// Whether it went in (not when none of those panes are left, or `id`
+    /// is already here).
+    pub fn put_back(&mut self, id: u64, spot: &Spot) -> bool {
+        fn wrap(n: &mut Node, ids: &[u64], id: u64, spot: &Spot) {
+            let clean = !leaves(n).iter().any(|l| spot.others.contains(l));
+            if !clean && let Node::Split { first, second, .. } = n {
+                let (a, b) = (leaves(first), leaves(second));
+                if ids.iter().all(|i| a.contains(i)) {
+                    return wrap(first, ids, id, spot);
+                }
+                if ids.iter().all(|i| b.contains(i)) {
+                    return wrap(second, ids, id, spot);
+                }
+            }
+            let old = std::mem::replace(n, Node::Leaf(id));
+            let (first, second) = if spot.first {
+                (Node::Leaf(id), old)
+            } else {
+                (old, Node::Leaf(id))
+            };
+            *n = Node::Split {
+                dir: spot.dir,
+                ratio: spot.ratio.clamp(MIN_RATIO, 1.0 - MIN_RATIO),
+                first: Box::new(first),
+                second: Box::new(second),
+            };
+        }
+        if self.contains(id) {
+            return false;
+        }
+        let here = leaves(&self.root);
+        let ids: Vec<u64> = spot
+            .beside
+            .iter()
+            .copied()
+            .filter(|i| here.contains(i))
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        wrap(&mut self.root, &ids, id, spot);
+        true
+    }
+
+    /// Move the border nearest to terminal `id` across `toward` (tmux's
+    /// `resize-pane -L` and the like): the innermost split around it in
+    /// that axis gives its first part `step` (a share) less (left, up) or
+    /// more (right, down). Whether there was such a border.
+    pub fn nudge(&mut self, id: u64, toward: Toward, step: f32) -> bool {
+        fn find(n: &mut Node, id: u64, axis: Dir, delta: f32) -> Option<bool> {
+            match n {
+                Node::Leaf(l) => (*l == id).then_some(false),
+                Node::Split {
+                    dir,
+                    ratio,
+                    first,
+                    second,
+                } => {
+                    let done = match find(first, id, axis, delta) {
+                        Some(d) => d,
+                        None => find(second, id, axis, delta)?,
+                    };
+                    if !done && *dir == axis {
+                        *ratio = (*ratio + delta).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+                        return Some(true);
+                    }
+                    Some(done)
+                }
+            }
+        }
+        let (axis, delta) = match toward {
+            Toward::Left => (Dir::Right, -step),
+            Toward::Right => (Dir::Right, step),
+            Toward::Up => (Dir::Down, -step),
+            Toward::Down => (Dir::Down, step),
+        };
+        find(&mut self.root, id, axis, delta) == Some(true)
+    }
+
     /// The terminal next to the focused one in direction `toward`, by
     /// geometry: the nearest whose area overlaps on the other axis.
     #[must_use]
@@ -452,6 +585,18 @@ impl Layout {
     ) {
         let mut i = 0;
         walk(&self.root, area, gap, &mut i, on_divider, on_leaf);
+    }
+}
+
+/// The terminals in part `n`, in order.
+fn leaves(n: &Node) -> Vec<u64> {
+    match n {
+        Node::Leaf(id) => vec![*id],
+        Node::Split { first, second, .. } => {
+            let mut v = leaves(first);
+            v.extend(leaves(second));
+            v
+        }
     }
 }
 
@@ -544,6 +689,82 @@ mod tests {
 
     fn area() -> Rect {
         Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn nudging_moves_the_nearest_border() {
+        let mut l = Layout::single(1);
+        assert!(l.split(1, 2, Dir::Right));
+        assert!(l.split(2, 3, Dir::Down));
+        let ratio = |l: &Layout| match l.shape() {
+            Shape::Split { ratio, second, .. } => (
+                ratio,
+                match *second {
+                    Shape::Split { ratio, .. } => ratio,
+                    Shape::Pane(_) => 0.0,
+                },
+            ),
+            Shape::Pane(_) => (0.0, 0.0),
+        };
+        assert_eq!(ratio(&l), (0.5, 0.5));
+        // Pane 3 (bottom right): left moves the outer border, up the inner.
+        assert!(l.nudge(3, Toward::Left, 0.1));
+        assert!((ratio(&l).0 - 0.4).abs() < 1e-6);
+        assert!(l.nudge(3, Toward::Up, 0.1));
+        assert!((ratio(&l).1 - 0.4).abs() < 1e-6);
+        // Pane 1 has no border above or below.
+        assert!(!l.nudge(1, Toward::Down, 0.1));
+        // Never past the smallest share.
+        for _ in 0..20 {
+            l.nudge(1, Toward::Left, 0.1);
+        }
+        assert!((ratio(&l).0 - MIN_RATIO).abs() < 1e-6);
+        assert!(!l.nudge(9, Toward::Left, 0.1));
+    }
+
+    #[test]
+    fn a_hidden_pane_goes_back_where_it_was() {
+        // 1 | (2 over 3), the left part at 0.3.
+        let mut l = Layout::single(1);
+        assert!(l.split(1, 2, Dir::Right));
+        assert!(l.split(2, 3, Dir::Down));
+        l.nudge(1, Toward::Left, 0.2);
+        let before = l.shape();
+        // The left pane: beside 2 and 3, first, 0.3.
+        let spot = l.spot(1).unwrap();
+        assert!(l.remove(1));
+        assert!(l.put_back(1, &spot));
+        assert_eq!(l.shape(), before);
+        // The bottom one: below 2.
+        let spot = l.spot(3).unwrap();
+        assert!(l.remove(3));
+        assert!(!l.put_back(1, &spot), "already there");
+        assert!(l.put_back(3, &spot));
+        assert_eq!(l.shape(), before);
+        // Its neighbour went meanwhile: beside what holds the rest.
+        let spot = l.spot(3).unwrap();
+        assert!(l.remove(3));
+        assert!(l.remove(2));
+        assert!(!l.put_back(3, &spot));
+        let spot = l.spot(1);
+        assert_eq!(spot, None);
+        // A neighbour split meanwhile: beside the whole part.
+        let mut l = Layout::single(1);
+        assert!(l.split(1, 2, Dir::Right));
+        let spot = l.spot(2).unwrap();
+        assert!(l.remove(2));
+        assert!(l.split(1, 4, Dir::Down));
+        assert!(l.put_back(2, &spot));
+        let rects = l.rects(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 100.0)),
+            0.0,
+        );
+        let r2 = rects.iter().find(|(id, _)| *id == 2).unwrap().1;
+        assert!(
+            (r2.min.x - 50.0).abs() < 0.5 && (r2.height() - 100.0).abs() < 0.5,
+            "{r2:?}"
+        );
     }
 
     #[test]
