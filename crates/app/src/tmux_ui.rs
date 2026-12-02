@@ -321,6 +321,23 @@ mod tests {
                 })
                 .collect(),
             active_window: active.map(WindowId),
+            version: None,
+            ..TmuxView::default()
+        }
+    }
+
+    #[test]
+    fn native_from_tmux_3_3() {
+        let mut v = view(None, &[]);
+        assert!(!v.native(), "unknown version");
+        for (ver, native) in [
+            ("3.2a", false),
+            ("3.3", true),
+            ("3.4", true),
+            ("next-3.5", true),
+        ] {
+            v.version = Some(ver.into());
+            assert_eq!(v.native(), native, "{ver}");
         }
     }
 
