@@ -414,8 +414,19 @@ impl App {
         let t = &self.tabs[i];
         let token = self.next_tab_id;
         self.next_tab_id += 1;
-        let cwd = t.session.cwd(None).map(|c| c.path);
-        t.session.tmux_command(TmuxCmd::NewWindowFor(token, cwd));
+        // tmux knows the folder; the prompt's guess is home-relative ("."
+        // or "src" for ~/src), which tmux takes as relative to somewhere
+        // else, so only `~` itself or an absolute path of it is passed on.
+        let guess = t.session.cwd(None).and_then(|c| match c.path.as_str() {
+            "." => Some("~".to_owned()),
+            p if p.starts_with('/') => Some(c.path),
+            _ => None,
+        });
+        let cmd = match t.session.tmux_pane_link() {
+            Some(pane) => TmuxCmd::NewWindowBeside(token, pane, guess),
+            None => TmuxCmd::NewWindowFor(token, guess),
+        };
+        t.session.tmux_command(cmd);
         self.tmux_splits.insert(
             token,
             PendingSplit {
