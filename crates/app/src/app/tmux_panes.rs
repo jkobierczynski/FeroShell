@@ -60,9 +60,6 @@ pub(super) struct SyncState {
     restore_until: Option<Instant>,
     /// Windows another client opened, since when.
     foreign: HashMap<WindowId, Instant>,
-    /// Fonts FeroSSH set per window: FeroShell has none per pane, but
-    /// keeps them for FeroSSH.
-    fonts: HashMap<WindowId, String>,
 }
 
 /// A split asked of tmux: the window it opens goes beside `target`, or
@@ -150,6 +147,7 @@ impl App {
             no_broadcast: look.no_broadcast,
             font_size: look.font_size,
             theme: look.theme.clone(),
+            font: look.font.clone(),
             playback: None,
             find: None,
             name: None,
@@ -229,7 +227,6 @@ impl App {
             ..SyncState::default()
         };
         if let Some(s) = view.saved_layout.as_deref().and_then(Saved::parse) {
-            sync.fonts = fonts_of(&s);
             sync.restore_until = Some(Instant::now() + RESTORE_WAIT);
             self.tmux_sync.insert(gateway, sync);
             self.arrange(gateway, &s);
@@ -342,6 +339,7 @@ impl App {
                     let mut tab = self.window_tab(&shell, handle, Some(group));
                     tab.font_size = self.tabs[ti].font_size;
                     tab.theme.clone_from(&self.tabs[ti].theme);
+                    tab.font.clone_from(&self.tabs[ti].font);
                     let id = tab.id;
                     if let Some(l) = self.layouts.get_mut(&group)
                         && l.split(target, id, dir)
@@ -521,13 +519,14 @@ impl App {
                 saved.hidden.push(*w);
             }
         }
-        let fonts = self.tmux_sync.get(&gateway).map(|s| &s.fonts);
         for (id, w) in shown.iter().chain(&hidden) {
             let Some(t) = self.any_tab(*id) else {
                 continue;
             };
             saved.looks.entry(*w).or_insert_with(|| saved::Look {
-                font: fonts.and_then(|f| f.get(w)).cloned(),
+                // FeroSSH's font names: a font not installed here is kept
+                // (drawn in the default font) for FeroSSH.
+                font: t.font.clone(),
                 size: t.font_size,
                 theme: t.theme.clone(),
                 name: t.name.clone(),
@@ -570,12 +569,8 @@ impl App {
             let Some(id) = id_of.get(w) else {
                 continue;
             };
-            if let Some(f) = &look.font
-                && let Some(s) = self.tmux_sync.get_mut(&gateway)
-            {
-                s.fonts.insert(*w, f.clone());
-            }
             if let Some(t) = self.any_tab_mut(*id) {
+                t.font.clone_from(&look.font);
                 t.font_size = look.size;
                 t.theme.clone_from(&look.theme);
                 t.name.clone_from(&look.name);
@@ -764,14 +759,6 @@ impl App {
 /// Tabs and the tmux windows they show.
 type Links = Vec<(u64, WindowId)>;
 
-/// The fonts a saved layout gives windows.
-fn fonts_of(s: &Saved) -> HashMap<WindowId, String> {
-    s.looks
-        .iter()
-        .filter_map(|(w, l)| Some((*w, l.font.clone()?)))
-        .collect()
-}
-
 /// A tab's split tree as saved: its tmux windows only (`None` if none).
 fn node_of(shape: &Shape, window_of: &HashMap<u64, WindowId>) -> Option<saved::Node> {
     match shape {
@@ -831,6 +818,7 @@ struct Look {
     no_broadcast: bool,
     font_size: Option<f32>,
     theme: Option<String>,
+    font: Option<String>,
 }
 
 impl Look {
@@ -840,6 +828,7 @@ impl Look {
             no_broadcast: t.no_broadcast,
             font_size: t.font_size,
             theme: t.theme.clone(),
+            font: t.font.clone(),
         }
     }
 }

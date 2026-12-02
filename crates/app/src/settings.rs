@@ -129,6 +129,9 @@ pub struct Settings {
     /// Themes saved for one session: saved sessions by their id, other
     /// hosts by name.
     pub session_themes: std::collections::BTreeMap<String, String>,
+    /// Fonts saved for one session (View › Font (this pane), then Save
+    /// font and theme for this host), keyed as `session_themes`.
+    pub session_fonts: std::collections::BTreeMap<String, String>,
 }
 
 /// File transfer's own settings (FeroSSH's `TransferSort`,
@@ -231,6 +234,7 @@ impl Default for Settings {
             highlight: true,
             highlight_rules: crate::highlight::HighlightRule::defaults(),
             session_themes: std::collections::BTreeMap::new(),
+            session_fonts: std::collections::BTreeMap::new(),
         }
     }
 }

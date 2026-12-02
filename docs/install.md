@@ -310,6 +310,24 @@ terminal or connecting somewhere closes it again. Settings › Tools rail
 hides the rail; the tools then open from the Tools menu, their shortcuts and
 the page row at the top of the side pane, as before.
 
+## Fonts
+
+**Settings › Font (this pane)** gives the focused pane a font of its own,
+as Theme (this pane) gives it a theme; the other panes keep theirs. The list
+is FeroSSH's eighteen monospace fonts. The five that come with Windows
+(Cascadia Mono and Code, Consolas, Lucida Console, Courier New) are first;
+they are greyed where they are not installed. A free font that is not
+installed reads *(download)* and opens its official download page.
+FeroShell sees a newly installed font after a restart. *The session's or
+default font* undoes the pick. The settings' font (Settings › All settings
+› Font) is used by every pane with no font of its own.
+
+A new split starts with the font of the pane it came from. A tmux pane's
+font is kept with the tmux layout, as FeroSSH's (FeroSSH's Windows fonts
+are kept even where they are not installed, and the pane uses the default
+font). Workspaces keep each pane's font. *Save theme for this session* in
+the Theme menu also keeps the pane's font for its session.
+
 ## Colour themes
 
 **Settings › Theme (this pane)** lists 44 themes in three columns: dark ones (GitHub Dark,
@@ -325,7 +343,7 @@ contrast or better (a test checks it). The same menu has:
 - *Back to the session's theme*: undo the pane's pick.
 - *Save theme for this session*: the focused pane's session opens in
   this theme from now on (a saved session by its id, an ssh_config host or quick connect by
-  its name).
+  its name), and in the pane's own font when it has one.
 - *Use as default theme*: for every terminal with no other theme
   (also Settings › Theme).
 - *Open themes folder*: your own themes, see below.

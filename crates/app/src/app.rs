@@ -159,6 +159,9 @@ struct Tab {
     font_size: Option<f32>,
     /// A theme picked for this terminal (View › Theme), over the session's.
     theme: Option<String>,
+    /// A font family picked for this terminal (View › Font (this pane)),
+    /// over the session's and the settings'.
+    font: Option<String>,
     /// A recording played back (no connection) from this file.
     playback: Option<std::path::PathBuf>,
     /// The find bar, while open.
@@ -636,6 +639,9 @@ enum Action {
     SetTheme(Option<String>),
     /// Keep the focused terminal's theme for its session.
     SaveSessionTheme,
+    /// View › Font (this pane): the focused pane's own font (`None`: back
+    /// to the session's or the settings').
+    SetFont(Option<String>),
     /// Make this theme the default.
     SetDefaultTheme(String),
     OpenThemesFolder,
@@ -847,6 +853,10 @@ pub struct App {
     /// Edit › Stop following at a match, while its bar is open.
     stop_bar: Option<stop_bar::StopBar>,
     font_family: String,
+    /// The pane fonts given to egui (with the terminal font), and those
+    /// it has now (usable in text: see `fonts::active_pane_fonts`).
+    pane_fonts: Vec<String>,
+    pane_fonts_active: std::collections::BTreeSet<String>,
     window_title: String,
     last_save: Instant,
     actions: Vec<Action>,
@@ -1061,7 +1071,7 @@ impl App {
         let font_family = settings.settings.font_family().to_owned();
         let (keymap, key_problems) = Keymap::with_overrides(&settings.settings.key_bindings);
         fonts::set_sizes(egui_ctx);
-        if let Err(e) = fonts::install(egui_ctx, &font_family) {
+        if let Err(e) = fonts::install(egui_ctx, &font_family, &[]) {
             eprintln!("{e}");
         }
         let themes = crate::theme::Library::load(&startup.paths.config_dir.join("themes"));
@@ -1151,6 +1161,8 @@ impl App {
             sharing: tmux_share::Sharing::default(),
             stop_bar: None,
             font_family,
+            pane_fonts: Vec::new(),
+            pane_fonts_active: std::collections::BTreeSet::new(),
             window_title: String::new(),
             last_save: Instant::now(),
             actions: Vec::new(),
@@ -1358,6 +1370,7 @@ impl App {
             no_broadcast: true,
             font_size: None,
             theme: None,
+            font: None,
             playback: Some(path.unwrap_or_default()),
             find: None,
             name: None,
@@ -1476,14 +1489,60 @@ impl App {
         });
     }
 
-    /// The font of terminal `index`: its own size, or the default.
+    /// The font of terminal `index`: its own size, or the default; its
+    /// own family (or its session's), once egui has it, else the
+    /// settings' font.
     fn font_of(&self, index: usize) -> FontId {
-        let size = self
-            .tabs
-            .get(index)
+        let tab = self.tabs.get(index);
+        let size = tab
             .and_then(|t| t.font_size)
             .unwrap_or(self.settings.settings.font_size);
-        FontId::monospace(size)
+        match tab
+            .and_then(|t| self.pane_font(t))
+            .filter(|f| self.pane_fonts_active.contains(f))
+        {
+            Some(f) => FontId::new(size, fonts::pane_family(&f)),
+            None => FontId::monospace(size),
+        }
+    }
+
+    /// The font family terminal `t` asks for: its own pick, else its
+    /// session's saved font; `None` for the settings' font.
+    fn pane_font(&self, t: &Tab) -> Option<String> {
+        t.font
+            .clone()
+            .or_else(|| {
+                self.settings
+                    .settings
+                    .session_fonts
+                    .get(&self.session_key(&t.profile))
+                    .cloned()
+            })
+            .filter(|f| !f.eq_ignore_ascii_case(self.settings.settings.font_family()))
+    }
+
+    /// Give egui every pane font in use (a frame later they can be drawn
+    /// with), and note those it has.
+    fn update_pane_fonts(&mut self, ctx: &egui::Context) {
+        self.pane_fonts_active = fonts::active_pane_fonts(ctx);
+        let mut wanted: Vec<String> = self
+            .tabs
+            .iter()
+            .filter_map(|t| self.pane_font(t))
+            .filter(|f| fonts::installed(f))
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        // Added ones are loaded at once; unused ones stay until the next
+        // change, which saves reading fonts again while picking.
+        if wanted.iter().any(|f| !self.pane_fonts.contains(f)) {
+            self.pane_fonts.extend(wanted);
+            self.pane_fonts.sort();
+            self.pane_fonts.dedup();
+            if let Err(e) = fonts::install(ctx, &self.font_family, &self.pane_fonts) {
+                self.toast(e);
+            }
+        }
     }
 
     fn active_tab(&self) -> Option<&Tab> {
@@ -1716,6 +1775,7 @@ impl App {
             no_broadcast: false,
             font_size: None,
             theme: None,
+            font: None,
             playback: None,
             find: None,
             name: None,
@@ -1946,6 +2006,7 @@ impl App {
                     p.dir = t.session.cwd(None).map(|c| c.path);
                     p.name.clone_from(&t.name);
                     p.theme.clone_from(&t.theme);
+                    p.font.clone_from(&t.font);
                     p.font_size = t.font_size;
                     p.tmux = t.session.tmux_session().map(|m| m.session).or_else(|| {
                         let n = t.profile.tmux_session.trim();
@@ -2029,6 +2090,7 @@ impl App {
                     tab.name.clone_from(&spec.name);
                     tab.theme = spec.theme.clone().filter(|t| app.themes.find(t).is_some());
                     tab.font_size = spec.font_size.map(|s| s.clamp(6.0, 72.0));
+                    tab.font = spec.font.clone().filter(|f| fonts::installed(f));
                     let id = tab.id;
                     b.ids.push(id);
                     app.tabs.push(tab);
@@ -3469,6 +3531,14 @@ impl App {
         let recording = self
             .active_tab()
             .is_some_and(|t| t.session.file_path(LogSlot::Recording).is_some());
+        // For View › Font (this pane).
+        let font_now = self.active_tab().map(|t| {
+            (
+                t.font.clone(),
+                self.pane_font(t)
+                    .unwrap_or_else(|| self.settings.settings.font_family().to_owned()),
+            )
+        });
         // For View › Theme.
         let current_theme = has_tab.then(|| self.theme_of(self.active).name.into_owned());
         let picked = self
@@ -3742,6 +3812,19 @@ impl App {
                     own_size,
                     Action::ZoomForAll,
                 );
+                ui.add_enabled_ui(has_tab, |ui| {
+                    ui.menu_button("Font (this pane)", |ui| {
+                        if let Some((own, now)) = &font_now {
+                            font_menu(
+                                ui,
+                                own.as_deref(),
+                                now,
+                                self.settings.settings.font_family(),
+                                &mut pushed,
+                            );
+                        }
+                    });
+                });
                 ui.add_enabled_ui(has_tab, |ui| {
                     ui.menu_button("Theme (this pane)", |ui| {
                         theme_menu_open = true;
@@ -6746,11 +6829,26 @@ impl App {
                         let name = self.theme_of(i).name.into_owned();
                         let key = self.session_key(&self.tabs[i].profile);
                         let what = self.tabs[i].profile.name.clone();
-                        self.settings
-                            .settings
-                            .session_themes
-                            .insert(key, name.clone());
-                        self.toast(format!("{what} opens in {name} from now on"));
+                        let font = self.pane_font(&self.tabs[i]);
+                        let st = &mut self.settings.settings;
+                        st.session_themes.insert(key.clone(), name.clone());
+                        let with = match font {
+                            Some(f) => {
+                                let with = format!("{name} and {f}");
+                                st.session_fonts.insert(key, f);
+                                with
+                            }
+                            None => {
+                                st.session_fonts.remove(&key);
+                                name
+                            }
+                        };
+                        self.toast(format!("{what} opens in {with} from now on"));
+                    }
+                }
+                Action::SetFont(name) => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        t.font = name;
                     }
                 }
                 Action::SetDefaultTheme(name) => {
@@ -6956,7 +7054,7 @@ impl App {
         let family = self.settings.settings.font_family().to_owned();
         if family != self.font_family {
             self.font_family = family;
-            if let Err(e) = fonts::install(ctx, &self.font_family) {
+            if let Err(e) = fonts::install(ctx, &self.font_family, &self.pane_fonts) {
                 self.toast(e);
             }
         }
@@ -7002,6 +7100,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.update_pane_fonts(&ctx);
         // Keyword rules changed in the settings: use them from now on.
         let s = &self.settings.settings;
         if self
@@ -7524,6 +7623,59 @@ fn notify_allowed(last: &mut Option<Instant>) -> bool {
     }
     *last = Some(now);
     true
+}
+
+/// View › Font (this pane): FeroSSH's fonts, the ones not installed
+/// greyed (Windows' own) or reading "(download)" (opens its page).
+fn font_menu(
+    ui: &mut egui::Ui,
+    own: Option<&str>,
+    now: &str,
+    default: &str,
+    pushed: &mut Vec<Action>,
+) {
+    fn pick(ui: &mut egui::Ui, on: bool, label: String, action: Action, pushed: &mut Vec<Action>) {
+        if ui.add(egui::Button::selectable(on, label)).clicked() {
+            pushed.push(action);
+            ui.close();
+        }
+    }
+    pick(
+        ui,
+        own.is_none(),
+        format!("The session's or default font ({default})"),
+        Action::SetFont(None),
+        pushed,
+    );
+    ui.separator();
+    for (i, family) in fonts::CHOICES.iter().enumerate() {
+        if i == fonts::WINDOWS_FONTS {
+            ui.separator();
+        }
+        if fonts::installed(family) {
+            let on = now.eq_ignore_ascii_case(family);
+            pick(
+                ui,
+                on,
+                (*family).to_owned(),
+                Action::SetFont(Some((*family).to_owned())),
+                pushed,
+            );
+        } else if let Some(url) = fonts::page(family) {
+            let r = ui
+                .button(format!("{family} (download)"))
+                .on_hover_text(format!(
+                    "Not installed: opens {url}. Install it, then restart FeroShell."
+                ));
+            if r.clicked() {
+                pushed.push(Action::FollowLink(url.to_owned()));
+                ui.close();
+            }
+        } else {
+            ui.add_enabled(false, egui::Button::new(*family))
+                .on_disabled_hover_text("Comes with Windows; not installed here");
+        }
+    }
 }
 
 #[cfg(test)]
