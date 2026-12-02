@@ -107,6 +107,13 @@ impl TmuxTab {
             .or(panes.first().copied())
     }
 
+    /// Give `pane` the keyboard now, as a click does; tmux is asked too
+    /// ([`TmuxCmd::SelectPane`]) and confirms a moment later.
+    pub fn focus_pane(&mut self, session: &SessionHandle, pane: PaneId) {
+        self.pending_focus = Some((pane, Instant::now()));
+        session.tmux_command(TmuxCmd::SelectPane(pane));
+    }
+
     /// The view of `pane` (for copy, paste and select all).
     pub fn view_mut(&mut self, pane: PaneId) -> &mut TerminalView {
         self.views.entry(pane).or_default()
