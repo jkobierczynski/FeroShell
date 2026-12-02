@@ -692,6 +692,13 @@ pub struct App {
     connlog: crate::connlog::Store,
     connlog_page: crate::connlog_ui::Page,
     known_hosts_page: crate::known_hosts_ui::Page,
+    /// Tools › Scripts.
+    scripts_page: crate::scripts_ui::Page,
+    /// The scripts running in terminals, one per terminal at most.
+    script_runs: Vec<crate::script_run::Run>,
+    /// The active terminal and the one before it, for a script's
+    /// `@pane last`.
+    focus_trail: (Option<u64>, Option<u64>),
     keychain: Arc<dyn Secrets>,
     /// The OS keychain itself (`keychain` goes to the vault when set);
     /// none when portable.
@@ -995,6 +1002,9 @@ impl App {
             connlog: crate::connlog::Store::persisted(startup.persist.clone()),
             connlog_page: crate::connlog_ui::Page::default(),
             known_hosts_page: crate::known_hosts_ui::Page::default(),
+            scripts_page: crate::scripts_ui::Page::default(),
+            script_runs: Vec::new(),
+            focus_trail: (None, None),
             paths: startup.paths,
             keychain: Arc::new(crate::vault::PersistSecrets::new(
                 startup.persist.clone(),
@@ -2710,6 +2720,378 @@ impl App {
         self.tabs.iter().position(|t| t.id == id)
     }
 
+    /// Where the active terminal is connected, for the scripts that apply
+    /// there.
+    fn script_place(&self) -> Option<feroshell_script::steps::Place> {
+        let t = self.tabs.get(self.active)?;
+        if t.playback.is_some() {
+            return None;
+        }
+        self.script_vars(t, false).place(&t.profile.group)
+    }
+
+    /// The `${…}` values in terminal `t`; the clipboard is read only when
+    /// `clipboard`.
+    fn script_vars(&self, t: &Tab, clipboard: bool) -> crate::script_run::Vars {
+        let p = &t.profile;
+        crate::script_run::Vars {
+            session: p.name.clone(),
+            host: p.host.clone(),
+            user: p.user.clone(),
+            port: p.port,
+            clipboard: if clipboard {
+                arboard::Clipboard::new()
+                    .and_then(|mut c| c.get_text())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            now: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        }
+    }
+
+    /// Why terminal `t` cannot take a script, if it cannot.
+    fn script_refusal(t: &Tab) -> Option<&'static str> {
+        if t.playback.is_some() {
+            Some("a recording being played back takes no input")
+        } else if !matches!(t.session.status(), Status::Connected(_)) {
+            Some("it is not connected")
+        } else {
+            None
+        }
+    }
+
+    /// Ctrl+Shift+F1 … F12: the script with that hotkey, for the active
+    /// terminal. A key no script has goes on to the terminal.
+    fn script_hotkeys(&mut self, ctx: &egui::Context) {
+        const KEYS: [egui::Key; 12] = [
+            egui::Key::F1,
+            egui::Key::F2,
+            egui::Key::F3,
+            egui::Key::F4,
+            egui::Key::F5,
+            egui::Key::F6,
+            egui::Key::F7,
+            egui::Key::F8,
+            egui::Key::F9,
+            egui::Key::F10,
+            egui::Key::F11,
+            egui::Key::F12,
+        ];
+        if self.tabs.get(self.active).is_none() {
+            return;
+        }
+        let mods = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        let dir = self.paths.scripts();
+        for (n, key) in (1u8..).zip(KEYS) {
+            if !ctx.input(|i| i.key_pressed(key) && i.modifiers.matches_exact(mods)) {
+                continue;
+            }
+            if !self.scripts_page.has_hotkey(&dir, n) {
+                continue;
+            }
+            ctx.input_mut(|i| i.consume_key(mods, key));
+            let place = self.script_place();
+            match self.scripts_page.hotkey(&dir, n, place.as_ref()) {
+                Some(crate::scripts_ui::Pick::Run { snippet, values }) => {
+                    self.run_script(&snippet, &values);
+                }
+                None if self.scripts_page.asking() => {}
+                None => self.toast(format!(
+                    "No script with {} is for this host",
+                    feroshell_script::steps::hotkey_name(n)
+                )),
+            }
+        }
+    }
+
+    /// Runs `snippet` with argument `values` in the active terminal and
+    /// the ones broadcast input reaches.
+    fn run_script(&mut self, snippet: &feroshell_script::Snippet, values: &[(u8, String)]) {
+        let Some(active) = self.tabs.get(self.active) else {
+            self.scripts_page.status = Some("Open a terminal to run a script in".into());
+            return;
+        };
+        let mut ids = vec![active.id];
+        if self.broadcast != Scope::Off {
+            ids.extend(
+                self.tabs
+                    .iter()
+                    .filter(|t| t.id != active.id && !t.no_broadcast)
+                    .filter(|t| self.broadcast == Scope::All || t.group == active.group)
+                    .map(|t| t.id),
+            );
+        }
+        let clipboard = feroshell_script::steps::uses_var(&snippet.lines, "clipboard");
+        let mut runs = Vec::new();
+        for id in ids {
+            let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let vars = self.script_vars(t, clipboard);
+            runs.push((id, crate::script_run::steps_of(snippet, values, &vars)));
+        }
+        if runs.len() > 1
+            && runs
+                .iter()
+                .any(|(_, s)| s.iter().any(feroshell_script::Step::moves))
+        {
+            self.scripts_page.status = Some(format!(
+                "{} moves to another pane or tab (@pane, @tab), so it runs in one terminal \
+                 only, not in {} at once",
+                snippet.name,
+                runs.len()
+            ));
+            return;
+        }
+        let mut problems = Vec::new();
+        for (id, steps) in runs {
+            if let Err(why) = self.run_steps(&snippet.name, steps, id) {
+                problems.push(why);
+            }
+        }
+        self.scripts_page.status = Some(if problems.is_empty() {
+            format!("Running {}", snippet.name)
+        } else {
+            problems.join("; ")
+        });
+    }
+
+    /// Types `steps` into terminal `id`: at once when none waits, else
+    /// as a run fed the host's output.
+    fn run_steps(
+        &mut self,
+        name: &str,
+        steps: Vec<feroshell_script::Step>,
+        id: u64,
+    ) -> Result<(), String> {
+        let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+            return Err(format!("{name}: the terminal is gone"));
+        };
+        let label = t.title();
+        if let Some(why) = Self::script_refusal(t) {
+            return Err(format!("{name} cannot run in {label}: {why}"));
+        }
+        if self.script_runs.iter().any(|r| r.tab == id) {
+            return Err(format!("Another script runs in {label}"));
+        }
+        let (now, after) = crate::script_run::split_at_move(steps);
+        let capture = now
+            .iter()
+            .any(|s| matches!(s, feroshell_script::Step::Capture(_)));
+        if !capture && let Some(bytes) = feroshell_script::steps::steps_bytes(&now) {
+            if !bytes.is_empty() {
+                match t.tmux_focus() {
+                    Some((_, p)) => {
+                        if let Some(io) = t.session.tmux_pane(p) {
+                            io.send(bytes);
+                        }
+                    }
+                    None => t.session.send(bytes),
+                }
+            }
+            if !after.is_empty() {
+                self.script_move(id, name, after);
+            }
+            return Ok(());
+        }
+        if t.session.tmux().is_some() {
+            return Err(format!(
+                "{name} waits for the host, which a script does only in a shell, not in tmux \
+                 control mode"
+            ));
+        }
+        t.session.set_tap(true);
+        let mut run = crate::script_run::Run {
+            tab: id,
+            name: name.to_owned(),
+            runner: feroshell_script::runner::Runner::named(&format!("the script {name}"), now),
+            keys: t.session.keys_typed(),
+            after,
+            captured: Vec::new(),
+        };
+        let actions = run.runner.start(Instant::now());
+        self.script_runs.push(run);
+        self.script_actions(id, actions);
+        Ok(())
+    }
+
+    /// The part of script `name` after the part that ran in terminal
+    /// `from`: `rest` starts with an `@pane` or `@tab` step, which makes
+    /// the terminal it names the active one; the steps after it run there.
+    fn script_move(&mut self, from: u64, name: &str, mut rest: Vec<feroshell_script::Step>) {
+        use feroshell_script::Step;
+        if rest.is_empty() {
+            return;
+        }
+        let step = rest.remove(0);
+        let Some(i) = self.tab_index(from) else {
+            return;
+        };
+        let group = self.tabs[i].group;
+        let (to, missing) = match &step {
+            Step::Pane(d) if d == "last" => (
+                self.focus_trail
+                    .1
+                    .filter(|&p| p != from && self.tab_index(p).is_some()),
+                "there is no last terminal to go back to".to_owned(),
+            ),
+            Step::Pane(d) => {
+                let toward = match d.as_str() {
+                    "left" => Toward::Left,
+                    "right" => Toward::Right,
+                    "up" => Toward::Up,
+                    _ => Toward::Down,
+                };
+                (
+                    self.layouts
+                        .get(&group)
+                        .and_then(|l| l.neighbour_of(from, toward)),
+                    format!("there is no pane {d} of this one"),
+                )
+            }
+            Step::Tab(w) => {
+                let groups = self.tab_groups();
+                let n = groups.len();
+                let at = groups.iter().position(|&g| g == group);
+                let to = at
+                    .map(|at| {
+                        if w == "next" {
+                            (at + 1) % n
+                        } else {
+                            (at + n - 1) % n
+                        }
+                    })
+                    .filter(|&j| Some(j) != at)
+                    .and_then(|j| groups.get(j))
+                    .and_then(|g| {
+                        self.layouts
+                            .get(g)
+                            .map(|l| l.focused)
+                            .or_else(|| self.tabs.iter().find(|t| t.group == *g).map(|t| t.id))
+                    });
+                (to, "there is no other tab".to_owned())
+            }
+            _ => return,
+        };
+        let Some(to) = to.and_then(|to| self.tab_index(to).map(|j| (to, j))) else {
+            self.tabs[i].session.show_local(&format!(
+                "\x1b[0;31m[the script {name} stopped: {missing}]\x1b[0m\r\n"
+            ));
+            return;
+        };
+        self.active = to.1;
+        if let Err(why) = self.run_steps(name, rest, to.0) {
+            self.scripts_page.status = Some(why);
+        }
+    }
+
+    /// What a run asks for, done in terminal `id`.
+    fn script_actions(&mut self, id: u64, actions: Vec<feroshell_script::runner::Action>) {
+        use feroshell_script::runner::Action as A;
+        for action in actions {
+            let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+                return;
+            };
+            match action {
+                A::Send(bytes) => t.session.send(bytes.to_vec()),
+                A::Show(text) => t.session.show_local(&text),
+                A::Fetch(_) => {
+                    // Passwords and named secrets are typed by login
+                    // scripts (they need the session's secrets).
+                    let more = self
+                        .script_runs
+                        .iter_mut()
+                        .find(|r| r.tab == id)
+                        .map(|r| {
+                            r.runner.secret_failed(
+                                "a script from the library cannot type passwords or secrets",
+                            )
+                        })
+                        .unwrap_or_default();
+                    self.script_actions(id, more);
+                }
+                A::Save(..) => {}
+                A::Captured(value) => {
+                    if let Some(r) = self.script_runs.iter_mut().find(|r| r.tab == id) {
+                        r.captured.push(value);
+                    }
+                }
+                A::Done => {
+                    t.session.set_tap(false);
+                    let Some(k) = self.script_runs.iter().position(|r| r.tab == id) else {
+                        continue;
+                    };
+                    let run = self.script_runs.remove(k);
+                    self.scripts_page.status = Some(run.ended());
+                    if run.finished() && !run.after.is_empty() {
+                        let rest = crate::script_run::carry(&run.runner, run.after);
+                        self.script_move(id, &run.name, rest);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Feeds the running scripts the host's output and their time; a key
+    /// the user types in a terminal stops the script there. Draws the
+    /// script editor and the arguments prompt.
+    fn tick_scripts(&mut self, ctx: &egui::Context) {
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        if active != self.focus_trail.0 {
+            self.focus_trail = (active, self.focus_trail.0);
+        }
+        if let Some(crate::scripts_ui::Pick::Run { snippet, values }) =
+            self.scripts_page.windows(ctx, &self.paths.scripts())
+        {
+            self.run_script(&snippet, &values);
+        }
+        if self.script_runs.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let ids: Vec<u64> = self.script_runs.iter().map(|r| r.tab).collect();
+        for id in ids {
+            let Some(k) = self.script_runs.iter().position(|r| r.tab == id) else {
+                continue;
+            };
+            let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+                // The terminal closed.
+                self.script_runs.remove(k);
+                continue;
+            };
+            let (keys, output, gone) = (
+                t.session.keys_typed(),
+                t.session.take_tap(),
+                t.session.status().is_finished(),
+            );
+            let run = &mut self.script_runs[k];
+            let mut actions = Vec::new();
+            if keys != run.keys || gone {
+                actions = run.runner.cancel();
+            } else {
+                if !output.is_empty() {
+                    actions.extend(run.runner.feed(&output, now));
+                }
+                actions.extend(run.runner.tick(now));
+            }
+            self.script_actions(id, actions);
+        }
+        // Wake for the next deadline, and soon for output.
+        let next = self
+            .script_runs
+            .iter()
+            .filter_map(|r| r.runner.deadline())
+            .min()
+            .map_or(Duration::from_millis(100), |d| {
+                d.saturating_duration_since(now)
+                    .min(Duration::from_millis(100))
+            });
+        ctx.request_repaint_after(next);
+    }
+
     /// App-level keyboard shortcuts. They are consumed, so the terminal
     /// never sees them.
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -2723,6 +3105,9 @@ impl App {
             if let Some(a) = self.command_action(c) {
                 self.actions.push(a);
             }
+        }
+        if !field {
+            self.script_hotkeys(ctx);
         }
     }
 
@@ -2836,6 +3221,7 @@ impl App {
             }
             Command::ShowSettings => Action::ShowPage(Page::Settings),
             Command::ShowKnownHosts => Action::ShowPage(Page::KnownHosts),
+            Command::ShowScripts => Action::ShowPage(Page::Scripts),
             Command::ZoomIn => Action::Zoom(1.0),
             Command::ZoomOut => Action::Zoom(-1.0),
             Command::ZoomReset => Action::ZoomReset,
@@ -3229,6 +3615,13 @@ impl App {
                     k(Command::ShowKnownHosts),
                     true,
                     Action::ShowPage(Page::KnownHosts),
+                );
+                act(
+                    ui,
+                    "Scripts",
+                    k(Command::ShowScripts),
+                    true,
+                    Action::ShowPage(Page::Scripts),
                 );
                 act(
                     ui,
@@ -4603,6 +4996,7 @@ impl App {
             l.focused = t.id;
         }
         self.retries(ctx);
+        self.tick_scripts(ctx);
         self.connlog_track(None);
         let keychain_name = self.keychain_name();
         let mut toasts = Vec::new();
@@ -6022,6 +6416,7 @@ impl eframe::App for App {
                 (Page::Files, Command::ShowFiles),
                 (Page::Forwards, Command::ShowForwards),
                 (Page::KnownHosts, Command::ShowKnownHosts),
+                (Page::Scripts, Command::ShowScripts),
                 (Page::Palette, Command::Palette),
             ]
             .into_iter()
@@ -6065,6 +6460,7 @@ impl eframe::App for App {
         }
         let mut file_toasts = Vec::new();
         let mut connlog_pick = None;
+        let mut script_pick = None;
         if self.side_pane_open {
             let paths = self.paths.clone();
             let log_folder = self.log_dir();
@@ -6217,6 +6613,10 @@ impl eframe::App for App {
                     if self.side_pane.page == Page::ConnectionLog {
                         connlog_pick = self.connlog_page.show(ui, &self.connlog);
                     }
+                    if self.side_pane.page == Page::Scripts {
+                        let place = self.script_place();
+                        script_pick = self.scripts_page.show(ui, &paths.scripts(), place.as_ref());
+                    }
                     if self.side_pane.page == Page::KnownHosts
                         && let Some(crate::known_hosts_ui::Pick::Copy(text)) =
                             self.known_hosts_page.show(ui, &paths.known_hosts)
@@ -6243,6 +6643,9 @@ impl eframe::App for App {
             }
             if let Some(p) = connlog_pick.take() {
                 self.connlog_pick(p);
+            }
+            if let Some(crate::scripts_ui::Pick::Run { snippet, values }) = script_pick.take() {
+                self.run_script(&snippet, &values);
             }
             match r.inner {
                 Some(PaneAction::Connect(id)) => {

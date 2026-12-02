@@ -52,6 +52,8 @@ mod rail;
 mod reconnect;
 mod remote;
 mod render;
+mod script_run;
+mod scripts_ui;
 mod seal;
 mod selection;
 mod session;

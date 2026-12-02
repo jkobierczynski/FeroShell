@@ -24,6 +24,7 @@ feroshell-dragout = { path = "crates/dragout" }
 feroshell-zmodem = { path = "crates/zmodem" }
 feroshell-telnet = { path = "crates/telnet" }
 feroshell-serial = { path = "crates/serial" }
+feroshell-script = { path = "crates/script" }
 feroshell-sealed = { path = "crates/sealed" }
 tokio = { version = "1", default-features = false }
 

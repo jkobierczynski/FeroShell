@@ -405,13 +405,19 @@ impl Layout {
     /// geometry: the nearest whose area overlaps on the other axis.
     #[must_use]
     pub fn neighbour(&self, toward: Toward) -> Option<u64> {
+        self.neighbour_of(self.focused, toward)
+    }
+
+    /// The terminal next to terminal `of` in direction `toward`.
+    #[must_use]
+    pub fn neighbour_of(&self, of: u64, toward: Toward) -> Option<u64> {
         let area = Rect::from_min_size(Pos2::ZERO, Vec2::splat(1000.0));
         let rects = self.rects(area, 0.0);
-        let from = rects.iter().find(|(id, _)| *id == self.focused)?.1;
+        let from = rects.iter().find(|(id, _)| *id == of)?.1;
         let overlap = |a: (f32, f32), b: (f32, f32)| a.0 < b.1 - 0.5 && b.0 < a.1 - 0.5;
         rects
             .iter()
-            .filter(|(id, _)| *id != self.focused)
+            .filter(|(id, _)| *id != of)
             .filter_map(|(id, r)| {
                 let (ahead, lined_up) = match toward {
                     Toward::Left => (

@@ -1507,6 +1507,7 @@ dependencies = [
 name = "feroshell"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "eframe",
  "fero-core",
  "feroshell-appcontainer",
@@ -1514,6 +1515,7 @@ dependencies = [
  "feroshell-fido",
  "feroshell-ipc",
  "feroshell-platform",
+ "feroshell-script",
  "feroshell-sealed",
  "feroshell-serial",
  "feroshell-telnet",
