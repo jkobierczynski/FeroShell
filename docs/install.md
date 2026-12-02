@@ -198,9 +198,12 @@ mouse (htop, vim, tmux), hold Shift to select text or open the context menu.
 ### Scroll bars and word wrap
 
 Each pane has see-through scroll bars that get brighter under the pointer.
-The one on the right moves through the scrollback (drag it, or click the
-track to jump); it shows once there is scrollback, and not while a
-full-screen program (vim, less, htop) has the screen.
+The one on the right moves through the scrollback. It shows while you are
+scrolled back, or when the pointer comes near the pane's right edge (once
+there is scrollback, and not while a full-screen program such as vim, less
+or htop has the screen). Drag it, or click the track to jump; a right
+click on the track glides there instead, slowly at first and at the end,
+in about two and a half seconds (the wheel or a key stops it).
 
 **Window › Word wrap in this pane** (also *Word wrap* in the pane's
 right-click menu, and in the command palette) turns wrapping off and on
@@ -213,7 +216,8 @@ Shift+wheel and a sideways wheel, and typing brings the cursor back into
 view. The server is still told the pane's width, so programs format their
 output as before; only lines they print longer than that stay whole, up to
 512 characters (the rest is cut). Full-screen programs still wrap as they
-expect. In tmux panes it works the same way.
+expect. In tmux panes it works the same way, also for what the pane
+showed before FeroShell attached.
 
 ## Find, command palette and key bindings
 

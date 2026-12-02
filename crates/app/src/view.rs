@@ -146,6 +146,41 @@ pub struct TerminalView {
     /// A scroll bar's thumb being dragged: which, and where in the thumb
     /// it was grabbed (points from its start).
     bar_drag: Option<(Bar, f32)>,
+    /// Gliding through the scrollback to a place right-clicked on the
+    /// scroll bar.
+    glide: Option<Glide>,
+}
+
+/// A glide through the scrollback: from one view offset (lines back from
+/// the bottom) to another, along an S-curve.
+#[derive(Debug, Clone, Copy)]
+struct Glide {
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+/// How long a glide takes, in seconds.
+const GLIDE_SECS: f32 = 2.5;
+/// How near the right edge, in points, the pointer shows the scroll bar.
+const NEAR_EDGE: f32 = 24.0;
+
+/// An S-curve from 0 to 1 over `t` in 0..=1: slow, fast, slow (a
+/// logistic curve, stretched to start at 0 and end at 1).
+fn sigmoid(t: f32) -> f32 {
+    const K: f32 = 10.0;
+    let f = |x: f32| 1.0 / (1.0 + (-K * (x - 0.5)).exp());
+    ((f(t) - f(0.0)) / (f(1.0) - f(0.0))).clamp(0.0, 1.0)
+}
+
+/// Scroll terminal `t` so the view is `offset` lines back from the bottom.
+fn scroll_to(t: &mut fero_core::term::Terminal, frame: &Frame, offset: usize) {
+    let now = t.term().grid().display_offset();
+    let offset = offset.min(frame.history);
+    let d = i32::try_from(offset).unwrap_or(0) - i32::try_from(now).unwrap_or(0);
+    if d != 0 {
+        t.scroll(d);
+    }
 }
 
 /// A terminal's scroll bars.
@@ -594,6 +629,12 @@ impl TerminalView {
         let mac = cfg!(target_os = "macos");
         // Typing brings the cursor back into view (word wrap off,
         // scrolled across).
+        if events
+            .iter()
+            .any(|e| matches!(e, Event::Text(_) | Event::Key { pressed: true, .. }))
+        {
+            self.glide = None;
+        }
         if frame.hscroll > 0
             && events.iter().any(|e| {
                 matches!(
@@ -876,6 +917,7 @@ impl TerminalView {
         }
         let whole = self.scroll_acc.trunc();
         if whole != 0.0 {
+            self.glide = None;
             self.scroll_acc -= whole;
             #[allow(clippy::cast_possible_truncation)]
             let n = whole as i32;
@@ -907,13 +949,16 @@ impl TerminalView {
         }
     }
 
-    /// The see-through scroll bars: through the scrollback on the right
-    /// (when there is any, on the main screen), and across the long lines
-    /// along the bottom (word wrap off, when a line in view is wider than
-    /// the pane). Brighter while the pointer is on one; dragging a thumb or
-    /// clicking the track scrolls. Whether the pointer is on (or dragging)
-    /// one, so the terminal leaves the click alone.
-    #[allow(clippy::cast_precision_loss)]
+    /// The see-through scroll bars. The one on the right moves through the
+    /// scrollback: it shows while the view is scrolled back, or while the
+    /// pointer is near the right edge (and there is scrollback, on the
+    /// main screen). The one along the bottom scrolls across long lines
+    /// (word wrap off, a line in view wider than the pane). Brighter under
+    /// the pointer. Dragging a thumb or clicking the track moves at once;
+    /// a right click on the right one's track glides there. Whether the
+    /// pointer is on (or dragging) one, so the terminal leaves the click
+    /// alone.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn scroll_bars(
         &mut self,
         ui: &mut egui::Ui,
@@ -922,14 +967,23 @@ impl TerminalView {
         frame: &Frame,
         area: Rect,
     ) -> bool {
-        let vertical = frame.history > 0 && !frame.mode.contains(TermMode::ALT_SCREEN);
+        let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
+        let near_right = pointer.is_some_and(|p| area.contains(p) && p.x >= area.max.x - NEAR_EDGE);
+        let history = frame.history > 0 && !frame.mode.contains(TermMode::ALT_SCREEN);
+        let vertical = history
+            && (frame.display_offset > 0
+                || near_right
+                || self.glide.is_some()
+                || self.bar_drag.is_some_and(|(b, _)| b == Bar::Vertical));
+        if !history {
+            self.glide = None;
+        }
         let horizontal = frame.line_width > frame.cols;
         if !vertical && !horizontal {
             self.bar_drag = None;
             return false;
         }
         let mut on_bar = false;
-        let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
         let mut bars = Vec::new();
         if vertical {
             let bottom = if horizontal { BAR } else { 0.0 };
@@ -943,7 +997,7 @@ impl TerminalView {
                 Bar::Vertical,
                 track,
                 frame.rows as f32 / total,
-                top / frame.history as f32,
+                top / frame.history.max(1) as f32,
             ));
         }
         if horizontal {
@@ -975,6 +1029,11 @@ impl TerminalView {
                 Bar::Vertical => (track.height(), thumb.height(), thumb.min.y - track.min.y),
                 Bar::Horizontal => (track.width(), thumb.width(), thumb.min.x - track.min.x),
             };
+            // Where the thumb's start goes for a pointer at `p` held `grab`
+            // into it, as a share of the track.
+            let share_at = |p: Pos2, grab: f32| {
+                ((along(p) - grab) / (track_len - thumb_len).max(1.0)).clamp(0.0, 1.0)
+            };
             if r.drag_started() || r.clicked() {
                 let p = pointer.map_or(0.0, along);
                 // On the thumb: drag it from where it was taken; on the
@@ -985,22 +1044,32 @@ impl TerminalView {
                     thumb_len / 2.0
                 };
                 self.bar_drag = Some((bar, grab));
+                self.glide = None;
+            }
+            if bar == Bar::Vertical
+                && r.secondary_clicked()
+                && let Some(p) = pointer
+            {
+                // Right click: glide so the thumb's middle comes there.
+                let share = share_at(p, thumb_len / 2.0);
+                let to = frame.history as f32 * (1.0 - share);
+                self.glide = Some(Glide {
+                    from: frame.display_offset as f32,
+                    to,
+                    since: Instant::now(),
+                });
+                self.bar_drag = None;
             }
             let dragging = self.bar_drag.is_some_and(|(b, _)| b == bar);
             if dragging && let Some(p) = pointer {
                 let grab = self.bar_drag.map_or(0.0, |(_, g)| g);
-                let share = ((along(p) - grab) / (track_len - thumb_len).max(1.0)).clamp(0.0, 1.0);
+                let share = share_at(p, grab);
                 let mut t = session.terminal();
                 match bar {
                     Bar::Vertical => {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         let top = (share * frame.history as f32).round() as usize;
-                        let offset = frame.history - top.min(frame.history);
-                        let d = i32::try_from(offset).unwrap_or(0)
-                            - i32::try_from(frame.display_offset).unwrap_or(0);
-                        if d != 0 {
-                            t.scroll(d);
-                        }
+                        scroll_to(&mut t, frame, frame.history - top.min(frame.history));
                     }
                     Bar::Horizontal => {
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1033,6 +1102,18 @@ impl TerminalView {
                 CornerRadius::same(3),
                 Color32::from_rgba_unmultiplied(shade, shade, shade, alpha),
             );
+        }
+        // A glide under way: the next step.
+        if let Some(g) = self.glide {
+            let t = g.since.elapsed().as_secs_f32() / GLIDE_SECS;
+            let at = g.from + (g.to - g.from) * sigmoid(t.min(1.0));
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            scroll_to(&mut session.terminal(), frame, at.round().max(0.0) as usize);
+            if t >= 1.0 {
+                self.glide = None;
+            } else {
+                ui.ctx().request_repaint();
+            }
         }
         on_bar
     }
@@ -1285,4 +1366,41 @@ fn map_key(key: EKey, m: Modifiers) -> Option<Key> {
         _ => return None,
     };
     Some(k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glides_slow_fast_slow() {
+        assert!(sigmoid(0.0).abs() < 1e-6);
+        assert!((sigmoid(1.0) - 1.0).abs() < 1e-6);
+        assert!((sigmoid(0.5) - 0.5).abs() < 1e-6);
+        // Slow at both ends, fast in the middle.
+        let step = |a: f32, b: f32| sigmoid(b) - sigmoid(a);
+        assert!(step(0.0, 0.1) < 0.03);
+        assert!(step(0.45, 0.55) > 0.2);
+        assert!(step(0.9, 1.0) < 0.03);
+        let mut last = 0.0;
+        for i in 1..=100 {
+            #[allow(clippy::cast_precision_loss)]
+            let v = sigmoid(i as f32 / 100.0);
+            assert!(v >= last);
+            last = v;
+        }
+    }
+
+    #[test]
+    fn thumbs_stay_on_their_track() {
+        let track = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(8.0, 200.0));
+        let t = thumb_rect(track, Bar::Vertical, 0.01, 1.0);
+        assert!(
+            (t.height() - THUMB_MIN).abs() < 1e-3,
+            "never thinner than the least"
+        );
+        assert!((t.max.y - 200.0).abs() < 1e-3);
+        let t = thumb_rect(track, Bar::Vertical, 0.5, 0.0);
+        assert_eq!((t.min.y, t.height()), (0.0, 100.0));
+    }
 }
