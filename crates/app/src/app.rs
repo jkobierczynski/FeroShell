@@ -34,6 +34,7 @@ use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview,
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 
+mod stop_bar;
 mod tmux_keys;
 mod tmux_panes;
 mod tmux_share;
@@ -642,6 +643,12 @@ enum Action {
     CloseTab(u64),
     ForceCloseTab(u64),
     Reconnect(u64),
+    /// Edit › Stop following at a match: the bar for the pattern.
+    StopAtMatch(u64),
+    /// Edit › Follow new output.
+    FollowOutput,
+    /// Edit › Clear scrollback.
+    ClearScrollback,
     /// File › Disconnect: end the connection, or stop the retries.
     Disconnect(u64),
     /// File › Reconnect automatically, on or off.
@@ -817,6 +824,8 @@ pub struct App {
     toasts: Vec<Toast>,
     /// Sharing tmux sessions: the dialogs and messages to read.
     sharing: tmux_share::Sharing,
+    /// Edit › Stop following at a match, while its bar is open.
+    stop_bar: Option<stop_bar::StopBar>,
     font_family: String,
     window_title: String,
     last_save: Instant,
@@ -1112,6 +1121,7 @@ impl App {
             ui_colours: None,
             toasts: Vec::new(),
             sharing: tmux_share::Sharing::default(),
+            stop_bar: None,
             font_family,
             window_title: String::new(),
             last_save: Instant::now(),
@@ -3230,6 +3240,15 @@ impl App {
             Command::NewProfile => Action::NewProfile,
             Command::Reconnect => Action::Reconnect(id?),
             Command::Disconnect => Action::Disconnect(id?),
+            Command::StopAtMatch => Action::StopAtMatch(id?),
+            Command::FollowOutput => {
+                tab?;
+                Action::FollowOutput
+            }
+            Command::ClearScrollback => {
+                tab?;
+                Action::ClearScrollback
+            }
             Command::AutoReconnect => Action::ToggleAutoReconnect,
             Command::RenameTerminal => Action::Rename(id?),
             Command::HideTerminal => Action::Hide(id?),
@@ -3566,6 +3585,27 @@ impl App {
                     k(Command::Find),
                     has_tab,
                     Action::Find,
+                );
+                act(
+                    ui,
+                    "Stop following at a match…",
+                    k(Command::StopAtMatch),
+                    has_tab,
+                    Action::StopAtMatch(id),
+                );
+                act(
+                    ui,
+                    "Follow new output",
+                    k(Command::FollowOutput),
+                    has_tab,
+                    Action::FollowOutput,
+                );
+                act(
+                    ui,
+                    "Clear scrollback",
+                    k(Command::ClearScrollback),
+                    has_tab,
+                    Action::ClearScrollback,
                 );
                 ui.separator();
                 act(
@@ -5375,6 +5415,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.sharing_dialogs(ctx);
+        self.stop_bar(ctx);
         // Not in the first frame either (see the start-up actions).
         if ctx.cumulative_frame_nr() > 0
             && let Some(ws) = self.pending_workspace.take()
@@ -6111,6 +6152,26 @@ impl App {
                             self.toast("Not connected");
                         } else {
                             t.session.disconnect();
+                        }
+                    }
+                }
+                Action::StopAtMatch(id) => self.ask_stop_at(id),
+                Action::FollowOutput => {
+                    if let Some(t) = self.tabs.get(self.active) {
+                        let pane = t.tmux_focus().map(|(_, p)| p);
+                        match pane.and_then(|p| t.session.tmux_pane(p)) {
+                            Some(io) => crate::view::TermIo::terminal(&io).scroll_to_bottom(),
+                            None => t.session.terminal().scroll_to_bottom(),
+                        }
+                    }
+                }
+                Action::ClearScrollback => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        let pane = t.tmux_focus().map(|(_, p)| p);
+                        t.session.clear_scrollback(pane);
+                        match pane {
+                            Some(p) => t.tmux.view_mut(p).clear_selection(),
+                            None => t.view.clear_selection(),
                         }
                     }
                 }

@@ -78,6 +78,10 @@ impl TermIo for Fanout<'_> {
     fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
         self.primary.take_stop()
     }
+
+    fn stop_at(&self) -> Option<std::sync::Arc<crate::highlight::Highlighter>> {
+        self.primary.stop_at()
+    }
 }
 
 #[cfg(test)]

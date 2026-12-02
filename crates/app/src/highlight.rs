@@ -311,6 +311,41 @@ impl Highlighter {
     pub fn has_stop(&self) -> bool {
         self.rules.iter().any(|c| c.stop)
     }
+
+    /// Where the first stop rule matching `line` matches (byte offsets).
+    #[must_use]
+    pub fn stop_span(&self, line: &str) -> Option<(usize, usize)> {
+        self.rules
+            .iter()
+            .filter(|c| c.stop)
+            .find_map(|c| self.matches(c, line).next())
+    }
+
+    /// Edit › Stop following at a match: one stop rule for `pattern`, a
+    /// regular expression (case-insensitive unless it has a capital).
+    ///
+    /// # Errors
+    /// The pattern is empty or not a valid regular expression.
+    pub fn stop_at(pattern: &str) -> Result<Self, String> {
+        let rule = HighlightRule {
+            name: pattern.to_owned(),
+            pattern: pattern.to_owned(),
+            regex: true,
+            case_sensitive: pattern.chars().any(char::is_uppercase),
+            stop: true,
+            ..HighlightRule::default()
+        };
+        Ok(Self {
+            rules: vec![compile(&rule)?],
+            enabled: false,
+        })
+    }
+
+    /// The pattern of a [`Highlighter::stop_at`].
+    #[must_use]
+    pub fn pattern(&self) -> Option<&str> {
+        self.rules.first().map(|c| c.name.as_str())
+    }
 }
 
 /// The rules in use everywhere (set from the settings).
@@ -425,5 +460,23 @@ mod tests {
             ..HighlightRule::default()
         };
         assert!(check(&huge).is_err());
+    }
+
+    #[test]
+    fn stop_at_a_pattern() {
+        let h = Highlighter::stop_at("BOOM[0-9]+").unwrap();
+        assert_eq!(h.pattern(), Some("BOOM[0-9]+"));
+        assert!(h.has_stop());
+        assert_eq!(h.stop_span("line 50 BOOM42 here"), Some((8, 14)));
+        // A capital makes it case-sensitive; without, it is not.
+        assert_eq!(h.stop_match("boom42"), None);
+        assert!(
+            Highlighter::stop_at("boom")
+                .unwrap()
+                .stop_match("BOOM")
+                .is_some()
+        );
+        assert!(Highlighter::stop_at("(").is_err());
+        assert!(Highlighter::stop_at(" ").is_err());
     }
 }

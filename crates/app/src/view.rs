@@ -57,6 +57,10 @@ pub trait TermIo {
     fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
         None
     }
+    /// Edit › Stop following at a match: this terminal's own pattern.
+    fn stop_at(&self) -> Option<std::sync::Arc<crate::highlight::Highlighter>> {
+        None
+    }
 }
 
 /// Typed text, character by character (for escape sequences), after what
@@ -115,6 +119,10 @@ pub enum MenuItem {
 pub struct TerminalView {
     /// Following stopped at a line a stop rule matched: the rule's name.
     stopped: Option<String>,
+    /// The match stopped at: its row in the view (which holds still while
+    /// output goes on, so its grid line moves) and columns, and the
+    /// selection last made of it.
+    stop_sel: Option<(i32, usize, usize, Option<Selection>)>,
     selection: Option<Selection>,
     dragging: bool,
     scroll_acc: f32,
@@ -458,10 +466,27 @@ impl TerminalView {
     /// again (scrolled to the bottom) ends it.
     fn follow_stop(&mut self, session: &dyn TermIo) {
         let hit = session.take_stop();
+        let own = session.stop_at();
         let mut t = session.terminal();
         let offset = t.term().grid().display_offset();
         if offset == 0 {
             self.stopped = None;
+            self.stop_sel = None;
+        }
+        // Keep the match selected as the lines move under the still view,
+        // unless the user selected something else.
+        if let Some((row, first, end, made)) = &mut self.stop_sel {
+            let line = *row - i32::try_from(offset).unwrap_or(0);
+            if self.selection == *made {
+                let sel = Selection {
+                    anchor: GridPoint { line, col: *first },
+                    head: GridPoint { line, col: *end },
+                };
+                self.selection = Some(sel);
+                *made = Some(sel);
+            } else {
+                self.stop_sel = None;
+            }
         }
         let Some((hit, now)) = hit else { return };
         if offset != 0 || self.stopped.is_some() {
@@ -485,17 +510,39 @@ impl TerminalView {
             }
             .text(&t)
         };
-        let line = (0..8)
+        // Where on the line it matched (characters), to select it.
+        let span = |l: i32| {
+            let text = text(l);
+            let at = own
+                .as_ref()
+                .and_then(|o| o.stop_span(&text))
+                .or_else(|| rules.stop_span(&text))?;
+            let col = |b: usize| text.get(..b).map_or(0, |s| s.chars().count());
+            Some((col(at.0), col(at.1)))
+        };
+        // Counted lines and grid lines drift apart (a screen cleared
+        // into the scrollback, wrapped lines): look near the guess first,
+        // up to two screens away.
+        let found = (0..rows * 2 + 8)
             .flat_map(|d| [guess - d, guess + d])
             .filter(|l| (-history..rows).contains(l))
-            .find(|&l| rules.stop_match(&text(l)).is_some())
-            .unwrap_or(guess);
+            .find_map(|l| span(l).map(|s| (l, Some(s))));
+        let (line, cols) = found.unwrap_or((guess, None));
         if history == 0 || line < -history {
             // Nothing to scroll back to, or already gone from the scrollback.
             return;
         }
-        let offset = (rows / 3 - line).clamp(1, history);
+        // The line on the middle row, where the eye finds it first.
+        let offset = ((rows - 1) / 2 - line).clamp(1, history);
         t.scroll(offset);
+        if let Some((first, end)) = cols.filter(|(a, b)| b > a) {
+            let sel = Selection {
+                anchor: GridPoint { line, col: first },
+                head: GridPoint { line, col: end - 1 },
+            };
+            self.selection = Some(sel);
+            self.stop_sel = Some((line + offset, first, end - 1, Some(sel)));
+        }
         self.stopped = Some(hit.rule);
     }
 

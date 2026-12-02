@@ -506,6 +506,8 @@ pub enum TmuxCmd {
     SetOption(String, String),
     /// Session › tmux › Stop sharing.
     StopSharing,
+    /// Forget a pane's scrollback in tmux too.
+    ClearHistory(PaneId),
 }
 
 /// How long a typed Share or Join line waits for control mode to start;
@@ -613,6 +615,9 @@ struct Shared {
     keys_typed: AtomicU64,
     /// Sharing and joining tmux sessions.
     sharing: Mutex<Sharing>,
+    /// Edit › Stop following at a match, per terminal (`None`: the shell,
+    /// else a tmux pane).
+    stop_at: Mutex<HashMap<Option<PaneId>, Arc<crate::highlight::Highlighter>>>,
     /// Longer messages that need reading (how to join a shared session),
     /// for a dialog rather than a toast.
     tells: Mutex<Vec<String>>,
@@ -658,6 +663,7 @@ impl Shared {
             tap: Mutex::new(None),
             keys_typed: AtomicU64::new(0),
             sharing: Mutex::new(Sharing::default()),
+            stop_at: Mutex::new(HashMap::new()),
             tells: Mutex::new(Vec::new()),
         })
     }
@@ -1263,6 +1269,39 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// Edit › Stop following at a match for the shell (`None`) or a tmux
+    /// pane of this tab; `None` stops watching.
+    pub fn set_stop_at(
+        &self,
+        pane: Option<PaneId>,
+        stop: Option<Arc<crate::highlight::Highlighter>>,
+    ) {
+        set_stop_at(&self.shared, pane.or(self.link.map(|(_, p)| p)), stop);
+    }
+
+    /// The pattern set with [`SessionHandle::set_stop_at`].
+    #[must_use]
+    pub fn stop_pattern(&self, pane: Option<PaneId>) -> Option<String> {
+        lock(&self.shared.stop_at)
+            .get(&pane.or(self.link.map(|(_, p)| p)))
+            .and_then(|h| h.pattern().map(str::to_owned))
+    }
+
+    /// Edit › Clear scrollback for the shell (`None`) or a tmux pane, also
+    /// in tmux.
+    pub fn clear_scrollback(&self, pane: Option<PaneId>) {
+        let pane = pane.or(self.link.map(|(_, p)| p));
+        match pane.and_then(|p| lock(&self.shared.panes).get(&p).cloned()) {
+            Some(t) => {
+                lock(&t).clear_scrollback();
+                if let Some(p) = pane {
+                    self.tmux_command(TmuxCmd::ClearHistory(p));
+                }
+            }
+            None => self.terminal().clear_scrollback(),
+        }
+    }
+
     /// Messages to read in a dialog (sharing tmux sessions).
     pub fn take_tells(&self) -> Vec<String> {
         std::mem::take(&mut *lock(&self.shared.tells))
@@ -1667,6 +1706,24 @@ pub struct PaneIo {
     shared: Arc<Shared>,
 }
 
+/// Edit › Stop following at a match: set (or with `None`, clear) the
+/// pattern of one terminal (`None`: the shell, else a tmux pane).
+fn set_stop_at(
+    shared: &Shared,
+    pane: Option<PaneId>,
+    stop: Option<Arc<crate::highlight::Highlighter>>,
+) {
+    let mut all = lock(&shared.stop_at);
+    match stop {
+        Some(s) => {
+            all.insert(pane, s);
+        }
+        None => {
+            all.remove(&pane);
+        }
+    }
+}
+
 /// A stop rule's hit in one terminal (`None`: the shell, else a tmux pane).
 fn take_stop(shared: &Shared, pane: Option<PaneId>) -> Option<(crate::shell::StopHit, u64)> {
     let mut scanners = lock(&shared.scanners);
@@ -1682,6 +1739,10 @@ impl crate::view::TermIo for PaneIo {
 
     fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
         take_stop(&self.shared, Some(self.pane))
+    }
+
+    fn stop_at(&self) -> Option<Arc<crate::highlight::Highlighter>> {
+        lock(&self.shared.stop_at).get(&Some(self.pane)).cloned()
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -1739,6 +1800,12 @@ impl crate::view::TermIo for SessionHandle {
 
     fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
         take_stop(&self.shared, self.link.map(|(_, p)| p))
+    }
+
+    fn stop_at(&self) -> Option<Arc<crate::highlight::Highlighter>> {
+        lock(&self.shared.stop_at)
+            .get(&self.link.map(|(_, p)| p))
+            .cloned()
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -2558,7 +2625,9 @@ fn feed_terminal(
     let (responses, events) = {
         let mut t = lock(terminal);
         let mut scanners = lock(&shared.scanners);
-        crate::shell::feed(&mut t, scanners.entry(pane_id).or_default(), bytes);
+        let scanner = scanners.entry(pane_id).or_default();
+        scanner.own_stop = lock(&shared.stop_at).get(&pane_id).cloned();
+        crate::shell::feed(&mut t, scanner, bytes);
         drop(scanners);
         (t.take_responses(), t.take_events())
     };
@@ -2669,7 +2738,8 @@ fn allowed_when_joined(shared: &Shared, t: &TmuxCmd) -> bool {
         TmuxCmd::SetOption(..)
         | TmuxCmd::ResizeWindow(..)
         | TmuxCmd::SelectWindow(_)
-        | TmuxCmd::SelectPane(_) => false,
+        | TmuxCmd::SelectPane(_)
+        | TmuxCmd::ClearHistory(_) => false,
         _ => {
             shared.notice(
                 "This tmux session is someone else's: you joined it, so its windows and panes \
@@ -2729,6 +2799,7 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
             c.new_window_beside(token, pane, dir.as_deref());
         }
         TmuxCmd::SetOption(name, value) => c.set_option(&name, &value),
+        TmuxCmd::ClearHistory(p) => c.clear_history(p),
         TmuxCmd::StopSharing => {
             c.stop_sharing();
         }

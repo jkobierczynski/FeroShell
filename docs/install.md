@@ -494,12 +494,21 @@ rules, earlier ones first where they overlap:
 - **Aa**: match case. **background**: colour the background (the text
   then dark) instead of the text.
 - **stop**: *stop following at a match*. When new output has a line
-  that matches, the view stops scrolling with it and shows that line a
-  third from the top while the output goes on underneath; a notice at the
-  top right says which rule. Click the notice, press Shift+End or scroll
-  to the bottom to follow again. Already scrolled back, the view is left
-  alone. (A rule with *stop* stops the view even with *Colour keywords*
-  off.)
+  that matches, the view stops scrolling with it and holds that line on
+  the middle row, the match selected, while the output goes on
+  underneath; a notice at the top right says which rule. Click the
+  notice, press Shift+End or Ctrl+Shift+End (Edit › *Follow new output*)
+  or scroll to the bottom to follow again; the next match stops it
+  again. Already scrolled back, the view is left alone. (A rule with
+  *stop* stops the view even with *Colour keywords* off.)
+
+For one terminal only, without a rule: **Edit › Stop following at a
+match…** opens a bar at the bottom of the window for a regular
+expression (case-insensitive unless it has a capital letter). Enter sets
+it for the focused terminal (or tmux pane); it stops the view the same
+way. Open the bar again to change it, or empty it and press Enter to stop
+watching. **Edit › Clear scrollback** forgets the focused terminal's
+scrollback (in a tmux pane, tmux's too); the screen stays.
 
 Highlighting looks at the rows on screen, so it costs nothing for output
 you do not see. A line is matched within one screen row: a word wrapped
