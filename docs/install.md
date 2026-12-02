@@ -163,7 +163,7 @@ command palette and Help › Keyboard shortcuts always show the keys in use.
 |---|---|
 | Ctrl+Shift+N | Connect to… |
 | Ctrl+Shift+R | Reconnect |
-| Ctrl+Shift+T | New tab (the same session again) |
+| Ctrl+Shift+T | New tab (the same session again; in tmux, a new tmux window) |
 | Ctrl+Shift+W | Close pane (the tab with its last pane; in a tmux window the tmux pane) |
 | Ctrl+F4 (macOS ⇧⌘W) | Close tab |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste (also Ctrl+Insert / Shift+Insert) |
@@ -494,12 +494,21 @@ rules, earlier ones first where they overlap:
 - **Aa**: match case. **background**: colour the background (the text
   then dark) instead of the text.
 - **stop**: *stop following at a match*. When new output has a line
-  that matches, the view stops scrolling with it and shows that line a
-  third from the top while the output goes on underneath; a notice at the
-  top right says which rule. Click the notice, press Shift+End or scroll
-  to the bottom to follow again. Already scrolled back, the view is left
-  alone. (A rule with *stop* stops the view even with *Colour keywords*
-  off.)
+  that matches, the view stops scrolling with it and holds that line on
+  the middle row, the match selected, while the output goes on
+  underneath; a notice at the top right says which rule. Click the
+  notice, press Shift+End or Ctrl+Shift+End (Edit › *Follow new output*)
+  or scroll to the bottom to follow again; the next match stops it
+  again. Already scrolled back, the view is left alone. (A rule with
+  *stop* stops the view even with *Colour keywords* off.)
+
+For one terminal only, without a rule: **Edit › Stop following at a
+match…** opens a bar at the bottom of the window for a regular
+expression (case-insensitive unless it has a capital letter). Enter sets
+it for the focused terminal (or tmux pane); it stops the view the same
+way. Open the bar again to change it, or empty it and press Enter to stop
+watching. **Edit › Clear scrollback** forgets the focused terminal's
+scrollback (in a tmux pane, tmux's too); the screen stays.
 
 Highlighting looks at the rows on screen, so it costs nothing for output
 you do not see. A line is matched within one screen row: a word wrapped
@@ -666,10 +675,17 @@ and it opens at once. The status line says *shared connection*.
   ports would be taken).
 - Several terminals on one connection share one worker process (see
   *One process per connection*).
+- A server allows only so many sessions on one connection (OpenSSH's
+  sshd 10 by default, its `MaxSessions`; tinysshd one). When it refuses
+  another, the new terminal logs in on its own instead, and the ones
+  opened after it share that login. Closed tabs, panes and file browsers
+  give their session back, so only the terminals that are open count.
+- In a tab attached to tmux, a new tab (Ctrl+Shift+T) is a new tmux window
+  in its own tab, so it belongs to the tmux session, comes back when you
+  attach again, and takes no session of the connection.
 - Turn it off under Settings › *New tabs and splits on a connected host
-  share its connection* if a server limits channels per connection
-  (OpenSSH's `MaxSessions`, 10 by default) or you want each terminal to
-  be independent. It applies to terminals opened afterwards.
+  share its connection* if you want each terminal to be independent. It
+  applies to terminals opened afterwards.
 - Terminals that start together (a workspace, or several reconnecting
   at once after a drop) log in once: the first makes the connection and
   the others wait for it and join it. If that login fails, the next one
@@ -781,9 +797,16 @@ for a password or passphrase asks again.
 
 A silent drop is noticed through the keepalive: after three unanswered
 keepalives (90 seconds with the default of 30). With the keepalive off, a
-drop is only noticed when something is sent. Turn it off per session with
-*Advanced › Reconnect automatically when the connection drops*. Connecting
-gives up after 30 seconds without an answer from the server.
+drop is only noticed when something is sent. Turn it off for every
+connection with **File › Reconnect automatically** (on by default), or per
+session with *Advanced › Reconnect automatically when the connection
+drops*. Connecting gives up after 30 seconds without an answer from the
+server.
+
+**File › Disconnect** ends the focused terminal's connection (only its own
+channel when other terminals share the connection), and does not reconnect
+by itself; *Reconnect* or *Close tab* follow. While FeroShell is waiting to
+reconnect, it stops the retries instead, as *Stop* does.
 
 ## Hosts from ~/.ssh/config
 
@@ -1236,6 +1259,48 @@ its windows, panes and screen contents. Closing a tmux window or pane ends
 the programs in it, so FeroShell asks first.
 
 ![tmux windows as tabs, panes as splits](screenshots/tmux-splits.png)
+
+### Shared tmux sessions
+
+A colleague on the same host can watch your tmux session live, or join it
+to type along. **Session › tmux › Share this session** (also in the command
+palette) asks for the session and, optionally, other accounts:
+
+- **Your own account** (leave Accounts empty): anyone who logs in to the
+  host as you can already reach your tmux, so nothing changes on the server.
+  FeroShell says how they join: Session › tmux › Join a shared session with
+  the session's name, or `tmux attach -E -r -t NAME`.
+- **Other accounts** (tmux 3.3 or later): FeroShell starts the session on a
+  tmux server of its own, at `/tmp/ferossh-share-YOU/default` (a directory
+  only you can write to, which FeroShell checks is yours before using it),
+  and lets only the accounts you name connect. tmux 3.9 and later keeps
+  them watch-only. Older tmux does not: through tmux's control mode a
+  "read-only" account can still type and run commands as you. So on older
+  tmux FeroShell shares with other accounts only when you tick **Let them
+  type**, which means trusting them with your account. A session already
+  running on your private tmux cannot move: sharing it with other accounts
+  starts a new session of that name on the shared server. If tmux does not
+  know an account, FeroShell says so.
+
+**Session › tmux › Join a shared session** asks whose session (empty for
+your own account) and which one (empty for the most recent). FeroShell joins
+read-only unless you tick **Type into it too**; while you only watch,
+typing does not reach the session. It never changes the owner's window
+sizes, layout, splits or options: closing a pane of a session you joined
+only hides it here, and new windows or splits are refused. It checks that
+`/tmp/ferossh-share-OWNER` really belongs to that account before connecting,
+so nobody else can pose as them. A session you joined is not joined again
+by itself after a dropped connection; join again from the menu.
+
+**Session › tmux › Stop sharing** takes every other account off the shared
+server (which detaches them), makes its socket private again, and detaches
+whoever watches your session read-only. It then asks tmux again who may
+connect, and says plainly if any other account is still let in.
+
+Sharing and joining type a short `sh -c '...'` script at the pane's shell
+(detaching first when the tab is attached to tmux), so they work from any
+login shell. FeroShell uses the same directory as FeroSSH, so the two
+share and join each other's sessions.
 
 ## Screenshots
 

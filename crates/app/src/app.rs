@@ -34,8 +34,10 @@ use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview,
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 
+mod stop_bar;
 mod tmux_keys;
 mod tmux_panes;
+mod tmux_share;
 use crate::view::TerminalView;
 use crate::view::{MenuItem, TermIo};
 use fero_core::tmux::{PaneId, Split, WindowId};
@@ -367,6 +369,7 @@ enum Modal {
 #[allow(clippy::struct_excessive_bools)]
 struct MenuTicks {
     copy_on_select: bool,
+    auto_reconnect: bool,
     tools_rail: bool,
     tools_pinned: bool,
     tab_strip: bool,
@@ -588,6 +591,12 @@ enum Action {
     AttachTmux(u64),
     /// Session › tmux › Switch tmux session: list them and pick.
     TmuxSessions(u64),
+    /// Session › tmux › Share this session.
+    ShareTmux(u64),
+    /// Session › tmux › Join a shared session.
+    JoinTmux(u64),
+    /// Session › tmux › Stop sharing.
+    StopSharing(u64),
     OpenWorkspacesFolder,
     /// Move the active tab this many places along the tab bar.
     MoveTabBy(isize),
@@ -634,6 +643,16 @@ enum Action {
     CloseTab(u64),
     ForceCloseTab(u64),
     Reconnect(u64),
+    /// Edit › Stop following at a match: the bar for the pattern.
+    StopAtMatch(u64),
+    /// Edit › Follow new output.
+    FollowOutput,
+    /// Edit › Clear scrollback.
+    ClearScrollback,
+    /// File › Disconnect: end the connection, or stop the retries.
+    Disconnect(u64),
+    /// File › Reconnect automatically, on or off.
+    ToggleAutoReconnect,
     /// Skip the wait of an automatic reconnect.
     RetryNow(u64),
     /// Stop reconnecting by itself.
@@ -803,6 +822,10 @@ pub struct App {
     /// The window colours applied to egui now (set again when they change).
     ui_colours: Option<crate::ui_colours::UiColours>,
     toasts: Vec<Toast>,
+    /// Sharing tmux sessions: the dialogs and messages to read.
+    sharing: tmux_share::Sharing,
+    /// Edit › Stop following at a match, while its bar is open.
+    stop_bar: Option<stop_bar::StopBar>,
     font_family: String,
     window_title: String,
     last_save: Instant,
@@ -1097,6 +1120,8 @@ impl App {
             status_feed: None,
             ui_colours: None,
             toasts: Vec::new(),
+            sharing: tmux_share::Sharing::default(),
+            stop_bar: None,
             font_family,
             window_title: String::new(),
             last_save: Instant::now(),
@@ -3214,6 +3239,17 @@ impl App {
             Command::QuickConnect => Action::QuickConnect,
             Command::NewProfile => Action::NewProfile,
             Command::Reconnect => Action::Reconnect(id?),
+            Command::Disconnect => Action::Disconnect(id?),
+            Command::StopAtMatch => Action::StopAtMatch(id?),
+            Command::FollowOutput => {
+                tab?;
+                Action::FollowOutput
+            }
+            Command::ClearScrollback => {
+                tab?;
+                Action::ClearScrollback
+            }
+            Command::AutoReconnect => Action::ToggleAutoReconnect,
             Command::RenameTerminal => Action::Rename(id?),
             Command::HideTerminal => Action::Hide(id?),
             Command::Sessions => Action::ShowSessions,
@@ -3365,6 +3401,9 @@ impl App {
             }
             Command::ShowLastHidden => Action::Show(self.hidden.last()?.id),
             Command::WordWrap => Action::ToggleWrap(id?),
+            Command::ShareTmux => Action::ShareTmux(id?),
+            Command::JoinTmux => Action::JoinTmux(id?),
+            Command::StopSharing => Action::StopSharing(id?),
             Command::OpenDownloadFolder => Action::OpenDownloadFolder,
         })
     }
@@ -3424,6 +3463,7 @@ impl App {
         let st = &self.settings.settings;
         let mut ticks = MenuTicks {
             copy_on_select: st.copy_on_select,
+            auto_reconnect: st.auto_reconnect,
             tools_rail: st.tools_rail,
             tools_pinned: st.tools_pinned,
             tab_strip: st.tab_bar == crate::settings::TabBar::Always,
@@ -3454,6 +3494,11 @@ impl App {
                     ui.close();
                 }
             };
+        // Connected (or reconnecting): something to disconnect.
+        let can_disconnect = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.retry.is_some() || !t.session.status().is_finished());
         egui::MenuBar::new().ui(ui, |ui| {
             let active = self.tabs.get(self.active).map(|t| t.id);
             let id = active.unwrap_or(0);
@@ -3479,6 +3524,18 @@ impl App {
                     has_tab,
                     Action::Reconnect(id),
                 );
+                act(
+                    ui,
+                    "Disconnect",
+                    k(Command::Disconnect),
+                    can_disconnect,
+                    Action::Disconnect(id),
+                );
+                ui.checkbox(&mut ticks.auto_reconnect, "Reconnect automatically")
+                    .on_hover_text(
+                        "Log in again by itself when a connection drops (for saved \
+                         sessions that allow it).",
+                    );
                 // FeroSSH's: the last eight, numbered, newest first.
                 ui.menu_button("Recent connections", |ui| {
                     if recent.is_empty() {
@@ -3528,6 +3585,27 @@ impl App {
                     k(Command::Find),
                     has_tab,
                     Action::Find,
+                );
+                act(
+                    ui,
+                    "Stop following at a match…",
+                    k(Command::StopAtMatch),
+                    has_tab,
+                    Action::StopAtMatch(id),
+                );
+                act(
+                    ui,
+                    "Follow new output",
+                    k(Command::FollowOutput),
+                    has_tab,
+                    Action::FollowOutput,
+                );
+                act(
+                    ui,
+                    "Clear scrollback",
+                    k(Command::ClearScrollback),
+                    has_tab,
+                    Action::ClearScrollback,
                 );
                 ui.separator();
                 act(
@@ -4005,9 +4083,10 @@ impl App {
                             t.tmux.active || t.session.tmux_link().is_some(),
                             t.tmux_focus(),
                             t.session.tmux_link(),
+                            t.session.tmux_joined(),
                         )
                     });
-                if let Some((tid, attached, focus, link)) = tmux_tab {
+                if let Some((tid, attached, focus, link, joined)) = tmux_tab {
                     ui.menu_button("tmux", |ui| {
                         act(ui, "Attach tmux", None, !attached, Action::AttachTmux(tid));
                         act(
@@ -4028,8 +4107,30 @@ impl App {
                             ui,
                             "Detach other clients…",
                             None,
-                            attached,
+                            attached && joined.is_none(),
                             Action::ShowModal(Modal::ConfirmDetachOthers(tid)),
+                        );
+                        ui.separator();
+                        act(
+                            ui,
+                            "Share this session…",
+                            None,
+                            joined.is_none(),
+                            Action::ShareTmux(tid),
+                        );
+                        act(
+                            ui,
+                            "Join a shared session…",
+                            None,
+                            true,
+                            Action::JoinTmux(tid),
+                        );
+                        act(
+                            ui,
+                            "Stop sharing",
+                            None,
+                            attached && joined.is_none(),
+                            Action::StopSharing(tid),
                         );
                         ui.separator();
                         act(
@@ -4212,6 +4313,7 @@ impl App {
         self.actions.append(&mut pushed);
         let st = &mut self.settings.settings;
         st.copy_on_select = ticks.copy_on_select;
+        st.auto_reconnect = ticks.auto_reconnect;
         st.tools_rail = ticks.tools_rail;
         st.tools_pinned = ticks.tools_pinned;
         st.tab_bar = if ticks.tab_strip {
@@ -5140,11 +5242,13 @@ impl App {
     /// Start, advance or end the automatic reconnects.
     fn retries(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
+        let auto = self.settings.settings.auto_reconnect;
         let mut fire = Vec::new();
         let mut toasts = Vec::new();
         for tab in &mut self.tabs {
             let status = tab.session.status();
             if tab.retry.is_none()
+                && auto
                 && tab.profile.auto_reconnect
                 && matches!(status, Status::Lost(_))
             {
@@ -5310,6 +5414,8 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.sharing_dialogs(ctx);
+        self.stop_bar(ctx);
         // Not in the first frame either (see the start-up actions).
         if ctx.cumulative_frame_nr() > 0
             && let Some(ws) = self.pending_workspace.take()
@@ -5890,7 +5996,12 @@ impl App {
                         && let Some(w) = t.session.tmux_link()
                         && !t.session.status().is_finished()
                     {
-                        t.session.tmux_command(TmuxCmd::KillWindow(w));
+                        // Someone else's session: closing only hides it here.
+                        if t.session.tmux_joined().is_some() {
+                            self.actions.push(Action::Hide(id));
+                        } else {
+                            t.session.tmux_command(TmuxCmd::KillWindow(w));
+                        }
                         continue;
                     }
                     self.connlog_track(Some((id, "Closed in FeroShell")));
@@ -6033,6 +6144,41 @@ impl App {
                         tab.tmux = TmuxTab::default();
                     }
                 }
+                Action::Disconnect(id) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        if t.retry.take().is_some() {
+                            self.toast("Stopped reconnecting");
+                        } else if t.session.status().is_finished() {
+                            self.toast("Not connected");
+                        } else {
+                            t.session.disconnect();
+                        }
+                    }
+                }
+                Action::StopAtMatch(id) => self.ask_stop_at(id),
+                Action::FollowOutput => {
+                    if let Some(t) = self.tabs.get(self.active) {
+                        let pane = t.tmux_focus().map(|(_, p)| p);
+                        match pane.and_then(|p| t.session.tmux_pane(p)) {
+                            Some(io) => crate::view::TermIo::terminal(&io).scroll_to_bottom(),
+                            None => t.session.terminal().scroll_to_bottom(),
+                        }
+                    }
+                }
+                Action::ClearScrollback => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        let pane = t.tmux_focus().map(|(_, p)| p);
+                        t.session.clear_scrollback(pane);
+                        match pane {
+                            Some(p) => t.tmux.view_mut(p).clear_selection(),
+                            None => t.view.clear_selection(),
+                        }
+                    }
+                }
+                Action::ToggleAutoReconnect => {
+                    let s = &mut self.settings.settings;
+                    s.auto_reconnect = !s.auto_reconnect;
+                }
                 Action::RetryNow(id) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id)
                         && let Some(r) = &mut t.retry
@@ -6071,6 +6217,17 @@ impl App {
                     if let Some(t) = self.tabs.get(self.active) {
                         if t.playback.is_some() {
                             self.toast("A recording being played cannot be duplicated");
+                        } else if t.session.tmux_link().is_some()
+                            && t.session.tmux_joined().is_none()
+                        {
+                            // A tab in a tmux session: a new tmux window in a
+                            // tab of its own, so it is in the session (and comes
+                            // back on attaching), on the same channel.
+                            let id = t.id;
+                            self.new_tmux_window_tab(id);
+                        } else if t.tmux.active && t.session.tmux_joined().is_none() {
+                            // tmux's own layout: a new window is a new tab there.
+                            t.session.tmux_command(TmuxCmd::NewWindow);
                         } else {
                             let profile = t.profile.clone();
                             let pane = t.tmux_focus().map(|(_, p)| p);
@@ -6143,6 +6300,9 @@ impl App {
                         }
                     }
                 }
+                Action::ShareTmux(id) => self.ask_share(id),
+                Action::JoinTmux(id) => self.ask_join(id),
+                Action::StopSharing(id) => self.stop_sharing(id),
                 Action::TmuxSessions(id) => {
                     if let Some(i) = self.tab_index(id) {
                         self.tabs[i].session.tmux_command(TmuxCmd::ListSessions);
@@ -6495,6 +6655,17 @@ impl App {
                         t.font_size = None;
                     }
                 }
+                Action::ShowModal(
+                    Modal::ConfirmKillPane(tab, _) | Modal::ConfirmKillWindow(tab, _),
+                ) if self
+                    .tab_index(tab)
+                    .is_some_and(|i| self.tabs[i].session.tmux_joined().is_some()) =>
+                {
+                    self.toast(
+                        "This tmux session is someone else's: you joined it, so its windows and \
+                         panes are theirs to close. Hide them here, or Detach tmux to leave.",
+                    );
+                }
                 Action::ShowModal(m) => self.modal = Some(m),
                 Action::Quit => {
                     if (self.settings.settings.confirm_close
@@ -6728,6 +6899,7 @@ impl eframe::App for App {
             || self.quick.is_some()
             || self.modal.is_some()
             || self.key_editor.is_some()
+            || self.sharing.open()
             || self
                 .active_tab()
                 .is_some_and(|t| t.session.prompt().is_some());

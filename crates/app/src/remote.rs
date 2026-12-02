@@ -1545,6 +1545,20 @@ pub struct RemoteSftp {
     sftp: u32,
 }
 
+impl Drop for RemoteSftp {
+    fn drop(&mut self) {
+        // The worker closes the SFTP channel: otherwise it would hold one
+        // of the connection's sessions (sshd's MaxSessions, 10 by default)
+        // until the connection ends, and a shared connection runs out.
+        // Request 0 is never one being waited for, so the reply is dropped.
+        let _ = self.mux.send(&Message::Sftp {
+            req: 0,
+            sftp: self.sftp,
+            op: SftpOp::Close,
+        });
+    }
+}
+
 impl RemoteSftp {
     async fn op(&self, op: SftpOp) -> Result<Reply> {
         let sftp = self.sftp;

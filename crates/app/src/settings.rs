@@ -34,6 +34,9 @@ pub struct Settings {
     pub scrollback_lines: usize,
     /// Copy the selection to the clipboard as soon as the mouse is released.
     pub copy_on_select: bool,
+    /// File › Reconnect automatically: log in again by itself when a
+    /// connection drops (for profiles that allow it, the default).
+    pub auto_reconnect: bool,
     /// Let servers set the tab and window title (sanitised).
     pub allow_title_change: bool,
     /// A desktop notification when a program asks for one (OSC 9, OSC 777)
@@ -183,6 +186,7 @@ impl Default for Settings {
             font_size: 14.0,
             scrollback_lines: 10_000,
             copy_on_select: false,
+            auto_reconnect: true,
             allow_title_change: true,
             desktop_notifications: true,
             bell_notifies: false,

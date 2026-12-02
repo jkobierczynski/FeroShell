@@ -163,6 +163,8 @@ pub struct Scanner {
     lines: u64,
     /// The first line a stop rule matched, not yet taken.
     stop: Option<StopHit>,
+    /// Edit › Stop following at a match for this terminal, if set.
+    pub own_stop: Option<std::sync::Arc<crate::highlight::Highlighter>>,
 }
 
 /// The folder in a `user@host:dir$ ` prompt (bash's default on Debian and
@@ -355,7 +357,7 @@ impl Scanner {
         let mut pieces = Vec::new();
         let mut from = 0;
         let rules = crate::highlight::current();
-        let stops = rules.has_stop();
+        let stops = rules.has_stop() || self.own_stop.is_some();
         for (i, &b) in bytes.iter().enumerate() {
             let ended = match (self.state, b) {
                 (State::Ground, 0x1b) => {
@@ -365,7 +367,8 @@ impl Scanner {
                 (State::Ground, b'\n') => {
                     if stops && self.stop.is_none() {
                         let text = String::from_utf8_lossy(&self.line);
-                        if let Some(rule) = rules.stop_match(&text) {
+                        let own = self.own_stop.as_ref().and_then(|o| o.stop_match(&text));
+                        if let Some(rule) = own.or_else(|| rules.stop_match(&text)) {
                             self.stop = Some(StopHit {
                                 line: self.lines,
                                 rule: rule.to_owned(),

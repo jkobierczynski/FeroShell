@@ -858,6 +858,11 @@ async fn open_shell(
         () = from_server => {}
         () = to_server => {}
     }
+    // Closed on every way out (the window gone while output still came
+    // too): russh does not close a channel that is dropped, and an open
+    // one holds a session (sshd's MaxSessions) until the connection ends.
+    // Closing one the server already closed sends nothing.
+    let _ = writer.close().await;
     lock(&w.shells).remove(&chan);
     // Dropping the stream sends Close.
 }

@@ -504,6 +504,42 @@ pub enum TmuxCmd {
     NewWindowBeside(u64, PaneId, Option<String>),
     /// Set a session option (the saved layout).
     SetOption(String, String),
+    /// Session › tmux › Stop sharing.
+    StopSharing,
+    /// Forget a pane's scrollback in tmux too.
+    ClearHistory(PaneId),
+}
+
+/// How long a typed Share or Join line waits for control mode to start;
+/// a control mode starting later is something else.
+const SHARE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Session › tmux › Share this session, for other accounts: waiting for
+/// control mode on the shared server to say its version.
+#[derive(Debug, Clone)]
+struct ShareAsked {
+    accounts: Vec<String>,
+    can_type: bool,
+    at: Instant,
+}
+
+/// Sharing and joining, between the line typed and control mode.
+#[derive(Debug, Default)]
+struct Sharing {
+    /// A line to type at the shell once control mode has ended (after
+    /// detaching to share or join).
+    after_detach: Option<Vec<u8>>,
+    /// Share typed: open the server to these accounts once attached.
+    share: Option<ShareAsked>,
+    /// Join typed: the next control mode is joined (`true`: to type).
+    join: Option<(bool, Instant)>,
+    /// The share being opened in this control mode.
+    opening: Option<ShareAsked>,
+    /// This control mode joined someone's session: watching (`false`) or
+    /// to type along (`true`).
+    joined: Option<bool>,
+    /// Told the user they only watch.
+    told_watching: bool,
 }
 
 enum Cmd {
@@ -520,6 +556,8 @@ enum Cmd {
     Forward(FwdCmd),
     /// `~.`: end this connection's shell, as the user asked.
     Disconnect,
+    /// File › Disconnect: the same, from the menu.
+    HangUp,
     /// `~B`: a break, on a serial console or Telnet.
     Break,
 }
@@ -575,6 +613,14 @@ struct Shared {
     /// Keys the user typed into the shell so far, so a script running in
     /// it stops when they type (see [`SessionHandle::keys_typed`]).
     keys_typed: AtomicU64,
+    /// Sharing and joining tmux sessions.
+    sharing: Mutex<Sharing>,
+    /// Edit › Stop following at a match, per terminal (`None`: the shell,
+    /// else a tmux pane).
+    stop_at: Mutex<HashMap<Option<PaneId>, Arc<crate::highlight::Highlighter>>>,
+    /// Longer messages that need reading (how to join a shared session),
+    /// for a dialog rather than a toast.
+    tells: Mutex<Vec<String>>,
 }
 
 /// The most output a script tap keeps between frames.
@@ -616,7 +662,16 @@ impl Shared {
             scanners: Mutex::new(HashMap::new()),
             tap: Mutex::new(None),
             keys_typed: AtomicU64::new(0),
+            sharing: Mutex::new(Sharing::default()),
+            stop_at: Mutex::new(HashMap::new()),
+            tells: Mutex::new(Vec::new()),
         })
+    }
+
+    /// A message to read, in a dialog.
+    fn tell(&self, msg: String) {
+        lock(&self.tells).push(msg);
+        (self.wake)();
     }
 
     fn set_status(&self, s: Status) {
@@ -1214,6 +1269,142 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// Edit › Stop following at a match for the shell (`None`) or a tmux
+    /// pane of this tab; `None` stops watching.
+    pub fn set_stop_at(
+        &self,
+        pane: Option<PaneId>,
+        stop: Option<Arc<crate::highlight::Highlighter>>,
+    ) {
+        set_stop_at(&self.shared, pane.or(self.link.map(|(_, p)| p)), stop);
+    }
+
+    /// The pattern set with [`SessionHandle::set_stop_at`].
+    #[must_use]
+    pub fn stop_pattern(&self, pane: Option<PaneId>) -> Option<String> {
+        lock(&self.shared.stop_at)
+            .get(&pane.or(self.link.map(|(_, p)| p)))
+            .and_then(|h| h.pattern().map(str::to_owned))
+    }
+
+    /// Edit › Clear scrollback for the shell (`None`) or a tmux pane, also
+    /// in tmux.
+    pub fn clear_scrollback(&self, pane: Option<PaneId>) {
+        let pane = pane.or(self.link.map(|(_, p)| p));
+        match pane.and_then(|p| lock(&self.shared.panes).get(&p).cloned()) {
+            Some(t) => {
+                lock(&t).clear_scrollback();
+                if let Some(p) = pane {
+                    self.tmux_command(TmuxCmd::ClearHistory(p));
+                }
+            }
+            None => self.terminal().clear_scrollback(),
+        }
+    }
+
+    /// Messages to read in a dialog (sharing tmux sessions).
+    pub fn take_tells(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.shared.tells))
+    }
+
+    /// Whether this tab's tmux control mode joined someone's session:
+    /// watching (`Some(false)`) or to type along (`Some(true)`).
+    #[must_use]
+    pub fn tmux_joined(&self) -> Option<bool> {
+        lock(&self.shared.tmux)
+            .as_ref()
+            .and(lock(&self.shared.sharing).joined)
+    }
+
+    /// Type `line` at the shell: now, or after detaching when in control
+    /// mode (the shell's input is tmux's then).
+    fn type_line(&self, line: String) -> Result<(), &'static str> {
+        if !matches!(self.status(), Status::Connected(_)) {
+            return Err("This needs a connected shell");
+        }
+        // Ctrl+U first: whatever was half typed at the prompt goes.
+        let mut bytes = vec![0x15];
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\r');
+        if lock(&self.shared.tmux).is_some() {
+            lock(&self.shared.sharing).after_detach = Some(bytes);
+            let _ = self.cmd.send(Cmd::Tmux(TmuxCmd::Detach));
+            return Ok(());
+        }
+        if self
+            .terminal()
+            .term()
+            .mode()
+            .contains(fero_core::term::alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            return Err("A full-screen program is running; leave it first");
+        }
+        self.send(bytes);
+        Ok(())
+    }
+
+    /// Session › tmux › Share this session, for other accounts: session
+    /// `name` on this account's shared tmux server (started if needed),
+    /// open to `accounts` (valid account names) once tmux's version says
+    /// it can keep the promise: read-only unless `can_type`.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing was typed.
+    pub fn share_tmux(
+        &self,
+        name: &str,
+        accounts: Vec<String>,
+        can_type: bool,
+    ) -> Result<(), &'static str> {
+        if self.tmux_joined().is_some() {
+            return Err("This tab joined someone else's tmux session: it cannot share it");
+        }
+        if accounts.is_empty() {
+            return Err("No accounts to share with");
+        }
+        {
+            let mut sh = lock(&self.shared.sharing);
+            sh.share = Some(ShareAsked {
+                accounts,
+                can_type,
+                at: Instant::now(),
+            });
+            sh.join = None;
+        }
+        let r = self.type_line(tmux::share::share_line(name));
+        if r.is_err() {
+            lock(&self.shared.sharing).share = None;
+        }
+        r
+    }
+
+    /// Session › tmux › Join a shared session: watch (or, with
+    /// `can_type`, join to type) session `session` (tmux's most recent for
+    /// `None`) that account `owner` shares, or of this account's own tmux
+    /// for `None`. `owner` must be a valid account name.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing was typed.
+    pub fn join_tmux(
+        &self,
+        owner: Option<&str>,
+        session: Option<&str>,
+        can_type: bool,
+    ) -> Result<(), &'static str> {
+        {
+            let mut sh = lock(&self.shared.sharing);
+            sh.join = Some((can_type, Instant::now()));
+            sh.share = None;
+        }
+        let r = self.type_line(tmux::share::join_line(owner, session, can_type));
+        if r.is_err() {
+            lock(&self.shared.sharing).join = None;
+        }
+        r
+    }
+
     /// Ask tmux to do something (control mode only).
     pub fn tmux_command(&self, c: TmuxCmd) {
         if lock(&self.shared.tmux).is_some() {
@@ -1313,6 +1504,12 @@ impl SessionHandle {
             t.advance(text.as_bytes());
         }
         (self.shared.wake)();
+    }
+
+    /// File › Disconnect: end this terminal's shell (the connection too
+    /// when no other terminal shares it).
+    pub fn disconnect(&self) {
+        let _ = self.cmd.send(Cmd::HangUp);
     }
 
     fn run_escape(&self, x: crate::escape::Escape) {
@@ -1509,6 +1706,24 @@ pub struct PaneIo {
     shared: Arc<Shared>,
 }
 
+/// Edit › Stop following at a match: set (or with `None`, clear) the
+/// pattern of one terminal (`None`: the shell, else a tmux pane).
+fn set_stop_at(
+    shared: &Shared,
+    pane: Option<PaneId>,
+    stop: Option<Arc<crate::highlight::Highlighter>>,
+) {
+    let mut all = lock(&shared.stop_at);
+    match stop {
+        Some(s) => {
+            all.insert(pane, s);
+        }
+        None => {
+            all.remove(&pane);
+        }
+    }
+}
+
 /// A stop rule's hit in one terminal (`None`: the shell, else a tmux pane).
 fn take_stop(shared: &Shared, pane: Option<PaneId>) -> Option<(crate::shell::StopHit, u64)> {
     let mut scanners = lock(&shared.scanners);
@@ -1524,6 +1739,10 @@ impl crate::view::TermIo for PaneIo {
 
     fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
         take_stop(&self.shared, Some(self.pane))
+    }
+
+    fn stop_at(&self) -> Option<Arc<crate::highlight::Highlighter>> {
+        lock(&self.shared.stop_at).get(&Some(self.pane)).cloned()
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -1581,6 +1800,12 @@ impl crate::view::TermIo for SessionHandle {
 
     fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
         take_stop(&self.shared, self.link.map(|(_, p)| p))
+    }
+
+    fn stop_at(&self) -> Option<Arc<crate::highlight::Highlighter>> {
+        lock(&self.shared.stop_at)
+            .get(&self.link.map(|(_, p)| p))
+            .cloned()
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -1693,6 +1918,20 @@ fn unreachable_text(e: &RemoteError) -> String {
     }
 }
 
+/// How the connection ended, once the worker has said so: a channel can
+/// end (its stream closed with the connection) a moment before the
+/// worker's word on why arrives. Without it a dropped connection looked
+/// like a clean close, and was not reconnected.
+async fn end_soon(session: &Session) -> Option<SessionEnd> {
+    for _ in 0..20 {
+        if let Some(end) = session.end_reason() {
+            return Some(end);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    session.end_reason()
+}
+
 /// A write failed in an open session: a dropped connection if the
 /// session says so.
 fn broken(session: &Session, e: impl std::fmt::Display) -> Failure {
@@ -1761,26 +2000,10 @@ async fn run(
             }
         }
     };
-    let (session, lease, shared_conn) = if let Some((session, lease)) = joined {
+    let (mut session, mut lease, mut shared_conn) = if let Some((session, lease)) = joined {
         (session, Some(lease), true)
     } else {
-        let mut via: Option<(Arc<Session>, String)> = None;
-        for (i, hop) in jumps.iter().enumerate() {
-            *lock(&shared.hop) = Some(Hop {
-                name: hop.name.clone(),
-                destination: hop.destination(),
-                index: i + 1,
-                count: jumps.len(),
-            });
-            shared.set_status(Status::Connecting);
-            let s = connect_one(hop, via.take(), cfg, &secrets, shared)
-                .await
-                .map_err(|f| f.on_jump_host(&hop.name))?;
-            via = Some((Arc::new(s), hop.name.clone()));
-        }
-        *lock(&shared.hop) = None;
-        shared.set_status(Status::Connecting);
-        let session = Arc::new(connect_one(&cfg.profile, via, cfg, &secrets, shared).await?);
+        let session = login(cfg, &jumps, &secrets, shared).await?;
         let lease = maker.and_then(|m| m.register(&session));
         (session, lease, false)
     };
@@ -1833,10 +2056,40 @@ async fn run(
         None
     };
     let command = tmux_profile.as_deref().or(start.as_deref());
-    let channel = session
+    let channel = match session
         .open_with_agent(command, &pty, agent, x11.as_deref())
         .await
-        .map_err(other)?;
+    {
+        Ok(c) => c,
+        // A shared connection that is still up refused another session
+        // (sshd's MaxSessions, 10 by default; tinysshd takes one): this
+        // terminal logs in on its own, and the ones that open next share
+        // that login instead (as FeroSSH does).
+        Err(_) if shared_conn && session.end_reason().is_none() => {
+            drop(lease.take());
+            let own = login(cfg, &jumps, &secrets, shared).await?;
+            lease = key.clone().map(|k| crate::connections::replace(k, &own));
+            session = own;
+            shared_conn = false;
+            if agent {
+                let f = session.agent_forwarding(|| {
+                    crate::agent_fwd::Forwarding::new(
+                        format!("{}@{}", cfg.profile.user, cfg.profile.host),
+                        cfg.profile.allow_rsa_sha2,
+                        Arc::new(SystemAgent),
+                    )
+                });
+                let asker: Arc<dyn crate::agent_fwd::Asker> = shared.clone();
+                f.add_asker(&asker);
+            }
+            // No X11 on the new login: its display was set up on the old.
+            session
+                .open_with_agent(command, &pty, agent, None)
+                .await
+                .map_err(other)?
+        }
+        Err(e) => return Err(other(e)),
+    };
     let summary = connected_summary(&session, shared, shared_conn);
     shared.set_status(Status::Connected(summary));
     let mut forwarder = Forwarder::new(
@@ -1874,6 +2127,7 @@ async fn run(
     let mut by_user = false;
     // Ended with the escape `~.`.
     let mut escaped = false;
+    let mut hung_up = false;
     let mut zm = Zmodem::new();
     // The open ZMODEM question: (prompt id, answer).
     let mut zm_prompt: Option<(u64, oneshot::Receiver<Answer>)> = None;
@@ -1920,13 +2174,17 @@ async fn run(
                     }
                 }
                 Some(Cmd::Keys(pane, b)) => {
-                    if let Some(c) = &mut ctl {
+                    if let Some(c) = &mut ctl
+                        && may_type(shared)
+                    {
                         c.send_keys(pane, &b);
                         writer.write(&c.take_output()).await.map_err(|e| broken(&session, e))?;
                     }
                 }
                 Some(Cmd::KeyName(pane, name, encoded)) => {
-                    if let Some(c) = &mut ctl {
+                    if let Some(c) = &mut ctl
+                        && may_type(shared)
+                    {
                         if !c.send_key(pane, &name) {
                             c.send_keys(pane, &encoded);
                         }
@@ -1934,7 +2192,9 @@ async fn run(
                     }
                 }
                 Some(Cmd::Tmux(t)) => {
-                    if let Some(c) = &mut ctl {
+                    if let Some(c) = &mut ctl
+                        && allowed_when_joined(shared, &t)
+                    {
                         tmux_command(c, t);
                         writer.write(&c.take_output()).await.map_err(|e| broken(&session, e))?;
                     }
@@ -1949,6 +2209,12 @@ async fn run(
                 Some(Cmd::Disconnect) => {
                     by_user = true;
                     escaped = true;
+                    let _ = writer.close().await;
+                    break;
+                }
+                Some(Cmd::HangUp) => {
+                    by_user = true;
+                    hung_up = true;
                     let _ = writer.close().await;
                     break;
                 }
@@ -2012,7 +2278,9 @@ async fn run(
                     Segment::ControlEnd => {
                         ctl = None;
                         detached = true;
-                        end_control(terminal, shared);
+                        if let Some(line) = end_control(terminal, shared) {
+                            writer.write(&line).await.map_err(|e| broken(&session, e))?;
+                        }
                     }
                 }
             }
@@ -2042,7 +2310,7 @@ async fn run(
     // closed it: did the connection drop under it?
     if exit.is_none()
         && !by_user
-        && let Some(end) = session.end_reason()
+        && let Some(end) = end_soon(&session).await
         && end.is_drop()
     {
         if ctl.is_some() {
@@ -2064,6 +2332,7 @@ async fn run(
     }
     Ok(match exit {
         _ if escaped => "closed with the escape sequence".into(),
+        _ if hung_up => "closed with File › Disconnect".into(),
         _ if detached && tmux_profile.is_some() => "tmux detached".into(),
         Some(0) => "the shell exited".into(),
         Some(s) => format!("the shell exited with status {s}"),
@@ -2182,7 +2451,7 @@ async fn files_only(
                     let _ = reply.send(Err(NO_COMMANDS.into()));
                 }
                 Some(Cmd::Forward(c)) => forwarder.command(c),
-                Some(Cmd::Disconnect) | None => {
+                Some(Cmd::Disconnect | Cmd::HangUp) | None => {
                     by_user = true;
                     break;
                 }
@@ -2193,7 +2462,7 @@ async fn files_only(
     }
     drop(forwarder);
     if !by_user
-        && let Some(end) = session.end_reason()
+        && let Some(end) = end_soon(&session).await
         && end.is_drop()
     {
         return Err(Failure::Dropped(end_text(&end)));
@@ -2356,7 +2625,9 @@ fn feed_terminal(
     let (responses, events) = {
         let mut t = lock(terminal);
         let mut scanners = lock(&shared.scanners);
-        crate::shell::feed(&mut t, scanners.entry(pane_id).or_default(), bytes);
+        let scanner = scanners.entry(pane_id).or_default();
+        scanner.own_stop = lock(&shared.stop_at).get(&pane_id).cloned();
+        crate::shell::feed(&mut t, scanner, bytes);
         drop(scanners);
         (t.take_responses(), t.take_events())
     };
@@ -2406,13 +2677,24 @@ fn start_control(terminal: &Mutex<Terminal>, shared: &Shared, cfg: &SessionConfi
     };
     *lock(&shared.tmux) = Some(TmuxView::default());
     lock(&shared.panes).clear();
+    {
+        // A Share or Join typed lately is this control mode.
+        let mut sh = lock(&shared.sharing);
+        let fresh = |at: Instant| at.elapsed() < SHARE_WAIT;
+        sh.opening = sh.share.take().filter(|a| fresh(a.at));
+        sh.joined = sh.join.take().filter(|(_, at)| fresh(*at)).map(|(t, _)| t);
+        sh.told_watching = false;
+        sh.after_detach = None;
+    }
     let history = u32::try_from(cfg.terminal.scrollback_lines)
         .unwrap_or(TMUX_HISTORY)
         .min(TMUX_HISTORY);
     Controller::new(cols, rows, history)
 }
 
-fn end_control(terminal: &Mutex<Terminal>, shared: &Shared) {
+/// Control mode ended: the shell shows again. A line to type there now
+/// (Share or Join asked while attached), if any.
+fn end_control(terminal: &Mutex<Terminal>, shared: &Shared) -> Option<Vec<u8>> {
     *lock(&shared.tmux) = None;
     *lock(&shared.tmux_session) = None;
     lock(&shared.panes).clear();
@@ -2421,6 +2703,70 @@ fn end_control(terminal: &Mutex<Terminal>, shared: &Shared) {
         .take()
         .unwrap_or_else(|| "detached".into());
     lock(terminal).advance(format!("\x1b[0m\x1b[2m--- tmux: {reason} ---\x1b[0m\r\n").as_bytes());
+    let mut sh = lock(&shared.sharing);
+    sh.joined = None;
+    sh.opening = None;
+    sh.after_detach.take()
+}
+
+/// Whether keys may go to tmux: not while only watching someone's session
+/// (tmux would refuse each one); says so once.
+fn may_type(shared: &Shared) -> bool {
+    let mut sh = lock(&shared.sharing);
+    if sh.joined != Some(false) {
+        return true;
+    }
+    if !std::mem::replace(&mut sh.told_watching, true) {
+        drop(sh);
+        shared.notice(
+            "You are watching this tmux session read-only: typing does not reach it".into(),
+        );
+    }
+    false
+}
+
+/// Whether tmux command `t` may go to a session joined from someone else:
+/// one that joined changes nothing of the owner's (windows, splits, sizes,
+/// the saved layout), as FeroSSH does. Says why when the user asked for it.
+fn allowed_when_joined(shared: &Shared, t: &TmuxCmd) -> bool {
+    if lock(&shared.sharing).joined.is_none() {
+        return true;
+    }
+    match t {
+        TmuxCmd::Resize(..) | TmuxCmd::Detach | TmuxCmd::ListSessions => true,
+        // Done by themselves (layout kept, focus followed): left out quietly.
+        TmuxCmd::SetOption(..)
+        | TmuxCmd::ResizeWindow(..)
+        | TmuxCmd::SelectWindow(_)
+        | TmuxCmd::SelectPane(_)
+        | TmuxCmd::ClearHistory(_) => false,
+        _ => {
+            shared.notice(
+                "This tmux session is someone else's: you joined it, so its windows and panes \
+                 are theirs to change"
+                    .into(),
+            );
+            false
+        }
+    }
+}
+
+/// What to tell when session `session` on the shared server at `socket` is
+/// open to the accounts asked.
+fn shared_text(session: &str, socket: &str, asked: &ShareAsked) -> String {
+    let owner = tmux::share::share_owner(socket).unwrap_or_default();
+    format!(
+        "Sharing tmux session {session} with {} ({}). They join with Session › tmux › Join a \
+         shared session, shared by account {owner}, or: tmux -S {socket} attach -E{} -t {session}. \
+         Session › tmux › Stop sharing ends it.",
+        asked.accounts.join(", "),
+        if asked.can_type {
+            "they can type, and so run commands as you"
+        } else {
+            "watch only"
+        },
+        if asked.can_type { "" } else { " -r" },
+    )
 }
 
 /// tmux before 3.0 has no `send-keys -H`, so typing would not work.
@@ -2453,6 +2799,10 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
             c.new_window_beside(token, pane, dir.as_deref());
         }
         TmuxCmd::SetOption(name, value) => c.set_option(&name, &value),
+        TmuxCmd::ClearHistory(p) => c.clear_history(p),
+        TmuxCmd::StopSharing => {
+            c.stop_sharing();
+        }
     }
 }
 
@@ -2487,7 +2837,18 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
     match e {
         E::Server { version, socket } => {
             if let Some(t) = lock(&shared.tmux_session).as_mut() {
-                t.socket = socket;
+                t.socket.clone_from(&socket);
+            }
+            let opening = lock(&shared.sharing).opening.take();
+            if let Some(asked) = opening {
+                let session = lock(&shared.tmux)
+                    .as_ref()
+                    .map(|v| v.session.clone())
+                    .unwrap_or_default();
+                shared.tell(match c.open_share(&asked.accounts, asked.can_type) {
+                    Ok(socket) => shared_text(&session, &socket, &asked),
+                    Err(why) => why.to_string(),
+                });
             }
             if let Some(v) = lock(&shared.tmux).as_mut() {
                 v.version = Some(version.clone());
@@ -2500,7 +2861,10 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
         }
         E::Exit { reason } => *lock(&shared.tmux_exit) = reason,
         E::Attached { session } => {
-            *lock(&shared.tmux_session) = Some(TmuxTarget {
+            // A session joined from someone else is not joined again by
+            // itself after a dropped connection (it would be writable).
+            let joined = lock(&shared.sharing).joined.is_some();
+            *lock(&shared.tmux_session) = (!joined).then(|| TmuxTarget {
                 socket: String::new(),
                 session: session.clone(),
             });
@@ -2624,8 +2988,41 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
             n => format!("Detached {n} other clients from this tmux session"),
         }),
         E::Message(m) => shared.notice(format!("tmux: {m}")),
+        E::ShareRefused { account, message } => {
+            shared.tell(format!("tmux did not let {account} in: {message}"));
+        }
+        E::Unshared(u) => shared.tell(u.text()),
         _ => {}
     }
+}
+
+/// Log in to the target through the jump hosts: a connection of this
+/// terminal's own.
+async fn login(
+    cfg: &SessionConfig,
+    jumps: &[Profile],
+    secrets: &Arc<dyn Secrets>,
+    shared: &Arc<Shared>,
+) -> Result<Arc<Session>, Failure> {
+    let mut via: Option<(Arc<Session>, String)> = None;
+    for (i, hop) in jumps.iter().enumerate() {
+        *lock(&shared.hop) = Some(Hop {
+            name: hop.name.clone(),
+            destination: hop.destination(),
+            index: i + 1,
+            count: jumps.len(),
+        });
+        shared.set_status(Status::Connecting);
+        let s = connect_one(hop, via.take(), cfg, secrets, shared)
+            .await
+            .map_err(|f| f.on_jump_host(&hop.name))?;
+        via = Some((Arc::new(s), hop.name.clone()));
+    }
+    *lock(&shared.hop) = None;
+    shared.set_status(Status::Connecting);
+    Ok(Arc::new(
+        connect_one(&cfg.profile, via, cfg, secrets, shared).await?,
+    ))
 }
 
 /// Connect to `profile` (directly, or through `via`) and authenticate.

@@ -18,7 +18,7 @@
 //! failed, the next one tries).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use tokio::sync::watch;
@@ -69,7 +69,7 @@ pub fn key(target: &Profile, jumps: &[Profile]) -> Key {
 
 struct Entry {
     session: Arc<Session>,
-    users: usize,
+    users: Arc<AtomicUsize>,
 }
 
 static POOL: LazyLock<Mutex<HashMap<Key, Entry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -151,6 +151,9 @@ pub fn claim(key: &Key) -> Claim {
 pub struct Lease {
     key: Key,
     session: Arc<Session>,
+    /// The terminals on this connection (also once another connection
+    /// took its place in the pool, see [`replace`]).
+    users: Arc<AtomicUsize>,
 }
 
 impl Lease {
@@ -158,22 +161,19 @@ impl Lease {
     /// disconnects when done).
     #[must_use]
     pub fn last(&self) -> bool {
-        pool()
-            .get(&self.key)
-            .is_none_or(|e| !Arc::ptr_eq(&e.session, &self.session) || e.users <= 1)
+        self.users.load(Ordering::SeqCst) <= 1
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut p = pool();
-        if let Some(e) = p.get_mut(&self.key)
-            && Arc::ptr_eq(&e.session, &self.session)
+        let left = self.users.fetch_sub(1, Ordering::SeqCst) - 1;
+        if left == 0
+            && p.get(&self.key)
+                .is_some_and(|e| Arc::ptr_eq(&e.session, &self.session))
         {
-            e.users -= 1;
-            if e.users == 0 {
-                p.remove(&self.key);
-            }
+            p.remove(&self.key);
         }
     }
 }
@@ -188,13 +188,14 @@ pub fn join(key: &Key) -> Option<(Arc<Session>, Lease)> {
         p.remove(key);
         return None;
     }
-    e.users += 1;
+    e.users.fetch_add(1, Ordering::SeqCst);
     let session = e.session.clone();
     Some((
         session.clone(),
         Lease {
             key: key.clone(),
             session,
+            users: e.users.clone(),
         },
     ))
 }
@@ -210,17 +211,32 @@ pub fn register(key: Key, session: &Arc<Session>) -> Option<Lease> {
     {
         return None;
     }
+    Some(insert(&mut p, key, session))
+}
+
+fn insert(p: &mut HashMap<Key, Entry>, key: Key, session: &Arc<Session>) -> Lease {
+    let users = Arc::new(AtomicUsize::new(1));
     p.insert(
         key.clone(),
         Entry {
             session: session.clone(),
-            users: 1,
+            users: users.clone(),
         },
     );
-    Some(Lease {
+    Lease {
         key,
         session: session.clone(),
-    })
+        users,
+    }
+}
+
+/// The connection for `key` refused another session (sshd's
+/// `MaxSessions`, 10 by default; tinysshd takes one): `session`, a login of
+/// its own, takes its place for the terminals that open next, so they
+/// share that one instead. The terminals on the old connection keep it.
+#[must_use]
+pub fn replace(key: Key, session: &Arc<Session>) -> Lease {
+    insert(&mut pool(), key, session)
 }
 
 /// How many connections are shared now (for tests and the status line).
