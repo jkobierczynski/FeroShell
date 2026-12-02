@@ -33,6 +33,8 @@ use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
 use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview, drop_side};
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
+
+mod tmux_panes;
 use crate::view::TerminalView;
 use crate::view::{MenuItem, TermIo};
 use fero_core::tmux::{PaneId, Split, WindowId};
@@ -742,6 +744,16 @@ pub struct App {
     modal: Option<Modal>,
     /// Terminals hidden from view (Session › Hide terminal), still running.
     hidden: Vec<Tab>,
+    /// Tabs running tmux in control mode whose windows are shown as panes
+    /// (see `tmux_panes`): out of the tab bar until control mode ends.
+    tmux_gateways: Vec<Tab>,
+    /// Splits waiting for the tmux window they asked for, by token.
+    tmux_splits: HashMap<u64, tmux_panes::PendingSplit>,
+    /// Where windows that tmux opened for a split go, until shown:
+    /// (gateway, window) to (pane beside, direction) or a new tab.
+    tmux_places: HashMap<(u64, WindowId), tmux_panes::PlaceKey>,
+    /// The layout kept in each gateway's tmux session.
+    tmux_sync: HashMap<u64, tmux_panes::SyncState>,
     /// The session manager tool's state.
     session_mgr: crate::sessions::Manager,
     /// Save layout as workspace: the name typed, and whether that name's
@@ -1039,6 +1051,10 @@ impl App {
             quick: None,
             modal: None,
             hidden: Vec::new(),
+            tmux_gateways: Vec::new(),
+            tmux_splits: HashMap::new(),
+            tmux_places: HashMap::new(),
+            tmux_sync: HashMap::new(),
             session_mgr: crate::sessions::Manager::default(),
             save_workspace: None,
             pending_workspace: None,
@@ -2195,7 +2211,12 @@ impl App {
         let profiles = &self.profiles.list;
         let hosts = &self.ssh_config;
         let mut new = Vec::new();
-        for tab in self.tabs.iter_mut().chain(self.hidden.iter_mut()) {
+        for tab in self
+            .tabs
+            .iter_mut()
+            .chain(self.hidden.iter_mut())
+            .filter(|t| t.session.tmux_link().is_none())
+        {
             match closing {
                 Some((id, why)) if id == tab.id => {
                     new.extend(connlog_events(profiles, hosts, tab, Some(why)))
@@ -3894,8 +3915,15 @@ impl App {
                     .filter(|t| {
                         t.playback.is_none() && t.profile.kind == fero_core::config::Kind::Terminal
                     })
-                    .map(|t| (t.id, t.tmux.active, t.tmux_focus()));
-                if let Some((tid, attached, focus)) = tmux_tab {
+                    .map(|t| {
+                        (
+                            t.id,
+                            t.tmux.active || t.session.tmux_link().is_some(),
+                            t.tmux_focus(),
+                            t.session.tmux_link(),
+                        )
+                    });
+                if let Some((tid, attached, focus, link)) = tmux_tab {
                     ui.menu_button("tmux", |ui| {
                         act(ui, "Attach tmux", None, !attached, Action::AttachTmux(tid));
                         act(
@@ -3931,16 +3959,25 @@ impl App {
                             ui,
                             "Split right",
                             k(Command::SplitRight),
-                            focus.is_some(),
+                            focus.is_some() || link.is_some(),
                             Action::Split(Split::Right),
                         );
                         act(
                             ui,
                             "Split down",
                             k(Command::SplitDown),
-                            focus.is_some(),
+                            focus.is_some() || link.is_some(),
                             Action::Split(Split::Down),
                         );
+                        if let Some(w) = link {
+                            act(
+                                ui,
+                                "Close window…",
+                                k(Command::Close),
+                                true,
+                                Action::ShowModal(Modal::ConfirmKillWindow(tid, w)),
+                            );
+                        }
                         if let Some((w, p)) = focus {
                             act(
                                 ui,
@@ -3962,7 +3999,7 @@ impl App {
                             ui,
                             "Show control-mode panel",
                             None,
-                            attached,
+                            attached && link.is_none(),
                             Action::TmuxShow(tid, None),
                         );
                     });
@@ -5026,6 +5063,7 @@ impl App {
         {
             l.focused = t.id;
         }
+        self.sync_tmux_panes(ctx);
         self.retries(ctx);
         self.tick_scripts(ctx);
         self.connlog_track(None);
@@ -5393,13 +5431,16 @@ impl App {
             }
             Modal::ConfirmClosePane(id) => {
                 let id = *id;
-                match dialogs::confirm(
-                    ctx,
-                    "close-pane",
-                    "Close this pane?",
-                    "Its session is still connected.",
-                    "Close",
-                ) {
+                let window = self
+                    .any_tab(id)
+                    .is_some_and(|t| t.session.tmux_link().is_some());
+                let body = if window {
+                    "Its tmux window is closed and the programs running in it are ended. \
+                     To keep them running, detach instead (Session › tmux)."
+                } else {
+                    "Its session is still connected."
+                };
+                match dialogs::confirm(ctx, "close-pane", "Close this pane?", body, "Close") {
                     Some(true) => {
                         self.actions.push(Action::ForceCloseTab(id));
                         true
@@ -5476,7 +5517,7 @@ impl App {
                 let tab = *tab;
                 let view = self
                     .tab_index(tab)
-                    .and_then(|i| self.tabs[i].session.tmux());
+                    .and_then(|i| self.tabs[i].session.tmux_any());
                 match view {
                     None => true,
                     Some(view) => {
@@ -5688,6 +5729,15 @@ impl App {
                     ctx.request_repaint();
                 }
                 Action::ForceCloseTab(id) => {
+                    // A tmux window's pane: tmux closes its window, and the
+                    // pane goes when tmux says so (`sync_tmux_panes`).
+                    if let Some(t) = self.any_tab(id)
+                        && let Some(w) = t.session.tmux_link()
+                        && !t.session.status().is_finished()
+                    {
+                        t.session.tmux_command(TmuxCmd::KillWindow(w));
+                        continue;
+                    }
                     self.connlog_track(Some((id, "Closed in FeroShell")));
                     self.files.forget_tab(id);
                     if self.detach(id).is_none() {
@@ -5938,6 +5988,15 @@ impl App {
                             self.toast("A recording being played cannot be split");
                         } else if let Some((_, p)) = t.tmux_focus() {
                             t.session.tmux_command(TmuxCmd::Split(p, dir));
+                        } else if t.session.tmux_link().is_some() {
+                            // A tmux window shown as a pane: tmux opens a
+                            // window, which goes beside it.
+                            let id = t.id;
+                            let d = match dir {
+                                Split::Right => Dir::Right,
+                                Split::Down => Dir::Down,
+                            };
+                            self.split_tmux_window(id, d);
                         } else {
                             // The same session again, beside or below, in
                             // the folder the shell is in.

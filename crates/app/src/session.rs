@@ -433,6 +433,35 @@ pub struct TmuxView {
     pub active_window: Option<WindowId>,
     /// The server's sessions, once listed (Switch tmux session).
     pub sessions: Option<Vec<String>>,
+    /// The tmux version (`3.4`), once the server said it.
+    pub version: Option<String>,
+    /// The session's layout mode as FeroSSH keeps it (`@ferossh-mode`:
+    /// `ferossh` or `tmux`), if set.
+    pub mode: Option<String>,
+    /// The layout FeroShell and FeroSSH keep in the session
+    /// (`@ferossh-layout`), if set.
+    pub saved_layout: Option<String>,
+    /// Whether the saved layout has been read since attaching (it is read
+    /// before the windows are listed).
+    pub options_read: bool,
+}
+
+impl TmuxView {
+    /// Whether tmux can size each window apart (3.3 and later): then
+    /// every window is one native pane (FeroShell layout).
+    #[must_use]
+    pub fn native(&self) -> bool {
+        self.version
+            .as_deref()
+            .is_some_and(|v| fero_core::tmux::at_least(v, 3, 3))
+            && self.mode.as_deref() != Some("tmux")
+    }
+
+    /// A window by id.
+    #[must_use]
+    pub fn window(&self, id: WindowId) -> Option<&TmuxWindow> {
+        self.windows.iter().find(|w| w.id == id)
+    }
 }
 
 /// Something for tmux to do.
@@ -462,6 +491,13 @@ pub enum TmuxCmd {
     NewSession,
     /// Detach the session's other clients.
     DetachOthers,
+    /// Give a window its own size (FeroShell layout).
+    ResizeWindow(WindowId, u16, u16),
+    /// Open a window in the background, in this folder if given; its id
+    /// comes back with the token ([`SessionHandle::take_tmux_created`]).
+    NewWindowFor(u64, Option<String>),
+    /// Set a session option (the saved layout).
+    SetOption(String, String),
 }
 
 enum Cmd {
@@ -504,6 +540,8 @@ struct Shared {
     /// Control mode: the windows, and one terminal per pane.
     tmux: Mutex<Option<TmuxView>>,
     panes: Mutex<HashMap<PaneId, Arc<Mutex<Terminal>>>>,
+    /// Windows opened with [`TmuxCmd::NewWindowFor`]: (token, window).
+    tmux_created: Mutex<Vec<(u64, WindowId)>>,
     /// The attached tmux session, kept when the connection drops so a
     /// reconnect can reattach; cleared when control mode ends.
     tmux_session: Mutex<Option<TmuxTarget>>,
@@ -558,6 +596,7 @@ impl Shared {
             wake,
             tmux: Mutex::new(None),
             panes: Mutex::new(HashMap::new()),
+            tmux_created: Mutex::new(Vec::new()),
             // Kept through attempts that fail before attaching.
             tmux_session: Mutex::new(reattach),
             tmux_exit: Mutex::new(None),
@@ -684,6 +723,9 @@ pub struct SessionHandle {
     can_break: bool,
     /// Escape sequences typed into the shell.
     escapes: Mutex<crate::escape::Escapes>,
+    /// A tmux window shown as a native pane: its window and pane on the
+    /// gateway's connection (see [`SessionHandle::tmux_window`]).
+    link: Option<(WindowId, PaneId)>,
     // Dropping this cancels the task (connect, prompts or shell).
     _cancel: oneshot::Sender<()>,
 }
@@ -769,6 +811,7 @@ impl SessionHandle {
             escape,
             can_break,
             escapes: Mutex::default(),
+            link: None,
             _cancel: cancel_tx,
         }
     }
@@ -806,6 +849,7 @@ impl SessionHandle {
             escape: None,
             can_break: false,
             escapes: Mutex::default(),
+            link: None,
             _cancel: cancel_tx,
         }
     }
@@ -886,12 +930,23 @@ impl SessionHandle {
     /// Current connection state.
     #[must_use]
     pub fn status(&self) -> Status {
+        if let Some((w, _)) = self.link
+            && lock(&self.shared.tmux)
+                .as_ref()
+                .is_none_or(|v| v.window(w).is_none())
+        {
+            return Status::Closed("tmux window closed".into());
+        }
         lock(&self.shared.status).clone()
     }
 
     /// The open question, if any, with an id that changes per question.
     #[must_use]
     pub fn prompt(&self) -> Option<(u64, Prompt)> {
+        // The connection's questions are asked in its own (hidden) tab.
+        if self.link.is_some() {
+            return None;
+        }
         lock(&self.shared.prompt)
             .as_ref()
             .map(|p| (p.id, p.prompt.clone()))
@@ -910,6 +965,11 @@ impl SessionHandle {
     /// Window title set by the server (sanitised), if any.
     #[must_use]
     pub fn title(&self) -> Option<String> {
+        if let Some((w, _)) = self.link {
+            return lock(&self.shared.tmux)
+                .as_ref()
+                .and_then(|v| v.window(w).map(|w| w.name.clone()));
+        }
         lock(&self.shared.title).clone()
     }
 
@@ -975,7 +1035,73 @@ impl SessionHandle {
     /// The tmux session in control mode, if any.
     #[must_use]
     pub fn tmux(&self) -> Option<TmuxView> {
+        if self.link.is_some() {
+            return None;
+        }
         lock(&self.shared.tmux).clone()
+    }
+
+    /// The tmux session this connection is in control mode with, also
+    /// from a window's pane ([`Self::tmux`] is only the gateway's).
+    #[must_use]
+    pub fn tmux_any(&self) -> Option<TmuxView> {
+        lock(&self.shared.tmux).clone()
+    }
+
+    /// The tmux window this pane shows, when it is one.
+    #[must_use]
+    pub fn tmux_link(&self) -> Option<WindowId> {
+        self.link.map(|(w, _)| w)
+    }
+
+    /// Whether `other` is a pane on the same connection (the gateway or
+    /// another of its windows).
+    #[must_use]
+    pub fn same_connection(&self, other: &SessionHandle) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// The windows opened with [`TmuxCmd::NewWindowFor`] since the last
+    /// call: (token, window).
+    #[must_use]
+    pub fn take_tmux_created(&self) -> Vec<(u64, WindowId)> {
+        std::mem::take(&mut *lock(&self.shared.tmux_created))
+    }
+
+    /// Window `window` of this connection's tmux session as a pane of its
+    /// own, sharing the connection (FeroShell layout): typing goes to the
+    /// window's pane, a resize sizes the window, and it reads as closed
+    /// once the window is gone. `None` until tmux has shown its pane.
+    #[must_use]
+    pub fn tmux_window(&self, window: WindowId) -> Option<SessionHandle> {
+        let pane = lock(&self.shared.tmux)
+            .as_ref()?
+            .window(window)?
+            .layout
+            .as_ref()?
+            .panes()
+            .first()
+            .copied()?;
+        let terminal = lock(&self.shared.panes).get(&pane)?.clone();
+        let size = {
+            let t = lock(&terminal);
+            (
+                u16::try_from(t.cols()).unwrap_or(80),
+                u16::try_from(t.rows()).unwrap_or(24),
+            )
+        };
+        let (cancel, _) = oneshot::channel();
+        Some(SessionHandle {
+            terminal,
+            shared: self.shared.clone(),
+            cmd: self.cmd.clone(),
+            size: Mutex::new(size),
+            escape: None,
+            can_break: false,
+            escapes: Mutex::default(),
+            link: Some((window, pane)),
+            _cancel: cancel,
+        })
     }
 
     /// The tmux session to reattach after a reconnect, if control mode was
@@ -989,6 +1115,7 @@ impl SessionHandle {
     /// a tmux pane when `pane` is given.
     #[must_use]
     pub fn cwd(&self, pane: Option<PaneId>) -> Option<crate::shell::Cwd> {
+        let pane = pane.or(self.link.map(|(_, p)| p));
         // A shell that does not report it: its prompt on the cursor's line.
         let terminal = match pane {
             Some(p) => lock(&self.shared.panes).get(&p).cloned(),
@@ -1058,7 +1185,7 @@ impl SessionHandle {
 
     /// Ask tmux to do something (control mode only).
     pub fn tmux_command(&self, c: TmuxCmd) {
-        if self.tmux().is_some() {
+        if lock(&self.shared.tmux).is_some() {
             let _ = self.cmd.send(Cmd::Tmux(c));
         }
     }
@@ -1068,6 +1195,11 @@ impl SessionHandle {
     /// mode: the shell's input is tmux's command channel then.
     pub fn send(&self, bytes: Vec<u8>) {
         if bytes.is_empty() {
+            return;
+        }
+        if let Some((_, pane)) = self.link {
+            self.terminal().scroll_to_bottom();
+            let _ = self.cmd.send(Cmd::Keys(pane, bytes));
             return;
         }
         let mut bytes = bytes;
@@ -1095,6 +1227,12 @@ impl SessionHandle {
 
     /// Bytes for the shell that do not count as typed text (mouse reports).
     fn send_raw(&self, bytes: Vec<u8>) {
+        if let Some((_, pane)) = self.link {
+            if !bytes.is_empty() {
+                let _ = self.cmd.send(Cmd::Keys(pane, bytes));
+            }
+            return;
+        }
         if bytes.is_empty()
             || !matches!(self.status(), Status::Connected(_))
             || self.tmux().is_some()
@@ -1112,7 +1250,10 @@ impl SessionHandle {
         self.shared.keys_typed.fetch_add(1, Ordering::Relaxed);
         // Escapes belong to the shell; in tmux control mode, or when not
         // connected, keys go their usual way.
-        if self.tmux().is_some() || !matches!(self.status(), Status::Connected(_)) {
+        if self.link.is_some()
+            || self.tmux().is_some()
+            || !matches!(self.status(), Status::Connected(_))
+        {
             self.send(bytes);
             return;
         }
@@ -1312,6 +1453,13 @@ impl SessionHandle {
             *size = (cols, rows);
         }
         self.terminal().resize(cols, rows);
+        if let Some((window, _)) = self.link {
+            let _ = self
+                .cmd
+                .send(Cmd::Tmux(TmuxCmd::ResizeWindow(window, cols, rows)));
+            (self.shared.wake)();
+            return;
+        }
         if let Some(rec) = lock(&self.shared.log).recording.as_mut() {
             rec.resize(cols, rows);
         }
@@ -1401,7 +1549,7 @@ impl crate::view::TermIo for SessionHandle {
     }
 
     fn take_stop(&self) -> Option<(crate::shell::StopHit, u64)> {
-        take_stop(&self.shared, None)
+        take_stop(&self.shared, self.link.map(|(_, p)| p))
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -1412,7 +1560,16 @@ impl crate::view::TermIo for SessionHandle {
         SessionHandle::typed(self, typed, bytes);
     }
 
-    fn send_key(&self, key: crate::input::Key, _mods: crate::input::Mods, encoded: Vec<u8>) {
+    fn send_key(&self, key: crate::input::Key, mods: crate::input::Mods, encoded: Vec<u8>) {
+        if let Some((_, pane)) = self.link {
+            self.shared.keys_typed.fetch_add(1, Ordering::Relaxed);
+            self.terminal().scroll_to_bottom();
+            let _ = self.cmd.send(match crate::input::tmux_key_name(key, mods) {
+                Some(name) => Cmd::KeyName(pane, name, encoded),
+                None => Cmd::Keys(pane, encoded),
+            });
+            return;
+        }
         SessionHandle::typed(self, crate::escape::Typed::of_key(key, &encoded), encoded);
     }
 
@@ -2259,6 +2416,9 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
         TmuxCmd::SwitchSession(s) => c.switch_session(&s),
         TmuxCmd::NewSession => c.new_session(),
         TmuxCmd::DetachOthers => c.detach_others(),
+        TmuxCmd::ResizeWindow(w, cols, rows) => c.resize_window(w, cols, rows),
+        TmuxCmd::NewWindowFor(token, dir) => c.new_window_for(token, dir.as_deref()),
+        TmuxCmd::SetOption(name, value) => c.set_option(&name, &value),
     }
 }
 
@@ -2295,6 +2455,9 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
             if let Some(t) = lock(&shared.tmux_session).as_mut() {
                 t.socket = socket;
             }
+            if let Some(v) = lock(&shared.tmux).as_mut() {
+                v.version = Some(version.clone());
+            }
             if tmux_too_old(&version) {
                 shared.notice(format!(
                     "tmux {version} is too old for control mode (3.0 or later is needed)"
@@ -2310,6 +2473,7 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
             if let Some(v) = lock(&shared.tmux).as_mut() {
                 *v = TmuxView {
                     session,
+                    version: v.version.take(),
                     ..TmuxView::default()
                 };
             }
@@ -2372,7 +2536,20 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
             lock(&shared.scanners).remove(&Some(pane));
             let responses = feed_terminal(&t, shared, &data, Some(pane));
             drop(responses); // answers to old queries are stale
-            lock(&shared.panes).insert(pane, t);
+            let mut panes = lock(&shared.panes);
+            match panes.get(&pane) {
+                // Refilled in place: a pane shown on its own holds on to it.
+                Some(old) => {
+                    let fresh = std::mem::replace(
+                        &mut *lock(&t),
+                        Terminal::new(2, 1, cfg.terminal.clone()),
+                    );
+                    *lock(old) = fresh;
+                }
+                None => {
+                    panes.insert(pane, t);
+                }
+            }
         }
         E::PaneOutput { pane, data } => {
             let t = lock(&shared.panes).get(&pane).cloned();
@@ -2387,6 +2564,17 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
         E::Sessions(names) => {
             if let Some(v) = lock(&shared.tmux).as_mut() {
                 v.sessions = Some(names);
+            }
+        }
+        E::WindowCreated { token, window } => lock(&shared.tmux_created).push((token, window)),
+        E::SessionOption { name, value } => {
+            if let Some(v) = lock(&shared.tmux).as_mut() {
+                if name == fero_core::tmux::saved::MODE_OPTION {
+                    v.mode = value;
+                } else if name == fero_core::tmux::saved::OPTION {
+                    v.saved_layout = value;
+                    v.options_read = true;
+                }
             }
         }
         E::DetachedOthers(n) => shared.notice(match n {
