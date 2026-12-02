@@ -328,6 +328,11 @@ impl Tab {
 
     /// The shown tmux window and its focused pane, in control mode.
     fn tmux_focus(&self) -> Option<(WindowId, PaneId)> {
+        // A tmux window shown as a pane, split by tmux: its focused pane.
+        if self.session.tmux_link().is_some() {
+            let w = self.session.tmux_split_window()?;
+            return Some((w.id, self.tmux.focused(&w)?));
+        }
         let view = self.session.tmux()?;
         let id = self.tmux.window?;
         let w = view.windows.iter().find(|w| w.id == id)?;
@@ -4887,8 +4892,27 @@ impl App {
             tab.view.current_mark = None;
             ui.ctx().request_repaint();
         }
-        let out = match &tmux {
-            Some(view) => {
+        // A tmux window shown as a pane that tmux has split (another client
+        // did): its panes in tmux's layout, sized as one window.
+        let split_window = tab.session.tmux_split_window();
+        if split_window.is_none() && tab.tmux.size.is_some() {
+            // Split no more: the pane sizes its window again.
+            tab.tmux.size = None;
+            tab.session.forget_size();
+        }
+        let out = match (&tmux, split_window) {
+            (_, Some(w)) => tab.tmux.show_window(
+                ui,
+                area,
+                &tab.session,
+                &w,
+                &font,
+                keyboard && !status.is_finished(),
+                copy_on_select,
+                broadcast_to,
+                true,
+            ),
+            (Some(view), None) => {
                 let window = tab
                     .tmux
                     .window
@@ -4903,6 +4927,7 @@ impl App {
                         keyboard,
                         copy_on_select,
                         broadcast_to,
+                        false,
                     ),
                     None => {
                         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -4922,7 +4947,7 @@ impl App {
                     }
                 }
             }
-            None => tab.view.show(
+            (None, None) => tab.view.show(
                 ui,
                 area,
                 &Fanout {
@@ -6089,8 +6114,6 @@ impl App {
                     if let Some(t) = self.tabs.get(self.active) {
                         if t.playback.is_some() {
                             self.toast("A recording being played cannot be split");
-                        } else if let Some((_, p)) = t.tmux_focus() {
-                            t.session.tmux_command(TmuxCmd::Split(p, dir));
                         } else if t.session.tmux_link().is_some() {
                             // A tmux window shown as a pane: tmux opens a
                             // window, which goes beside it.
@@ -6100,6 +6123,8 @@ impl App {
                                 Split::Down => Dir::Down,
                             };
                             self.split_tmux_window(id, Some(d));
+                        } else if let Some((_, p)) = t.tmux_focus() {
+                            t.session.tmux_command(TmuxCmd::Split(p, dir));
                         } else {
                             // The same session again, beside or below, in
                             // the folder the shell is in.
