@@ -1214,6 +1214,23 @@ fn link_at(frame: &Frame, area: Rect, cell: Vec2, pos: Pos2) -> Option<&crate::r
     frame.links.iter().find(|l| l.contains(row, col))
 }
 
+/// The rectangle of `cols` cells from (`col`, `row`), its edges on whole
+/// physical pixels. With a cell height like 15.6 px the edges fall between
+/// pixels, and egui's anti-aliasing then leaves a faint seam of the
+/// background between two filled rows (dark lines across mc's panels).
+/// Each edge is rounded from the cell boundary alone, so neighbours share
+/// it exactly.
+#[allow(clippy::cast_precision_loss)]
+fn cell_rect(area: Rect, cell: Vec2, ppp: f32, col: usize, row: usize, cols: usize) -> Rect {
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let x = |c: usize| snap(area.min.x + c as f32 * cell.x);
+    let y = |r: usize| snap(area.min.y + r as f32 * cell.y);
+    Rect::from_min_max(
+        Pos2::new(x(col), y(row)),
+        Pos2::new(x(col + cols), y(row + 1)),
+    )
+}
+
 fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &FontId) {
     painter.rect_filled(area, CornerRadius::ZERO, color(frame.background));
     let ppp = painter.ctx().pixels_per_point();
@@ -1223,11 +1240,9 @@ fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &
         for run in runs {
             #[allow(clippy::cast_precision_loss)]
             let x = area.min.x + run.col as f32 * cell.x;
-            #[allow(clippy::cast_precision_loss)]
-            let w = run.cols as f32 * cell.x;
             if run.style.bg != frame.background {
                 painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, cell.y)),
+                    cell_rect(area, cell, ppp, run.col, row, run.cols),
                     CornerRadius::ZERO,
                     color(run.style.bg),
                 );
@@ -1266,14 +1281,7 @@ fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &
         }
     }
     if let Some(c) = &frame.cursor {
-        #[allow(clippy::cast_precision_loss)]
-        let r = Rect::from_min_size(
-            Pos2::new(
-                area.min.x + c.col as f32 * cell.x,
-                area.min.y + c.row as f32 * cell.y,
-            ),
-            Vec2::new(c.cols as f32 * cell.x, cell.y),
-        );
+        let r = cell_rect(area, cell, ppp, c.col, c.row, c.cols);
         let cc = color(frame.cursor_color);
         match c.kind {
             CursorKind::Block => {
@@ -1371,6 +1379,24 @@ fn map_key(key: EKey, m: Modifiers) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_rects_sit_on_whole_pixels_and_touch() {
+        let area = Rect::from_min_size(Pos2::new(10.3, 20.7), Vec2::new(500.0, 400.0));
+        let cell = Vec2::new(8.4, 15.6);
+        for ppp in [1.0_f32, 1.25, 2.0] {
+            for row in 0..20 {
+                let a = cell_rect(area, cell, ppp, 3, row, 5);
+                let b = cell_rect(area, cell, ppp, 3, row + 1, 5);
+                let c = cell_rect(area, cell, ppp, 8, row, 2);
+                assert_eq!(a.max.y, b.min.y, "rows touch");
+                assert_eq!(a.max.x, c.min.x, "columns touch");
+                for v in [a.min.x, a.min.y, a.max.x, a.max.y] {
+                    assert!(((v * ppp) - (v * ppp).round()).abs() < 1e-3, "{v} at {ppp}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn glides_slow_fast_slow() {
