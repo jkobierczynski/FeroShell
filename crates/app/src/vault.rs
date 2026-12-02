@@ -685,6 +685,9 @@ impl Secrets for PersistSecrets {
 /// [`SecretId::account`].
 #[must_use]
 pub fn secret_id(account: &str) -> Option<SecretId> {
+    if account == SecretId::HistoryKey.account() {
+        return Some(SecretId::HistoryKey);
+    }
     account
         .strip_prefix("key-passphrase:")
         .filter(|f| !f.is_empty())
@@ -907,6 +910,10 @@ mod tests {
         assert_eq!(secret_id(&i.account()), Some(i));
         assert_eq!(secret_id("key-passphrase:"), None);
         assert_eq!(secret_id("other"), None);
+        assert_eq!(
+            secret_id(&SecretId::HistoryKey.account()),
+            Some(SecretId::HistoryKey)
+        );
     }
 
     #[test]

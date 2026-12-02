@@ -11,10 +11,10 @@ authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
-# Pinned to a fero-core commit: hermes/tmux-share (on hermes/no-wrap, hermes/tmux-keys,
+# Pinned to a fero-core commit: hermes/input-line (on hermes/tmux-share, on hermes/no-wrap, hermes/tmux-keys,
 # hermes/tmux-native, hermes/transports and hermes/tmux-sessions),
 # awaiting review; back to main once merged.
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "4d4272dbc98912c4e8fc9352be4705a5126612d1" }
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "7c265f48c5c304e6561453ea47c183038a70f6a8" }
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
 feroshell-fido = { path = "crates/fido" }

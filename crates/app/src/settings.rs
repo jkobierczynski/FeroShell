@@ -34,6 +34,11 @@ pub struct Settings {
     pub scrollback_lines: usize,
     /// Copy the selection to the clipboard as soon as the mouse is released.
     pub copy_on_select: bool,
+    /// Edit › Suggest commands as you type: earlier commands on the host
+    /// (and a few common ones) show greyed after the cursor while typing;
+    /// Enter keeps echoed command lines in an encrypted per-host history.
+    /// Off unless turned on.
+    pub command_suggestions: bool,
     /// Edit › Right-click pastes, as in PuTTY.
     pub right_click_paste: bool,
     /// File › Reconnect automatically: log in again by itself when a
@@ -124,6 +129,9 @@ pub struct Settings {
     /// Themes saved for one session: saved sessions by their id, other
     /// hosts by name.
     pub session_themes: std::collections::BTreeMap<String, String>,
+    /// Fonts saved for one session (View › Font (this pane), then Save
+    /// font and theme for this host), keyed as `session_themes`.
+    pub session_fonts: std::collections::BTreeMap<String, String>,
 }
 
 /// File transfer's own settings (FeroSSH's `TransferSort`,
@@ -188,6 +196,7 @@ impl Default for Settings {
             font_size: 14.0,
             scrollback_lines: 10_000,
             copy_on_select: false,
+            command_suggestions: false,
             right_click_paste: false,
             auto_reconnect: true,
             allow_title_change: true,
@@ -225,6 +234,7 @@ impl Default for Settings {
             highlight: true,
             highlight_rules: crate::highlight::HighlightRule::defaults(),
             session_themes: std::collections::BTreeMap::new(),
+            session_fonts: std::collections::BTreeMap::new(),
         }
     }
 }

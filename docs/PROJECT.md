@@ -542,7 +542,9 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 - **Done (branch `hermes/phase21e-sharing`):** Edit › Stop following at a match… (a bar for a regex per terminal or tmux pane; `Highlighter::stop_at`, `Scanner::own_stop`; the matched line held on the middle row with the match selected, which stays selected as the lines move under the still view), Edit › Follow new output (Ctrl+Shift+End), Edit › Clear scrollback (fero-core `Terminal::clear_scrollback`, tmux `clear-history` for a tmux pane). The stop line is now looked for up to two screens from the counted guess (a cleared screen or wrapped lines put it further off than the 8 lines looked at before).
 - **Done (branch `hermes/phase21e-sharing`):** Edit › Save selection as script… (`scripts_ui::Page::new_from`: the selection as lines, at most 50, the name field focused; Enter in the name saves, as in FeroSSH) and Edit › Right-click pastes (setting `right_click_paste`, off; `view::Habits` carries it with copy on select; Shift+right click, a link or a program with the mouse still get the menu or the button).
 - Command history: suggest commands as you type; clear command history for this host; for all hosts. M
-- Font for this pane; font ligatures; custom themes (font and theme). M
+- **Done (branch `hermes/phase23-fonts`, on `hermes/phase23-history`):** Settings › Font (this pane): FeroSSH's 18 fonts (`fonts::CHOICES`, the 5 Windows ones greyed when missing, the free ones "(download)" opening `fonts::page`), per pane (`Tab::font`, egui family `pane:NAME` with the terminal font's fallbacks behind it, used only once egui has it: `fonts::active_pane_fonts`); kept by splits, workspaces (`Font`), the tmux layout (`saved::Look::font`, which FeroShell had only passed through) and Save theme for this session (`session_fonts`).
+- Font ligatures. M (egui does no text shaping: needs a shaper such as harfrust and drawing glyph runs ourselves.)
+- Custom themes (font and theme). S
 - F11 full screen as an option in a submenu. S
 - Open links (menu option). S
 - Tools submenu: add Connection log. S

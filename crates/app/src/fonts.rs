@@ -80,7 +80,7 @@ pub fn set_sizes(ctx: &egui::Context) {
 /// # Errors
 /// A message if the font was not found; egui's built-in monospace font is
 /// used then.
-pub fn install(ctx: &egui::Context, family: &str) -> Result<(), String> {
+pub fn install(ctx: &egui::Context, family: &str, panes: &[String]) -> Result<(), String> {
     let mut defs = egui::FontDefinitions::default();
     if let Some(ui) = ui_font() {
         defs.font_data.insert("ui".into(), ui);
@@ -97,8 +97,152 @@ pub fn install(ctx: &egui::Context, family: &str) -> Result<(), String> {
             .or_default()
             .insert(0, "terminal".into());
     });
+    // Each pane font: a family of its own, the terminal font's fallbacks
+    // behind it. One that cannot be read is left out (its panes keep the
+    // terminal font).
+    let fallbacks = defs
+        .families
+        .get(&egui::FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    for name in panes {
+        if let Ok(data) = load(name) {
+            let key = format!("{PANE_PREFIX}{name}");
+            defs.font_data
+                .insert(key.clone(), std::sync::Arc::new(data));
+            let mut chain = vec![key.clone()];
+            chain.extend(fallbacks.iter().cloned());
+            defs.families
+                .insert(egui::FontFamily::Name(key.into()), chain);
+        }
+    }
     ctx.set_fonts(defs);
     result
+}
+
+/// The prefix of a pane font's egui family name.
+const PANE_PREFIX: &str = "pane:";
+
+/// The egui family of pane font `name` (only valid once [`install`]ed:
+/// see [`active_pane_fonts`]).
+#[must_use]
+pub fn pane_family(name: &str) -> egui::FontFamily {
+    egui::FontFamily::Name(format!("{PANE_PREFIX}{name}").into())
+}
+
+/// The pane fonts egui has now: text may use [`pane_family`] of these
+/// only (an unknown family panics in egui). Fonts set with [`install`]
+/// come in at the next pass.
+#[must_use]
+pub fn active_pane_fonts(ctx: &egui::Context) -> std::collections::BTreeSet<String> {
+    ctx.fonts(|f| {
+        f.families()
+            .into_iter()
+            .filter_map(|fam| match fam {
+                egui::FontFamily::Name(n) => n.strip_prefix(PANE_PREFIX).map(str::to_owned),
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+/// FeroSSH's View › Font (this pane) list. The first [`WINDOWS_FONTS`]
+/// come with Windows (the Cascadias with Windows 11 and Windows
+/// Terminal); the rest are free downloads under permissive licences. None
+/// are bundled. A pane can use any of them that is installed.
+pub const CHOICES: [&str; 18] = [
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "Lucida Console",
+    "Courier New",
+    "DejaVu Sans Mono",
+    "Fira Code",
+    "Geist Mono",
+    "Hack",
+    "IBM Plex Mono",
+    "Inconsolata",
+    "Iosevka",
+    "JetBrains Mono",
+    "Monaspace Neon",
+    "Noto Sans Mono",
+    "Roboto Mono",
+    "Source Code Pro",
+    "Victor Mono",
+];
+/// How many of [`CHOICES`] come with Windows; a separator follows them.
+pub const WINDOWS_FONTS: usize = 5;
+
+/// The official download page of each free font in [`CHOICES`].
+const PAGES: [(&str, &str); 13] = [
+    ("DejaVu Sans Mono", "https://dejavu-fonts.github.io/"),
+    (
+        "Fira Code",
+        "https://github.com/tonsky/FiraCode/releases/latest",
+    ),
+    (
+        "Geist Mono",
+        "https://github.com/vercel/geist-font/releases/latest",
+    ),
+    (
+        "Hack",
+        "https://github.com/source-foundry/Hack/releases/latest",
+    ),
+    (
+        "IBM Plex Mono",
+        "https://fonts.google.com/specimen/IBM+Plex+Mono",
+    ),
+    (
+        "Inconsolata",
+        "https://fonts.google.com/specimen/Inconsolata",
+    ),
+    (
+        "Iosevka",
+        "https://github.com/be5invis/Iosevka/releases/latest",
+    ),
+    ("JetBrains Mono", "https://www.jetbrains.com/lp/mono/"),
+    (
+        "Monaspace Neon",
+        "https://github.com/githubnext/monaspace/releases/latest",
+    ),
+    (
+        "Noto Sans Mono",
+        "https://fonts.google.com/noto/specimen/Noto+Sans+Mono",
+    ),
+    (
+        "Roboto Mono",
+        "https://fonts.google.com/specimen/Roboto+Mono",
+    ),
+    (
+        "Source Code Pro",
+        "https://github.com/adobe-fonts/source-code-pro/releases/latest",
+    ),
+    ("Victor Mono", "https://rubjo.github.io/victor-mono/"),
+];
+
+/// Where to download `family`, when it is one of the free fonts.
+#[must_use]
+pub fn page(family: &str) -> Option<&'static str> {
+    PAGES
+        .iter()
+        .find(|(f, _)| *f == family)
+        .map(|(_, url)| *url)
+}
+
+/// Whether the system has font `family` (the list is read once: a font
+/// installed later shows after a restart, as in FeroSSH).
+#[must_use]
+pub fn installed(family: &str) -> bool {
+    static NAMES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let mut collection = fontique::Collection::new(fontique::CollectionOptions {
+                shared: false,
+                system_fonts: true,
+            });
+            collection.family_names().map(str::to_lowercase).collect()
+        })
+        .contains(&family.trim().to_lowercase())
 }
 
 fn load(family: &str) -> Result<egui::FontData, String> {
@@ -113,4 +257,30 @@ fn load(family: &str) -> Result<egui::FontData, String> {
     let mut data = egui::FontData::from_owned(blob.data().to_vec());
     data.index = font.index();
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_free_font_has_an_https_page_and_windows_ones_none() {
+        for family in &CHOICES[WINDOWS_FONTS..] {
+            assert!(
+                page(family).is_some_and(|u| u.starts_with("https://")),
+                "{family}"
+            );
+        }
+        for family in &CHOICES[..WINDOWS_FONTS] {
+            assert!(page(family).is_none(), "{family}");
+        }
+    }
+
+    #[test]
+    fn pane_families_are_their_own() {
+        assert_eq!(
+            pane_family("Fira Code"),
+            egui::FontFamily::Name("pane:Fira Code".into())
+        );
+    }
 }
