@@ -499,6 +499,9 @@ pub enum TmuxCmd {
     /// Open a window in the background, in this folder if given; its id
     /// comes back with the token ([`SessionHandle::take_tmux_created`]).
     NewWindowFor(u64, Option<String>),
+    /// [`TmuxCmd::NewWindowFor`] in the folder this pane's shell is in, as
+    /// tmux knows it; the given folder if tmux does not.
+    NewWindowBeside(u64, PaneId, Option<String>),
     /// Set a session option (the saved layout).
     SetOption(String, String),
 }
@@ -1055,6 +1058,12 @@ impl SessionHandle {
     #[must_use]
     pub fn tmux_link(&self) -> Option<WindowId> {
         self.link.map(|(w, _)| w)
+    }
+
+    /// The tmux pane this pane shows, if it is one.
+    #[must_use]
+    pub fn tmux_pane_link(&self) -> Option<PaneId> {
+        self.link.map(|(_, p)| p)
     }
 
     /// Whether `other` is a pane on the same connection (the gateway or
@@ -2421,6 +2430,9 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
         TmuxCmd::DetachOthers => c.detach_others(),
         TmuxCmd::ResizeWindow(w, cols, rows) => c.resize_window(w, cols, rows),
         TmuxCmd::NewWindowFor(token, dir) => c.new_window_for(token, dir.as_deref()),
+        TmuxCmd::NewWindowBeside(token, pane, dir) => {
+            c.new_window_beside(token, pane, dir.as_deref());
+        }
         TmuxCmd::SetOption(name, value) => c.set_option(&name, &value),
     }
 }
