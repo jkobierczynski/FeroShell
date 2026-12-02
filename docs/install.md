@@ -615,8 +615,11 @@ can rewrite a log, its chain and the index together. Copy
   output and all. In a split, the other panes take its room; hiding a
   tab's only terminal (or *Hide* on the tab) hides the tab. The tab bar
   then shows *N hidden*.
-- Showing a hidden terminal puts it back beside the panes it was hidden
-  from, or in a tab of its own if that tab is gone.
+- Showing a hidden terminal puts it back where it was: in its split, on
+  the same side of the same panes and with the same share (tmux panes
+  too). If those panes have closed meanwhile it goes beside the focused
+  pane of its tab; a terminal that was a tab of its own comes back as a
+  tab at the same place in the tab bar.
 - A hidden terminal is not reconnected automatically after a drop; show
   it and use Reconnect. Quitting counts hidden terminals among those
   still connected.

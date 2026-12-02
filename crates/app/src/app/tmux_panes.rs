@@ -154,6 +154,7 @@ impl App {
             find: None,
             name: None,
             // Logged as the gateway's connection, not again.
+            hidden_from: None,
             connlog: TabLog {
                 generation: 0,
                 up_since: None,

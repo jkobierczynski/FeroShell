@@ -166,6 +166,16 @@ struct Tab {
     name: Option<String>,
     /// What the connection log has of this terminal's connection.
     connlog: TabLog,
+    /// Where it was when it was hidden, to show it there again.
+    hidden_from: Option<HiddenFrom>,
+}
+
+/// Where a hidden terminal was: its place in its tab's split, and the
+/// tab's place in the tab bar.
+#[derive(Debug, Clone)]
+struct HiddenFrom {
+    spot: Option<crate::splits::Spot>,
+    tab_at: usize,
 }
 
 /// Where a terminal's connection is in the connection log.
@@ -1288,6 +1298,7 @@ impl App {
             find: None,
             name: None,
             connlog: TabLog::default(),
+            hidden_from: None,
         };
         self.layouts.insert(tab.group, Layout::single(tab.id));
         self.tabs.push(tab);
@@ -1644,6 +1655,7 @@ impl App {
             find: None,
             name: None,
             connlog: TabLog::default(),
+            hidden_from: None,
         }
     }
 
@@ -2324,26 +2336,49 @@ impl App {
         Some(tab)
     }
 
-    /// Show terminal `id`; a hidden one goes back beside the panes it was
-    /// hidden from, or into a tab of its own when that tab is gone (or
-    /// full).
+    /// Show terminal `id`. A hidden one goes back where it was: in its
+    /// split, beside the panes it was beside, on the same side and with
+    /// the same share; if those panes are gone, beside the focused pane
+    /// of its tab; if its tab is gone (or full), in a tab of its own at
+    /// the tab's old place in the tab bar.
     fn show_terminal(&mut self, id: u64) {
         if let Some(i) = self.hidden.iter().position(|t| t.id == id) {
             let mut tab = self.hidden.remove(i);
+            let from = tab.hidden_from.take();
             let group = tab.group;
             match self.layouts.get_mut(&group) {
                 Some(l) if l.len() < MAX_PANES => {
-                    let target = l.focused;
-                    l.insert(target, &Layout::single(id), Side::Right);
+                    let back = from
+                        .as_ref()
+                        .and_then(|f| f.spot.as_ref())
+                        .is_some_and(|spot| l.put_back(id, spot));
+                    if !back {
+                        let target = l.focused;
+                        l.insert(target, &Layout::single(id), Side::Right);
+                    }
                     self.tabs.push(tab);
                     self.relocate(id, group);
                 }
-                _ => {
-                    let group = self.next_tab_id;
-                    self.next_tab_id += 1;
+                gone_or_full => {
+                    // Its own tab again (the same one, when it was alone).
+                    let group = if gone_or_full.is_none() {
+                        group
+                    } else {
+                        let g = self.next_tab_id;
+                        self.next_tab_id += 1;
+                        g
+                    };
                     tab.group = group;
                     self.layouts.insert(group, Layout::single(id));
-                    self.tabs.push(tab);
+                    let order = self.tab_groups();
+                    let at = from
+                        .and_then(|f| order.get(f.tab_at).copied())
+                        .and_then(|g| self.tabs.iter().position(|t| t.group == g))
+                        .unwrap_or(self.tabs.len());
+                    self.tabs.insert(at, tab);
+                    if self.active >= at && !self.tabs.is_empty() && at < self.tabs.len() - 1 {
+                        self.active += 1;
+                    }
                 }
             }
         }
@@ -5814,7 +5849,19 @@ impl App {
                     }
                 }
                 Action::Hide(id) => {
-                    if let Some(tab) = self.detach(id) {
+                    let from = self.tab_index(id).map(|i| {
+                        let group = self.tabs[i].group;
+                        HiddenFrom {
+                            spot: self.layouts.get(&group).and_then(|l| l.spot(id)),
+                            tab_at: self
+                                .tab_groups()
+                                .iter()
+                                .position(|g| *g == group)
+                                .unwrap_or(usize::MAX),
+                        }
+                    });
+                    if let Some(mut tab) = self.detach(id) {
+                        tab.hidden_from = from;
                         self.hidden.push(tab);
                         if self.hidden.len() == 1 {
                             self.toast(
