@@ -102,6 +102,9 @@ enum Job {
     Remove(String, String),
     Clear(String),
     ClearAll,
+    /// Answers once every job before it is done.
+    #[cfg(test)]
+    Flush(Sender<()>),
 }
 
 #[derive(Default)]
@@ -208,6 +211,15 @@ impl Histories {
         drop(s);
         let _ = self.tx.send(Job::ClearAll);
     }
+
+    /// Waits until every change so far is on disk.
+    #[cfg(test)]
+    fn flush(&self) {
+        let (tx, rx) = channel();
+        if self.tx.send(Job::Flush(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
 }
 
 fn worker(
@@ -247,6 +259,10 @@ fn worker(
                 let _ = std::fs::remove_file(file(dir, &key));
             }
             Job::ClearAll => clear_all(dir),
+            #[cfg(test)]
+            Job::Flush(done) => {
+                let _ = done.send(());
+            }
         }
     }
 }
@@ -347,11 +363,14 @@ mod tests {
         let h = Histories::new(dir.clone(), Arc::clone(&secrets), || {});
         h.record("me@box:22", "systemctl status nginx");
         h.record("me@box:22", "journalctl -u nginx");
-        wait(|| {
-            files(&dir).len() == 1
-                && std::fs::read_to_string(&files(&dir)[0])
-                    .is_ok_and(|t| t.starts_with("FeroShell encrypted file"))
-        });
+        // The worker saves after each command: wait for both, not for the
+        // first file to appear.
+        h.flush();
+        assert_eq!(files(&dir).len(), 1);
+        assert!(
+            std::fs::read_to_string(&files(&dir)[0])
+                .is_ok_and(|t| t.starts_with("FeroShell encrypted file"))
+        );
         // Nothing of the commands or the host shows in the folder.
         let text = std::fs::read_to_string(&files(&dir)[0]).unwrap();
         assert!(!text.contains("nginx") && !text.contains("box"));
@@ -367,12 +386,11 @@ mod tests {
         // Forgotten: gone from the file too.
         again.remove("me@box:22", "journalctl -u nginx");
         assert!(!has(&again, "jo", "journalctl -u nginx"));
-        // Once written, a new window reads it without.
-        wait(|| {
-            let third = Histories::new(dir.clone(), Arc::clone(&secrets), || {});
-            wait(|| has(&third, "sys", "systemctl status nginx"));
-            !has(&third, "jo", "journalctl -u nginx")
-        });
+        again.flush();
+        // A new window reads it without.
+        let third = Histories::new(dir.clone(), Arc::clone(&secrets), || {});
+        wait(|| has(&third, "sys", "systemctl status nginx"));
+        assert!(!has(&third, "jo", "journalctl -u nginx"));
         // Without the key, the file reads as nothing.
         let other = Histories::new(dir.clone(), Arc::new(Mem::default()), || {});
         other.choices("me@box:22", "sys");
