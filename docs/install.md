@@ -1197,6 +1197,15 @@ older than 3.3, or a session FeroSSH keeps in tmux layout) the pane keys
 act on tmux's own panes; resize, zoom and `!` are not available there.
 They never act in a plain SSH tab, which may run a tmux of its own.
 
+With tmux 3.3 or later every tmux window is one pane in FeroShell, sized on
+its own. A window that tmux itself splits (another client ran
+`split-window`, or a plain tmux client is attached too) is shown in that
+pane with tmux's own layout: its panes side by side or stacked as tmux has
+them, with a thin border between, and sized as one window. Click a pane to
+type in it; closing a pane, splitting (a new window beside it) and the tmux
+keybindings work as anywhere else. When the other panes close, it is one
+pane again.
+
 **Detach** (Session › tmux) leaves the tmux session running on the server.
 If the connection drops, Reconnect attaches to the same session again, with
 its windows, panes and screen contents. Closing a tmux window or pane ends

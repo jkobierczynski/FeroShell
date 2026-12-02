@@ -251,6 +251,28 @@ impl App {
             self.restore_gateway(gateway);
             return;
         };
+        // A pane whose tmux pane left its window (another client split
+        // the window, then closed the first pane): show what is left.
+        let gw = &self.tmux_gateways[g].session;
+        let mut relink = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            let (Some(w), Some(p)) = (t.session.tmux_link(), t.session.tmux_pane_link()) else {
+                continue;
+            };
+            if !t.session.same_connection(gw) {
+                continue;
+            }
+            let gone = view
+                .window(w)
+                .and_then(|w| w.layout.as_ref())
+                .is_some_and(|l| l.find(p).is_none());
+            if gone && let Some(h) = gw.tmux_window(w) {
+                relink.push((i, h));
+            }
+        }
+        for (i, h) in relink {
+            self.tabs[i].session = h;
+        }
         // Splits' windows.
         for (token, window) in self.tmux_gateways[g].session.take_tmux_created() {
             let place = match self.tmux_splits.remove(&token) {

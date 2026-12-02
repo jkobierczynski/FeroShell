@@ -244,8 +244,11 @@ impl App {
             }
             A::NextPane | A::LastPane | A::Focus(_) => {
                 if let Some((w, pane)) = old {
-                    self.tmux_layout_focus(i, w, pane, action);
-                    return;
+                    // tmux's panes first; from a split window shown as a
+                    // pane, on to the native panes beside it.
+                    if self.tmux_layout_focus(i, w, pane, action) || link.is_none() {
+                        return;
+                    }
                 }
                 let group = self.tabs[i].group;
                 let Some(layout) = self.layouts.get(&group) else {
@@ -278,13 +281,14 @@ impl App {
                     }
                 }
             }
-            A::ClosePane => match (link, old) {
-                (Some(w), _) => self
-                    .actions
-                    .push(Action::ShowModal(Modal::ConfirmKillWindow(id, w))),
-                (None, Some((_, p))) => self
+            A::ClosePane => match (old, link) {
+                // A pane of tmux's own layout (also in a split window).
+                (Some((_, p)), _) => self
                     .actions
                     .push(Action::ShowModal(Modal::ConfirmKillPane(id, p))),
+                (None, Some(w)) => self
+                    .actions
+                    .push(Action::ShowModal(Modal::ConfirmKillWindow(id, w))),
                 (None, None) => {}
             },
             A::CloseTab => match old {
@@ -336,20 +340,20 @@ impl App {
     }
 
     /// `o`, `;` and arrows in tmux layout: the panes are tmux's, in the
-    /// window `w` shown in tab `i`.
+    /// window `w` shown in tab `i`. Whether the keyboard moved.
     fn tmux_layout_focus(
         &mut self,
         i: usize,
         w: fero_core::tmux::WindowId,
         pane: PaneId,
         action: keys::Action,
-    ) {
+    ) -> bool {
         let Some(layout) = self.tabs[i]
             .session
-            .tmux()
+            .tmux_any()
             .and_then(|v| v.window(w).and_then(|w| w.layout.clone()))
         else {
-            return;
+            return false;
         };
         let next = match action {
             keys::Action::NextPane => {
@@ -360,10 +364,12 @@ impl App {
             keys::Action::Focus(toward) => tmux_neighbour(&layout, pane, toward),
             _ => None,
         };
-        if let Some(next) = next.filter(|n| *n != pane) {
-            let t = &mut self.tabs[i];
-            t.tmux.focus_pane(&t.session, next);
-        }
+        let Some(next) = next.filter(|n| *n != pane) else {
+            return false;
+        };
+        let t = &mut self.tabs[i];
+        t.tmux.focus_pane(&t.session, next);
+        true
     }
 }
 

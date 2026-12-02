@@ -1057,6 +1057,31 @@ impl SessionHandle {
         self.link.map(|(w, _)| w)
     }
 
+    /// The tmux pane this pane shows, if it is one.
+    #[must_use]
+    pub fn tmux_pane_link(&self) -> Option<PaneId> {
+        self.link.map(|(_, p)| p)
+    }
+
+    /// The tmux window this pane shows, when tmux has split it into more
+    /// than one pane (another client did, or an older FeroSSH): it is
+    /// then shown in tmux's own layout.
+    #[must_use]
+    pub fn tmux_split_window(&self) -> Option<TmuxWindow> {
+        let (w, _) = self.link?;
+        let tmux = lock(&self.shared.tmux);
+        let window = tmux.as_ref()?.window(w)?;
+        (window.layout.as_ref()?.panes().len() > 1).then(|| window.clone())
+    }
+
+    /// Forget the size last sent, so the next [`TermIo::resize`] sends it
+    /// again (after tmux's layout sized the window).
+    ///
+    /// [`TermIo::resize`]: crate::view::TermIo::resize
+    pub fn forget_size(&self) {
+        *lock(&self.size) = (0, 0);
+    }
+
     /// Whether `other` is a pane on the same connection (the gateway or
     /// another of its windows).
     #[must_use]
