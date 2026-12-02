@@ -36,6 +36,7 @@ use crate::tmux_ui::{PanelAction, TmuxTab};
 
 mod tmux_keys;
 mod tmux_panes;
+mod tmux_share;
 use crate::view::TerminalView;
 use crate::view::{MenuItem, TermIo};
 use fero_core::tmux::{PaneId, Split, WindowId};
@@ -588,6 +589,12 @@ enum Action {
     AttachTmux(u64),
     /// Session › tmux › Switch tmux session: list them and pick.
     TmuxSessions(u64),
+    /// Session › tmux › Share this session.
+    ShareTmux(u64),
+    /// Session › tmux › Join a shared session.
+    JoinTmux(u64),
+    /// Session › tmux › Stop sharing.
+    StopSharing(u64),
     OpenWorkspacesFolder,
     /// Move the active tab this many places along the tab bar.
     MoveTabBy(isize),
@@ -803,6 +810,8 @@ pub struct App {
     /// The window colours applied to egui now (set again when they change).
     ui_colours: Option<crate::ui_colours::UiColours>,
     toasts: Vec<Toast>,
+    /// Sharing tmux sessions: the dialogs and messages to read.
+    sharing: tmux_share::Sharing,
     font_family: String,
     window_title: String,
     last_save: Instant,
@@ -1097,6 +1106,7 @@ impl App {
             status_feed: None,
             ui_colours: None,
             toasts: Vec::new(),
+            sharing: tmux_share::Sharing::default(),
             font_family,
             window_title: String::new(),
             last_save: Instant::now(),
@@ -3365,6 +3375,9 @@ impl App {
             }
             Command::ShowLastHidden => Action::Show(self.hidden.last()?.id),
             Command::WordWrap => Action::ToggleWrap(id?),
+            Command::ShareTmux => Action::ShareTmux(id?),
+            Command::JoinTmux => Action::JoinTmux(id?),
+            Command::StopSharing => Action::StopSharing(id?),
             Command::OpenDownloadFolder => Action::OpenDownloadFolder,
         })
     }
@@ -4005,9 +4018,10 @@ impl App {
                             t.tmux.active || t.session.tmux_link().is_some(),
                             t.tmux_focus(),
                             t.session.tmux_link(),
+                            t.session.tmux_joined(),
                         )
                     });
-                if let Some((tid, attached, focus, link)) = tmux_tab {
+                if let Some((tid, attached, focus, link, joined)) = tmux_tab {
                     ui.menu_button("tmux", |ui| {
                         act(ui, "Attach tmux", None, !attached, Action::AttachTmux(tid));
                         act(
@@ -4028,8 +4042,30 @@ impl App {
                             ui,
                             "Detach other clients…",
                             None,
-                            attached,
+                            attached && joined.is_none(),
                             Action::ShowModal(Modal::ConfirmDetachOthers(tid)),
+                        );
+                        ui.separator();
+                        act(
+                            ui,
+                            "Share this session…",
+                            None,
+                            joined.is_none(),
+                            Action::ShareTmux(tid),
+                        );
+                        act(
+                            ui,
+                            "Join a shared session…",
+                            None,
+                            true,
+                            Action::JoinTmux(tid),
+                        );
+                        act(
+                            ui,
+                            "Stop sharing",
+                            None,
+                            attached && joined.is_none(),
+                            Action::StopSharing(tid),
                         );
                         ui.separator();
                         act(
@@ -5310,6 +5346,7 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.sharing_dialogs(ctx);
         // Not in the first frame either (see the start-up actions).
         if ctx.cumulative_frame_nr() > 0
             && let Some(ws) = self.pending_workspace.take()
@@ -5890,7 +5927,12 @@ impl App {
                         && let Some(w) = t.session.tmux_link()
                         && !t.session.status().is_finished()
                     {
-                        t.session.tmux_command(TmuxCmd::KillWindow(w));
+                        // Someone else's session: closing only hides it here.
+                        if t.session.tmux_joined().is_some() {
+                            self.actions.push(Action::Hide(id));
+                        } else {
+                            t.session.tmux_command(TmuxCmd::KillWindow(w));
+                        }
                         continue;
                     }
                     self.connlog_track(Some((id, "Closed in FeroShell")));
@@ -6143,6 +6185,9 @@ impl App {
                         }
                     }
                 }
+                Action::ShareTmux(id) => self.ask_share(id),
+                Action::JoinTmux(id) => self.ask_join(id),
+                Action::StopSharing(id) => self.stop_sharing(id),
                 Action::TmuxSessions(id) => {
                     if let Some(i) = self.tab_index(id) {
                         self.tabs[i].session.tmux_command(TmuxCmd::ListSessions);
@@ -6495,6 +6540,17 @@ impl App {
                         t.font_size = None;
                     }
                 }
+                Action::ShowModal(
+                    Modal::ConfirmKillPane(tab, _) | Modal::ConfirmKillWindow(tab, _),
+                ) if self
+                    .tab_index(tab)
+                    .is_some_and(|i| self.tabs[i].session.tmux_joined().is_some()) =>
+                {
+                    self.toast(
+                        "This tmux session is someone else's: you joined it, so its windows and \
+                         panes are theirs to close. Hide them here, or Detach tmux to leave.",
+                    );
+                }
                 Action::ShowModal(m) => self.modal = Some(m),
                 Action::Quit => {
                     if (self.settings.settings.confirm_close
@@ -6728,6 +6784,7 @@ impl eframe::App for App {
             || self.quick.is_some()
             || self.modal.is_some()
             || self.key_editor.is_some()
+            || self.sharing.open()
             || self
                 .active_tab()
                 .is_some_and(|t| t.session.prompt().is_some());

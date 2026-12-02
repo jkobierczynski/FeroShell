@@ -504,6 +504,40 @@ pub enum TmuxCmd {
     NewWindowBeside(u64, PaneId, Option<String>),
     /// Set a session option (the saved layout).
     SetOption(String, String),
+    /// Session › tmux › Stop sharing.
+    StopSharing,
+}
+
+/// How long a typed Share or Join line waits for control mode to start;
+/// a control mode starting later is something else.
+const SHARE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Session › tmux › Share this session, for other accounts: waiting for
+/// control mode on the shared server to say its version.
+#[derive(Debug, Clone)]
+struct ShareAsked {
+    accounts: Vec<String>,
+    can_type: bool,
+    at: Instant,
+}
+
+/// Sharing and joining, between the line typed and control mode.
+#[derive(Debug, Default)]
+struct Sharing {
+    /// A line to type at the shell once control mode has ended (after
+    /// detaching to share or join).
+    after_detach: Option<Vec<u8>>,
+    /// Share typed: open the server to these accounts once attached.
+    share: Option<ShareAsked>,
+    /// Join typed: the next control mode is joined (`true`: to type).
+    join: Option<(bool, Instant)>,
+    /// The share being opened in this control mode.
+    opening: Option<ShareAsked>,
+    /// This control mode joined someone's session: watching (`false`) or
+    /// to type along (`true`).
+    joined: Option<bool>,
+    /// Told the user they only watch.
+    told_watching: bool,
 }
 
 enum Cmd {
@@ -575,6 +609,11 @@ struct Shared {
     /// Keys the user typed into the shell so far, so a script running in
     /// it stops when they type (see [`SessionHandle::keys_typed`]).
     keys_typed: AtomicU64,
+    /// Sharing and joining tmux sessions.
+    sharing: Mutex<Sharing>,
+    /// Longer messages that need reading (how to join a shared session),
+    /// for a dialog rather than a toast.
+    tells: Mutex<Vec<String>>,
 }
 
 /// The most output a script tap keeps between frames.
@@ -616,7 +655,15 @@ impl Shared {
             scanners: Mutex::new(HashMap::new()),
             tap: Mutex::new(None),
             keys_typed: AtomicU64::new(0),
+            sharing: Mutex::new(Sharing::default()),
+            tells: Mutex::new(Vec::new()),
         })
+    }
+
+    /// A message to read, in a dialog.
+    fn tell(&self, msg: String) {
+        lock(&self.tells).push(msg);
+        (self.wake)();
     }
 
     fn set_status(&self, s: Status) {
@@ -1212,6 +1259,109 @@ impl SessionHandle {
         bytes.push(b'\r');
         self.send(bytes);
         Ok(())
+    }
+
+    /// Messages to read in a dialog (sharing tmux sessions).
+    pub fn take_tells(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.shared.tells))
+    }
+
+    /// Whether this tab's tmux control mode joined someone's session:
+    /// watching (`Some(false)`) or to type along (`Some(true)`).
+    #[must_use]
+    pub fn tmux_joined(&self) -> Option<bool> {
+        lock(&self.shared.tmux)
+            .as_ref()
+            .and(lock(&self.shared.sharing).joined)
+    }
+
+    /// Type `line` at the shell: now, or after detaching when in control
+    /// mode (the shell's input is tmux's then).
+    fn type_line(&self, line: String) -> Result<(), &'static str> {
+        if !matches!(self.status(), Status::Connected(_)) {
+            return Err("This needs a connected shell");
+        }
+        // Ctrl+U first: whatever was half typed at the prompt goes.
+        let mut bytes = vec![0x15];
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\r');
+        if lock(&self.shared.tmux).is_some() {
+            lock(&self.shared.sharing).after_detach = Some(bytes);
+            let _ = self.cmd.send(Cmd::Tmux(TmuxCmd::Detach));
+            return Ok(());
+        }
+        if self
+            .terminal()
+            .term()
+            .mode()
+            .contains(fero_core::term::alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            return Err("A full-screen program is running; leave it first");
+        }
+        self.send(bytes);
+        Ok(())
+    }
+
+    /// Session › tmux › Share this session, for other accounts: session
+    /// `name` on this account's shared tmux server (started if needed),
+    /// open to `accounts` (valid account names) once tmux's version says
+    /// it can keep the promise: read-only unless `can_type`.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing was typed.
+    pub fn share_tmux(
+        &self,
+        name: &str,
+        accounts: Vec<String>,
+        can_type: bool,
+    ) -> Result<(), &'static str> {
+        if self.tmux_joined().is_some() {
+            return Err("This tab joined someone else's tmux session: it cannot share it");
+        }
+        if accounts.is_empty() {
+            return Err("No accounts to share with");
+        }
+        {
+            let mut sh = lock(&self.shared.sharing);
+            sh.share = Some(ShareAsked {
+                accounts,
+                can_type,
+                at: Instant::now(),
+            });
+            sh.join = None;
+        }
+        let r = self.type_line(tmux::share::share_line(name));
+        if r.is_err() {
+            lock(&self.shared.sharing).share = None;
+        }
+        r
+    }
+
+    /// Session › tmux › Join a shared session: watch (or, with
+    /// `can_type`, join to type) session `session` (tmux's most recent for
+    /// `None`) that account `owner` shares, or of this account's own tmux
+    /// for `None`. `owner` must be a valid account name.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing was typed.
+    pub fn join_tmux(
+        &self,
+        owner: Option<&str>,
+        session: Option<&str>,
+        can_type: bool,
+    ) -> Result<(), &'static str> {
+        {
+            let mut sh = lock(&self.shared.sharing);
+            sh.join = Some((can_type, Instant::now()));
+            sh.share = None;
+        }
+        let r = self.type_line(tmux::share::join_line(owner, session, can_type));
+        if r.is_err() {
+            lock(&self.shared.sharing).join = None;
+        }
+        r
     }
 
     /// Ask tmux to do something (control mode only).
@@ -1920,13 +2070,17 @@ async fn run(
                     }
                 }
                 Some(Cmd::Keys(pane, b)) => {
-                    if let Some(c) = &mut ctl {
+                    if let Some(c) = &mut ctl
+                        && may_type(shared)
+                    {
                         c.send_keys(pane, &b);
                         writer.write(&c.take_output()).await.map_err(|e| broken(&session, e))?;
                     }
                 }
                 Some(Cmd::KeyName(pane, name, encoded)) => {
-                    if let Some(c) = &mut ctl {
+                    if let Some(c) = &mut ctl
+                        && may_type(shared)
+                    {
                         if !c.send_key(pane, &name) {
                             c.send_keys(pane, &encoded);
                         }
@@ -1934,7 +2088,9 @@ async fn run(
                     }
                 }
                 Some(Cmd::Tmux(t)) => {
-                    if let Some(c) = &mut ctl {
+                    if let Some(c) = &mut ctl
+                        && allowed_when_joined(shared, &t)
+                    {
                         tmux_command(c, t);
                         writer.write(&c.take_output()).await.map_err(|e| broken(&session, e))?;
                     }
@@ -2012,7 +2168,9 @@ async fn run(
                     Segment::ControlEnd => {
                         ctl = None;
                         detached = true;
-                        end_control(terminal, shared);
+                        if let Some(line) = end_control(terminal, shared) {
+                            writer.write(&line).await.map_err(|e| broken(&session, e))?;
+                        }
                     }
                 }
             }
@@ -2406,13 +2564,24 @@ fn start_control(terminal: &Mutex<Terminal>, shared: &Shared, cfg: &SessionConfi
     };
     *lock(&shared.tmux) = Some(TmuxView::default());
     lock(&shared.panes).clear();
+    {
+        // A Share or Join typed lately is this control mode.
+        let mut sh = lock(&shared.sharing);
+        let fresh = |at: Instant| at.elapsed() < SHARE_WAIT;
+        sh.opening = sh.share.take().filter(|a| fresh(a.at));
+        sh.joined = sh.join.take().filter(|(_, at)| fresh(*at)).map(|(t, _)| t);
+        sh.told_watching = false;
+        sh.after_detach = None;
+    }
     let history = u32::try_from(cfg.terminal.scrollback_lines)
         .unwrap_or(TMUX_HISTORY)
         .min(TMUX_HISTORY);
     Controller::new(cols, rows, history)
 }
 
-fn end_control(terminal: &Mutex<Terminal>, shared: &Shared) {
+/// Control mode ended: the shell shows again. A line to type there now
+/// (Share or Join asked while attached), if any.
+fn end_control(terminal: &Mutex<Terminal>, shared: &Shared) -> Option<Vec<u8>> {
     *lock(&shared.tmux) = None;
     *lock(&shared.tmux_session) = None;
     lock(&shared.panes).clear();
@@ -2421,6 +2590,69 @@ fn end_control(terminal: &Mutex<Terminal>, shared: &Shared) {
         .take()
         .unwrap_or_else(|| "detached".into());
     lock(terminal).advance(format!("\x1b[0m\x1b[2m--- tmux: {reason} ---\x1b[0m\r\n").as_bytes());
+    let mut sh = lock(&shared.sharing);
+    sh.joined = None;
+    sh.opening = None;
+    sh.after_detach.take()
+}
+
+/// Whether keys may go to tmux: not while only watching someone's session
+/// (tmux would refuse each one); says so once.
+fn may_type(shared: &Shared) -> bool {
+    let mut sh = lock(&shared.sharing);
+    if sh.joined != Some(false) {
+        return true;
+    }
+    if !std::mem::replace(&mut sh.told_watching, true) {
+        drop(sh);
+        shared.notice(
+            "You are watching this tmux session read-only: typing does not reach it".into(),
+        );
+    }
+    false
+}
+
+/// Whether tmux command `t` may go to a session joined from someone else:
+/// one that joined changes nothing of the owner's (windows, splits, sizes,
+/// the saved layout), as FeroSSH does. Says why when the user asked for it.
+fn allowed_when_joined(shared: &Shared, t: &TmuxCmd) -> bool {
+    if lock(&shared.sharing).joined.is_none() {
+        return true;
+    }
+    match t {
+        TmuxCmd::Resize(..) | TmuxCmd::Detach | TmuxCmd::ListSessions => true,
+        // Done by themselves (layout kept, focus followed): left out quietly.
+        TmuxCmd::SetOption(..)
+        | TmuxCmd::ResizeWindow(..)
+        | TmuxCmd::SelectWindow(_)
+        | TmuxCmd::SelectPane(_) => false,
+        _ => {
+            shared.notice(
+                "This tmux session is someone else's: you joined it, so its windows and panes \
+                 are theirs to change"
+                    .into(),
+            );
+            false
+        }
+    }
+}
+
+/// What to tell when session `session` on the shared server at `socket` is
+/// open to the accounts asked.
+fn shared_text(session: &str, socket: &str, asked: &ShareAsked) -> String {
+    let owner = tmux::share::share_owner(socket).unwrap_or_default();
+    format!(
+        "Sharing tmux session {session} with {} ({}). They join with Session › tmux › Join a \
+         shared session, shared by account {owner}, or: tmux -S {socket} attach -E{} -t {session}. \
+         Session › tmux › Stop sharing ends it.",
+        asked.accounts.join(", "),
+        if asked.can_type {
+            "they can type, and so run commands as you"
+        } else {
+            "watch only"
+        },
+        if asked.can_type { "" } else { " -r" },
+    )
 }
 
 /// tmux before 3.0 has no `send-keys -H`, so typing would not work.
@@ -2453,6 +2685,9 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
             c.new_window_beside(token, pane, dir.as_deref());
         }
         TmuxCmd::SetOption(name, value) => c.set_option(&name, &value),
+        TmuxCmd::StopSharing => {
+            c.stop_sharing();
+        }
     }
 }
 
@@ -2487,7 +2722,18 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
     match e {
         E::Server { version, socket } => {
             if let Some(t) = lock(&shared.tmux_session).as_mut() {
-                t.socket = socket;
+                t.socket.clone_from(&socket);
+            }
+            let opening = lock(&shared.sharing).opening.take();
+            if let Some(asked) = opening {
+                let session = lock(&shared.tmux)
+                    .as_ref()
+                    .map(|v| v.session.clone())
+                    .unwrap_or_default();
+                shared.tell(match c.open_share(&asked.accounts, asked.can_type) {
+                    Ok(socket) => shared_text(&session, &socket, &asked),
+                    Err(why) => why.to_string(),
+                });
             }
             if let Some(v) = lock(&shared.tmux).as_mut() {
                 v.version = Some(version.clone());
@@ -2500,7 +2746,10 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
         }
         E::Exit { reason } => *lock(&shared.tmux_exit) = reason,
         E::Attached { session } => {
-            *lock(&shared.tmux_session) = Some(TmuxTarget {
+            // A session joined from someone else is not joined again by
+            // itself after a dropped connection (it would be writable).
+            let joined = lock(&shared.sharing).joined.is_some();
+            *lock(&shared.tmux_session) = (!joined).then(|| TmuxTarget {
                 socket: String::new(),
                 session: session.clone(),
             });
@@ -2624,6 +2873,10 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
             n => format!("Detached {n} other clients from this tmux session"),
         }),
         E::Message(m) => shared.notice(format!("tmux: {m}")),
+        E::ShareRefused { account, message } => {
+            shared.tell(format!("tmux did not let {account} in: {message}"));
+        }
+        E::Unshared(u) => shared.tell(u.text()),
         _ => {}
     }
 }

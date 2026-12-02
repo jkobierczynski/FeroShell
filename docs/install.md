@@ -1237,6 +1237,48 @@ the programs in it, so FeroShell asks first.
 
 ![tmux windows as tabs, panes as splits](screenshots/tmux-splits.png)
 
+### Shared tmux sessions
+
+A colleague on the same host can watch your tmux session live, or join it
+to type along. **Session › tmux › Share this session** (also in the command
+palette) asks for the session and, optionally, other accounts:
+
+- **Your own account** (leave Accounts empty): anyone who logs in to the
+  host as you can already reach your tmux, so nothing changes on the server.
+  FeroShell says how they join: Session › tmux › Join a shared session with
+  the session's name, or `tmux attach -E -r -t NAME`.
+- **Other accounts** (tmux 3.3 or later): FeroShell starts the session on a
+  tmux server of its own, at `/tmp/ferossh-share-YOU/default` (a directory
+  only you can write to, which FeroShell checks is yours before using it),
+  and lets only the accounts you name connect. tmux 3.9 and later keeps
+  them watch-only. Older tmux does not: through tmux's control mode a
+  "read-only" account can still type and run commands as you. So on older
+  tmux FeroShell shares with other accounts only when you tick **Let them
+  type**, which means trusting them with your account. A session already
+  running on your private tmux cannot move: sharing it with other accounts
+  starts a new session of that name on the shared server. If tmux does not
+  know an account, FeroShell says so.
+
+**Session › tmux › Join a shared session** asks whose session (empty for
+your own account) and which one (empty for the most recent). FeroShell joins
+read-only unless you tick **Type into it too**; while you only watch,
+typing does not reach the session. It never changes the owner's window
+sizes, layout, splits or options: closing a pane of a session you joined
+only hides it here, and new windows or splits are refused. It checks that
+`/tmp/ferossh-share-OWNER` really belongs to that account before connecting,
+so nobody else can pose as them. A session you joined is not joined again
+by itself after a dropped connection; join again from the menu.
+
+**Session › tmux › Stop sharing** takes every other account off the shared
+server (which detaches them), makes its socket private again, and detaches
+whoever watches your session read-only. It then asks tmux again who may
+connect, and says plainly if any other account is still let in.
+
+Sharing and joining type a short `sh -c '...'` script at the pane's shell
+(detaching first when the tab is attached to tmux), so they work from any
+login shell. FeroShell uses the same directory as FeroSSH, so the two
+share and join each other's sessions.
+
 ## Screenshots
 
 | | |
