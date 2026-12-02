@@ -101,6 +101,17 @@ pub struct ViewOutput {
     pub open_link: Option<crate::render::Link>,
 }
 
+/// The PuTTY habits of Edit (Copy on select, Right-click pastes).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Habits {
+    /// Copy a selection as soon as it is made.
+    pub copy_on_select: bool,
+    /// A right click pastes; Shift+right click (or a right click on a
+    /// link) still brings up the menu.
+    pub right_click_paste: bool,
+}
+
 /// An extra entry for a terminal's context menu, set by the window before
 /// drawing (the pane's own commands: move, font size, close).
 #[derive(Debug, Clone, PartialEq)]
@@ -351,8 +362,9 @@ impl TerminalView {
         session: &dyn TermIo,
         font: &FontId,
         keyboard: bool,
-        copy_on_select: bool,
+        habits: Habits,
     ) -> ViewOutput {
+        let copy_on_select = habits.copy_on_select;
         let ctx = ui.ctx().clone();
         let mut out = ViewOutput::default();
         let response = ui.allocate_rect(area, Sense::click_and_drag());
@@ -452,7 +464,20 @@ impl TerminalView {
         if response.secondary_clicked() {
             self.menu_link.clone_from(&hovered_link);
         }
-        self.context_menu(&response, session, &mut out);
+        // Edit › Right-click pastes: the right button pastes, unless the
+        // program has the mouse, Shift is held or it is on a link (then the
+        // menu, as without it).
+        let paste_click = habits.right_click_paste
+            && response.secondary_clicked()
+            && !on_bar
+            && hovered_link.is_none()
+            && !ctx.input(|i| i.modifiers.shift)
+            && !mouse_reporting(session.terminal().term().mode().to_owned());
+        if paste_click {
+            self.request_paste(&ctx);
+        } else {
+            self.context_menu(&response, session, &mut out);
+        }
         if hovered_link.is_some() && ctx.input(|i| i.modifiers.command) {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         } else if response.hovered() {

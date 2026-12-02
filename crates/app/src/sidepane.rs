@@ -852,6 +852,10 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> O
     theme_settings(ui, s, files.custom_themes);
     highlight_settings(ui, s);
     ui.checkbox(&mut s.copy_on_select, "Copy selected text automatically");
+    ui.checkbox(
+        &mut s.right_click_paste,
+        "A right click pastes (Shift+right click: the menu)",
+    );
     ui.checkbox(&mut s.allow_title_change, "Let servers set the tab title");
     ui.checkbox(
         &mut s.share_connections,

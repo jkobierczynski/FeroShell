@@ -195,6 +195,18 @@ Plain Ctrl+C, Ctrl+V and every other Ctrl/Alt combination go to the server.
 Double-click selects a word, triple-click a line. When a program uses the
 mouse (htop, vim, tmux), hold Shift to select text or open the context menu.
 
+Edit › *Copy on select* and Edit › *Right-click pastes* (both off by
+default) turn on the PuTTY habits: a selection is copied as soon as it is
+made, and a right click pastes. With *Right-click pastes* on, Shift+right
+click (or a right click on a link) still brings up the context menu, and a
+program that uses the mouse still gets the right button.
+
+**Edit › Save selection as script…** opens the script editor (Tools ›
+Scripts) for a new script whose lines are the selected text: each line
+becomes a script line, with trailing spaces, control characters and empty
+lines at the ends left out (up to 50 lines). Type a name and press Enter or
+Save.
+
 ### Scroll bars and word wrap
 
 Each pane has see-through scroll bars that get brighter under the pointer.
