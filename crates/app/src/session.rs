@@ -1159,7 +1159,7 @@ impl SessionHandle {
                 anchor: crate::selection::GridPoint { line: row, col: 0 },
                 head: crate::selection::GridPoint {
                     line: row,
-                    col: t.cols().saturating_sub(1),
+                    col: t.grid_columns().saturating_sub(1),
                 },
             }
             .text(&t)

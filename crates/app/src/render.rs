@@ -144,6 +144,15 @@ pub struct Frame {
     pub cursor_text: Rgb,
     /// The links on screen.
     pub links: Vec<Link>,
+    /// How many columns the view is scrolled right (word wrap off): the
+    /// grid column of the view's first column. Runs, links and the cursor
+    /// are in view columns.
+    pub hscroll: usize,
+    /// How wide the lines in view are (more than `cols` only with word
+    /// wrap off), for the horizontal scroll bar.
+    pub line_width: usize,
+    /// Long lines wrap (the terminal's word wrap is on).
+    pub wraps: bool,
     /// Prompts on screen (shell integration): row and prompt number.
     pub prompts: Vec<(usize, u64)>,
 }
@@ -251,6 +260,10 @@ pub fn snapshot(
     let offset = content.display_offset;
     let rows = terminal.rows();
     let cols = terminal.cols();
+    // Word wrap off: the grid is wider than the view, which shows the
+    // columns from `hscroll` on.
+    let hscroll = terminal.hscroll();
+    let grid_cols = terminal.grid_columns();
     let mut lines: Vec<Vec<Run>> = vec![Vec::new(); rows];
     // Per row: the characters with their columns (to find URLs in), and
     // the cells with an OSC 8 hyperlink.
@@ -259,7 +272,7 @@ pub fn snapshot(
     // Shell integration: the first row of each prompt on screen.
     let mut prompts: Vec<(usize, u64)> = Vec::new();
     // Keyword highlighting: per row, the columns to colour.
-    let highlight = highlight_rows(terminal, offset, rows, cols);
+    let highlight = highlight_rows(terminal, offset, rows, grid_cols);
 
     for indexed in content.display_iter {
         let cell = indexed.cell;
@@ -276,8 +289,13 @@ pub fn snapshot(
         {
             continue;
         }
+        // `col` is the grid's column (selections, matches); `vcol` the
+        // view's.
         let col = point.column.0;
-        chars[row].push((col, if cell.c == '\0' { ' ' } else { cell.c }));
+        let Some(vcol) = col.checked_sub(hscroll).filter(|c| *c < cols) else {
+            continue;
+        };
+        chars[row].push((vcol, if cell.c == '\0' { ' ' } else { cell.c }));
         if let Some(h) = cell.hyperlink() {
             if crate::shell::is_mark(h.uri()) {
                 if let Some(id) = crate::shell::mark_id(h.uri())
@@ -286,7 +304,7 @@ pub fn snapshot(
                     prompts.push((row, id));
                 }
             } else {
-                hyper[row].push((col, h));
+                hyper[row].push((vcol, h));
             }
         }
         let flags = cell.flags;
@@ -348,13 +366,13 @@ pub fn snapshot(
         }
         match line.last_mut() {
             Some(last)
-                if !wide && !last.wide && last.style == style && last.col + last.cols == col =>
+                if !wide && !last.wide && last.style == style && last.col + last.cols == vcol =>
             {
                 last.cols += 1;
                 last.text.push_str(&text);
             }
             _ => line.push(Run {
-                col,
+                col: vcol,
                 cols: width,
                 text,
                 style,
@@ -379,9 +397,10 @@ pub fn snapshot(
                 CursorShape::HollowBlock => CursorKind::Hollow,
                 _ => CursorKind::Block,
             };
+            let col = p.column.0.checked_sub(hscroll).filter(|c| *c < cols)?;
             Some(Cursor {
                 row,
-                col: p.column.0,
+                col,
                 cols: if wide { 2 } else { 1 },
                 kind,
                 text: if under.c == '\0' {
@@ -408,6 +427,9 @@ pub fn snapshot(
         background: resolve(Color::Named(NamedColor::Background), colors, theme),
         cursor_color: resolve(Color::Named(NamedColor::Cursor), colors, theme),
         cursor_text: theme.cursor_text,
+        hscroll,
+        line_width: terminal.line_width(),
+        wraps: terminal.wraps(),
     }
 }
 
@@ -489,6 +511,34 @@ mod tests {
         assert_eq!(runs[2].text, "e");
         assert_eq!(runs[2].style.fg, Rgb(1, 2, 3));
         assert_eq!(f.cursor.unwrap().col, 5);
+    }
+
+    #[test]
+    fn word_wrap_off_shows_the_columns_scrolled_to() {
+        let mut t = Terminal::new(10, 3, TerminalSettings::default());
+        t.set_wrap(false);
+        t.advance(b"0123456789abcdefghij https://example.com/x");
+        let f = snapshot(&t, None, true, Marks::default(), &Theme::default());
+        assert_eq!((f.cols, f.hscroll, f.wraps), (10, 0, false));
+        assert_eq!(f.line_width, 42);
+        assert_eq!(f.lines[0][0].text, "0123456789");
+        assert!(f.lines[0].iter().all(|r| r.col + r.cols <= 10));
+        // The cursor is past the view's right edge: not drawn.
+        assert!(f.cursor.is_none());
+        t.set_hscroll(10);
+        let f = snapshot(&t, None, true, Marks::default(), &Theme::default());
+        assert_eq!(f.hscroll, 10);
+        assert_eq!(f.lines[0][0].col, 0);
+        assert_eq!(f.lines[0][0].text, "abcdefghij");
+        t.set_hscroll(100);
+        let f = snapshot(&t, None, true, Marks::default(), &Theme::default());
+        assert_eq!(f.hscroll, 32);
+        let text: String = f.lines[0].iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(text, "mple.com/x");
+        // Typing brings the cursor (column 42) into view.
+        t.reveal_cursor();
+        let f = snapshot(&t, None, true, Marks::default(), &Theme::default());
+        assert_eq!(f.cursor.unwrap().col, 9);
     }
 
     #[test]

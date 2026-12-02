@@ -48,6 +48,8 @@ pub struct TmuxTab {
     pub active: bool,
     /// The colours its panes draw with.
     pub theme: crate::theme::Theme,
+    /// Word wrap is off in its panes.
+    pub no_wrap: bool,
 }
 
 impl TmuxTab {
@@ -189,6 +191,7 @@ impl TmuxTab {
             let Some(io) = session.tmux_pane(p) else {
                 continue;
             };
+            crate::view::TermIo::terminal(&io).set_wrap(!self.no_wrap);
             let view = self.views.entry(p).or_default();
             view.theme.clone_from(&self.theme);
             let fanout = crate::broadcast::Fanout {

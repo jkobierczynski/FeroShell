@@ -39,6 +39,7 @@ pub enum Command {
     WorkspacesFolder,
     MovePaneToTab,
     ShowLastHidden,
+    WordWrap,
     OpenDownloadFolder,
     SplitRight,
     SplitDown,
@@ -146,6 +147,7 @@ impl Command {
         Command::MovePaneToTab,
         Command::HideTerminal,
         Command::ShowLastHidden,
+        Command::WordWrap,
         Command::JoinTab,
         Command::SaveWorkspace,
         Command::WorkspacesFolder,
@@ -219,6 +221,7 @@ impl Command {
             Command::MovePaneToTab => ("move-pane-to-tab", "Move pane to its own tab", "Window"),
             Command::HideTerminal => ("hide", "Hide pane (keeps running)", "Window"),
             Command::ShowLastHidden => ("show-last-hidden", "Show last hidden pane", "Window"),
+            Command::WordWrap => ("word-wrap", "Word wrap in this pane (on or off)", "Window"),
             Command::JoinTab => ("join-tab", "Join tab into the tab before it", "Window"),
             Command::SaveWorkspace => (
                 "save-workspace",
