@@ -974,7 +974,7 @@ mod tests {
         std::fs::create_dir_all(from.join("themes")).unwrap();
         std::fs::write(from.join("themes/sand.theme"), THEME).unwrap();
         std::fs::write(from.join("themes/notes.txt"), "not a theme").unwrap();
-        std::fs::write(from.join("themes/broken.theme"), "colour?\n").unwrap();
+        std::fs::write(from.join("themes/broken.theme"), "Background red\n").unwrap();
         let mut web = Profile::new("web", "web.example.org", "jurgen");
         web.password_command = "bw get password %n".into();
         let db = Profile::new("db", "db.example.org", "jurgen");

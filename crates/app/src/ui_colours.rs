@@ -99,6 +99,51 @@ impl WindowColours {
     pub fn starts_group(self) -> bool {
         matches!(self, Self::Light | Self::Sand)
     }
+
+    /// FeroSSH's word for it (`WindowColours` in its settings, `Window`
+    /// in a theme file): `softgrey`, `sand`, ...
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Theme => "theme",
+            Self::System => "windows",
+            Self::Light => "light",
+            Self::SoftGrey => "softgrey",
+            Self::Silver => "silver",
+            Self::MidGrey => "midgrey",
+            Self::Steel => "steel",
+            Self::Graphite => "graphite",
+            Self::Dark => "dark",
+            Self::Black => "black",
+            Self::Sand => "sand",
+            Self::Sage => "sage",
+            Self::Mist => "mist",
+            Self::Taupe => "taupe",
+            Self::Slate => "slate",
+            Self::Moss => "moss",
+            Self::Espresso => "espresso",
+            Self::Heather => "heather",
+        }
+    }
+
+    /// From FeroSSH's word or FeroShell's (`soft-grey`), any case.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        let word = word.trim().replace('-', "").to_ascii_lowercase();
+        let word = if word == "system" {
+            "windows"
+        } else {
+            word.as_str()
+        };
+        Self::ALL.into_iter().find(|c| c.name() == word)
+    }
+
+    /// One of the fixed looks (a grey or a tinted one), which a theme
+    /// file may name: not one that follows something, nor Light.
+    #[must_use]
+    pub fn is_fixed(self) -> bool {
+        !matches!(self, Self::Theme | Self::System | Self::Light)
+    }
 }
 
 /// An unknown word (a newer FeroShell's look) reads as the default rather
@@ -327,6 +372,35 @@ pub fn resolve(mode: WindowColours, theme: &Theme, system_dark: bool) -> UiColou
         WindowColours::System if system_dark => resolve(WindowColours::Dark, theme, false),
         _ => light(),
     }
+}
+
+/// A custom theme's own window colours (FeroSSH's `WindowBackground`,
+/// `WindowText`, `WindowAccent`).
+#[must_use]
+pub fn custom(background: Rgb, text: Rgb, accent: Rgb) -> UiColours {
+    from_colours(background, text, accent)
+}
+
+/// Whether text reads at 4.5:1 or better on every part painted with `c`:
+/// the window, edit boxes, the menu bar, a highlighted item, the tabs;
+/// secondary text and errors too (FeroSSH's check).
+#[must_use]
+pub fn all_readable(c: &UiColours) -> bool {
+    [
+        (c.text, c.window),
+        (c.text, c.control),
+        (c.text, c.bar),
+        (c.text, c.hot),
+        (c.dim, c.window),
+        (c.dim, c.bar),
+        (c.error, c.window),
+        (c.strip.text, c.strip.strip),
+        (c.strip.dim, c.strip.strip),
+        (c.strip.text, c.strip.active),
+    ]
+    .iter()
+    .all(|&(fg, bg)| contrast(fg, bg) >= DIM_CONTRAST)
+        && c.hot != c.bar
 }
 
 /// Our own colours from a background, a text colour and an accent.
