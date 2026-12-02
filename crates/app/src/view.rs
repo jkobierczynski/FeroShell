@@ -157,6 +157,24 @@ pub struct TerminalView {
     /// Gliding through the scrollback to a place right-clicked on the
     /// scroll bar.
     glide: Option<Glide>,
+    /// Edit › Suggest commands as you type: the histories and this
+    /// terminal's host, set by the window before drawing (`None`: off).
+    pub suggest: Option<(crate::history_store::Histories, String)>,
+    /// The line being typed, followed on the screen.
+    pub typing: crate::suggest::Tracker,
+    /// The suggestion showing after the cursor.
+    ghost: Option<Ghost>,
+}
+
+/// A suggestion showing greyed after the cursor.
+#[derive(Debug, Clone)]
+struct Ghost {
+    /// The whole command.
+    line: String,
+    /// What is not typed yet.
+    rest: String,
+    /// How many choices there are (Ctrl+Up and Ctrl+Down go through them).
+    count: usize,
 }
 
 /// A glide through the scrollback: from one view offset (lines back from
@@ -404,6 +422,19 @@ impl TerminalView {
             &self.theme,
         );
         paint(ui.painter(), &frame, area, cell, font);
+        self.ghost = self.find_ghost(session, &frame, focused);
+        if let (Some(g), Some(c)) = (&self.ghost, &frame.cursor) {
+            paint_ghost(
+                ui.painter(),
+                &frame,
+                c,
+                &g.rest,
+                area,
+                cell,
+                font,
+                &self.theme,
+            );
+        }
         // The find bar moved to a match out of view across: show it.
         if self.current_mark != self.revealed_mark {
             self.revealed_mark = self.current_mark;
@@ -459,6 +490,106 @@ impl TerminalView {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
         out
+    }
+
+    /// The suggestion for the line typed now, if one shows: suggestions
+    /// on, the terminal focused, at the bottom of the main screen, and the
+    /// cursor at the end of a line typed at a prompt. Keeps a command an
+    /// earlier Enter ran, once it is answered.
+    fn find_ghost(&mut self, session: &dyn TermIo, frame: &Frame, focused: bool) -> Option<Ghost> {
+        let Some((histories, key)) = &self.suggest else {
+            self.typing.reset();
+            return None;
+        };
+        let t = session.terminal();
+        if let Some(line) = self.typing.poll(&t) {
+            histories.record(key, &line);
+        }
+        if !focused
+            || frame.display_offset != 0
+            || frame.hscroll != 0
+            || frame.cursor.is_none()
+            || frame.mode.contains(TermMode::ALT_SCREEN)
+            || self.stopped.is_some()
+        {
+            return None;
+        }
+        let typed = self.typing.line(&t)?.before;
+        drop(t);
+        let choices = histories.choices(key, &typed);
+        if choices.is_empty() {
+            return None;
+        }
+        let line = choices.get(self.typing.choice % choices.len())?.clone();
+        let rest = line.get(typed.len()..)?.to_owned();
+        Some(Ghost {
+            line,
+            rest,
+            count: choices.len(),
+        })
+    }
+
+    /// Follows bytes typed (before they go to the host), keeping a command
+    /// an earlier Enter ran.
+    fn track(&mut self, session: &dyn TermIo, bytes: &[u8]) {
+        if let Some((histories, key)) = &self.suggest {
+            // What shows was for the line before this key.
+            self.ghost = None;
+            if let Some(line) = self.typing.typed(&session.terminal(), bytes) {
+                histories.record(key, &line);
+            }
+        }
+    }
+
+    /// A suggestion key: Right arrow or End takes the rest of the
+    /// suggestion showing, Ctrl+Right its next word, Ctrl+Up and Ctrl+Down
+    /// show another, Shift+Delete forgets it. `false` when it is not one
+    /// (or nothing shows): the key goes to the terminal.
+    fn ghost_key(
+        &mut self,
+        session: &dyn TermIo,
+        pending: &mut Vec<u8>,
+        key: EKey,
+        m: Modifiers,
+    ) -> bool {
+        let Some(g) = self.ghost.clone() else {
+            return false;
+        };
+        let plain = !m.ctrl && !m.alt && !m.shift && !m.mac_cmd;
+        let ctrl = m.ctrl && !m.alt && !m.shift;
+        match key {
+            EKey::ArrowRight | EKey::End if plain => {
+                self.type_ghost(session, pending, &g.rest);
+            }
+            EKey::ArrowRight if ctrl => {
+                self.type_ghost(session, pending, crate::suggest::next_word(&g.rest));
+            }
+            EKey::ArrowUp | EKey::ArrowDown if ctrl && g.count > 1 => {
+                let n = g.count;
+                self.typing.choice = if key == EKey::ArrowDown {
+                    (self.typing.choice + 1) % n
+                } else {
+                    (self.typing.choice + n - 1) % n
+                };
+            }
+            EKey::Delete if m.shift && !m.ctrl && !m.alt => {
+                if let Some((histories, k)) = &self.suggest {
+                    histories.remove(k, &g.line);
+                }
+                self.ghost = None;
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Types `text` of a suggestion, as if typed (broadcast too).
+    fn type_ghost(&mut self, session: &dyn TermIo, pending: &mut Vec<u8>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.track(session, text.as_bytes());
+        type_text(session, pending, text);
     }
 
     /// A stop rule matched new output: stop following at that line (a
@@ -698,17 +829,25 @@ impl TerminalView {
                     // Ctrl or Alt combinations are handled as keys; Ctrl+Alt
                     // is AltGr on Windows and produces real text.
                     if mods.ctrl == mods.alt && !mods.mac_cmd {
+                        self.track(session, t.as_bytes());
                         type_text(session, &mut bytes, &t);
                     }
                 }
-                Event::Ime(egui::ImeEvent::Commit(t)) => type_text(session, &mut bytes, &t),
+                Event::Ime(egui::ImeEvent::Commit(t)) => {
+                    self.track(session, t.as_bytes());
+                    type_text(session, &mut bytes, &t);
+                }
                 Event::Paste(t) => {
                     // egui turns plain Ctrl+V into Paste; the shell wants ^V
                     // (literal next). Ctrl+Shift+V, Shift+Insert and the
                     // menu are real pastes.
                     if !mac && !self.paste_requested && mods.ctrl && !mods.shift {
+                        self.track(session, &[0x16]);
                         type_byte(session, &mut bytes, 0x16);
                     } else {
+                        // Followed as typed text (without the brackets).
+                        let text = t.replace("\r\n", "\r").replace('\n', "\r");
+                        self.track(session, text.as_bytes());
                         bytes.extend(encode_paste(&t, mode));
                     }
                     self.paste_requested = false;
@@ -718,17 +857,23 @@ impl TerminalView {
                         out.copy = self.selected_text(session);
                     } else {
                         // Ctrl+C: egui turns it into Copy; the shell wants ^C.
+                        self.track(session, &[0x03]);
                         type_byte(session, &mut bytes, 0x03);
                     }
                 }
-                Event::Cut if !mac => type_byte(session, &mut bytes, 0x18),
+                Event::Cut if !mac => {
+                    self.track(session, &[0x18]);
+                    type_byte(session, &mut bytes, 0x18);
+                }
                 Event::Key {
                     key,
                     pressed: true,
                     modifiers,
                     ..
                 } => {
-                    if modifiers.shift && key == EKey::PageUp {
+                    if self.ghost_key(session, &mut bytes, key, modifiers) {
+                        self.selection = None;
+                    } else if modifiers.shift && key == EKey::PageUp {
                         session
                             .terminal()
                             .scroll(i32::try_from(frame.rows).unwrap_or(1));
@@ -758,6 +903,7 @@ impl TerminalView {
                                 session.send(std::mem::take(&mut bytes));
                             }
                             self.selection = None;
+                            self.track(session, &b);
                             session.send_key(k, m, b);
                         }
                     }
@@ -1259,6 +1405,58 @@ fn link_at(frame: &Frame, area: Rect, cell: Vec2, pos: Pos2) -> Option<&crate::r
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let (col, row) = ((rel.x / cell.x) as usize, (rel.y / cell.y) as usize);
     frame.links.iter().find(|l| l.contains(row, col))
+}
+
+/// A suggestion greyed after the cursor, as far as the row goes: the
+/// first character on the cursor (in the cursor's text colour on a block).
+#[allow(clippy::too_many_arguments)]
+fn paint_ghost(
+    painter: &egui::Painter,
+    frame: &Frame,
+    cursor: &crate::render::Cursor,
+    rest: &str,
+    area: Rect,
+    cell: Vec2,
+    font: &FontId,
+    theme: &crate::theme::Theme,
+) {
+    let (fg, bg) = (theme.foreground, frame.background);
+    let mix = |a: u8, b: u8| u8::try_from((u16::from(a) + u16::from(b)) / 2).unwrap_or(a);
+    let grey = color(Rgb(mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2)));
+    let mut col = cursor.col;
+    for (i, ch) in rest.chars().enumerate() {
+        if ch.is_control() {
+            break;
+        }
+        let on_block = i == 0 && matches!(cursor.kind, CursorKind::Block);
+        let c = if on_block {
+            color(frame.cursor_text)
+        } else {
+            grey
+        };
+        let galley = painter.layout_no_wrap(ch.to_string(), font.clone(), c);
+        let w = if galley.size().x > cell.x * 1.5 { 2 } else { 1 };
+        if col + w > frame.cols {
+            break;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let pos = Pos2::new(
+            area.min.x + col as f32 * cell.x,
+            area.min.y + cursor.row as f32 * cell.y,
+        );
+        if !on_block {
+            // Over whatever the screen shows there (nothing, at the end
+            // of a typed line).
+            #[allow(clippy::cast_precision_loss)]
+            painter.rect_filled(
+                Rect::from_min_size(pos, Vec2::new(w as f32 * cell.x, cell.y)),
+                CornerRadius::ZERO,
+                color(bg),
+            );
+        }
+        painter.galley(pos, galley, c);
+        col += w;
+    }
 }
 
 fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &FontId) {

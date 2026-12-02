@@ -358,6 +358,8 @@ enum Modal {
     TmuxSessions(u64),
     /// Session › tmux › Detach other clients.
     ConfirmDetachOthers(u64),
+    /// Edit › Clear command history › Every host's.
+    ConfirmClearHistory,
     /// An OSC 8 link whose text does not say where it goes.
     ConfirmLink(crate::render::Link),
     /// The tmux keybindings (prefix `?`): the help text, one key per line
@@ -369,6 +371,7 @@ enum Modal {
 #[allow(clippy::struct_excessive_bools)]
 struct MenuTicks {
     copy_on_select: bool,
+    suggest: bool,
     auto_reconnect: bool,
     tools_rail: bool,
     tools_pinned: bool,
@@ -549,6 +552,11 @@ fn grab_zone(d: &Divider) -> Rect {
 /// Red: input goes to more than one terminal.
 const BROADCAST: Color32 = Color32::from_rgb(0xd0, 0x40, 0x40);
 
+/// The host a terminal's command history is kept under.
+fn history_key(p: &Profile) -> String {
+    format!("{}@{}:{}", p.user, p.host, p.port)
+}
+
 fn retry_text(r: &Retry) -> String {
     let left = r.wait_left(Instant::now()).as_secs_f32().ceil();
     if left > 0.0 {
@@ -649,6 +657,11 @@ enum Action {
     FollowOutput,
     /// Edit › Clear scrollback.
     ClearScrollback,
+    /// Edit › Clear command history: the active terminal's host (`false`)
+    /// or, after asking, every host (`true`).
+    ClearHistory(bool),
+    /// Every host's command history, confirmed.
+    ClearAllHistory,
     /// File › Disconnect: end the connection, or stop the retries.
     Disconnect(u64),
     /// File › Reconnect automatically, on or off.
@@ -755,6 +768,8 @@ pub struct App {
     /// `@pane last`.
     focus_trail: (Option<u64>, Option<u64>),
     keychain: Arc<dyn Secrets>,
+    /// Every host's command history (Edit › Suggest commands as you type).
+    histories: crate::history_store::Histories,
     /// The OS keychain itself (`keychain` goes to the vault when set);
     /// none when portable.
     os_keychain: Arc<dyn Secrets>,
@@ -1071,6 +1086,16 @@ impl App {
                 )),
             )
         };
+        let keychain: Arc<dyn Secrets> = Arc::new(crate::vault::PersistSecrets::new(
+            startup.persist.clone(),
+            os_keychain.clone(),
+        ));
+        let repaint = egui_ctx.clone();
+        let histories = crate::history_store::Histories::new(
+            crate::history_store::dir(&startup.paths.connection_log),
+            keychain.clone(),
+            move || repaint.request_repaint(),
+        );
         let mut app = Self {
             runtime,
             zmodem: Arc::new(std::sync::atomic::AtomicBool::new(settings.settings.zmodem)),
@@ -1081,10 +1106,8 @@ impl App {
             script_runs: Vec::new(),
             focus_trail: (None, None),
             paths: startup.paths,
-            keychain: Arc::new(crate::vault::PersistSecrets::new(
-                startup.persist.clone(),
-                os_keychain.clone(),
-            )),
+            keychain,
+            histories,
             os_keychain,
             proxy_approvals,
             password_approvals,
@@ -2901,9 +2924,6 @@ impl App {
         let mods = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
         let dir = self.paths.scripts();
         for (n, key) in (1u8..).zip(KEYS) {
-            if ctx.input(|i| i.key_pressed(key)) {
-                eprintln!("DBG {key:?} {:?}", ctx.input(|i| i.modifiers));
-            }
             if !ctx.input(|i| i.key_pressed(key) && i.modifiers.matches_exact(mods)) {
                 continue;
             }
@@ -3463,6 +3483,7 @@ impl App {
         let st = &self.settings.settings;
         let mut ticks = MenuTicks {
             copy_on_select: st.copy_on_select,
+            suggest: st.command_suggestions,
             auto_reconnect: st.auto_reconnect,
             tools_rail: st.tools_rail,
             tools_pinned: st.tools_pinned,
@@ -3645,6 +3666,24 @@ impl App {
                     Action::SelectAll,
                 );
                 ui.checkbox(&mut ticks.copy_on_select, "Copy on select");
+                ui.separator();
+                ui.checkbox(&mut ticks.suggest, "Suggest commands as you type")
+                    .on_hover_text(
+                        "Earlier commands on this host show greyed after the cursor: \
+                         Right arrow or End takes one, Ctrl+Right its next word, \
+                         Ctrl+Up and Ctrl+Down show others, Shift+Delete forgets it. \
+                         Commands are kept per host, encrypted, on this computer.",
+                    );
+                ui.menu_button("Clear command history", |ui| {
+                    act(
+                        ui,
+                        "This host's",
+                        None,
+                        has_tab,
+                        Action::ClearHistory(false),
+                    );
+                    act(ui, "Every host's…", None, true, Action::ClearHistory(true));
+                });
             });
             ui.menu_button("Settings", |ui| {
                 ui.checkbox(&mut ticks.tools_rail, "Tools rail");
@@ -4313,6 +4352,7 @@ impl App {
         self.actions.append(&mut pushed);
         let st = &mut self.settings.settings;
         st.copy_on_select = ticks.copy_on_select;
+        st.command_suggestions = ticks.suggest;
         st.auto_reconnect = ticks.auto_reconnect;
         st.tools_rail = ticks.tools_rail;
         st.tools_pinned = ticks.tools_pinned;
@@ -4993,10 +5033,16 @@ impl App {
         let font = self.font_of(index);
         let theme = self.theme_of(index);
         let copy_on_select = self.settings.settings.copy_on_select;
+        let histories = self
+            .settings
+            .settings
+            .command_suggestions
+            .then(|| self.histories.clone());
         let close_label = if split { "Close pane" } else { "Close tab" };
         let Some(tab) = self.tabs.get_mut(index) else {
             return false;
         };
+        tab.view.suggest = histories.map(|h| (h, history_key(&tab.profile)));
         if keyboard {
             tab.activity = false;
             tab.notice = None;
@@ -5755,6 +5801,23 @@ impl App {
                     None => false,
                 }
             }
+            Modal::ConfirmClearHistory => {
+                match dialogs::confirm(
+                    ctx,
+                    "clear-history",
+                    "Clear every host's command history?",
+                    "The commands kept for suggestions are forgotten for every host, \
+                     in every FeroShell window.",
+                    "Clear",
+                ) {
+                    Some(true) => {
+                        self.actions.push(Action::ClearAllHistory);
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
             Modal::ConfirmDetachOthers(tab) => {
                 let tab = *tab;
                 match dialogs::confirm(
@@ -6163,6 +6226,21 @@ impl App {
                             Some(io) => crate::view::TermIo::terminal(&io).scroll_to_bottom(),
                             None => t.session.terminal().scroll_to_bottom(),
                         }
+                    }
+                }
+                Action::ClearHistory(true) => {
+                    self.modal = Some(Modal::ConfirmClearHistory);
+                }
+                Action::ClearHistory(false) => {
+                    if let Some(t) = self.tabs.get_mut(self.active) {
+                        self.histories.clear(&history_key(&t.profile));
+                        t.view.typing.reset();
+                    }
+                }
+                Action::ClearAllHistory => {
+                    self.histories.clear_all();
+                    for t in &mut self.tabs {
+                        t.view.typing.reset();
                     }
                 }
                 Action::ClearScrollback => {
