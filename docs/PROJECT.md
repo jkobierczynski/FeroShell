@@ -524,7 +524,15 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
 - Telnet, clearly marked as unencrypted. M
 - Mosh (SSH login, then UDP, own protocol implementation). L
 
-**Phase 21: extras**
+**Phase 21: tmux, the rest of FeroSSH's menu**
+Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). Session › tmux gets the rest of FeroSSH's:
+- Attach tmux from a plain shell tab (no typing `tmux -CC`), and Switch tmux session… (list, pick, or start a new one). S
+- Detach tmux shown greyed when not attached, as FeroSSH; Detach other clients (asks first). S
+- Use tmux keybindings for tabs and panes: the prefix key (Ctrl+B by default) then `c` `n` `p` `%` `"` `x` `s`/`w` and the like act on FeroShell's tabs and splits, as FeroSSH's `tmux_keys.rs`; a tick turns it off. M
+- One window per pane (own fonts): a tmux pane in its own native window. M
+- Share this session… / Join a shared session… / Stop sharing: another user on the same host watches or joins a tmux session through a shared socket (by account or by session name, permissions set as FeroSSH does), and Stop sharing detaches them. L
+
+**Phase 22: extras**
 - Server status bar (CPU, memory, disk, network) on its own channel. M
 - Coding-agent helpers: start an agent in tmux, an agent dashboard, paste images/files to the host. L
 - Signed update check (opt-in, never downloads). S
@@ -535,9 +543,10 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
 - **RDP and VNC viewers, virtual desktops:** non-goal in §3.
 
 ### 11.5 Open questions for Jurgen
-1. Order of phases 14 to 21: is this the right priority?
+1. Order of phases 14 to 22: is this the right priority?
 
 ### 11.6 Decisions
 - 2026-11-29: the network side goes into a sandboxed worker process on all three platforms (phase 13, right after phase 12).
 - 2026-11-29: themes port FeroSSH's palette values (phase 14).
 - 2026-11-29: FIDO2 keys through a pure-Rust CTAP2 client of our own (phase 16), `webauthn.dll` on Windows.
+- 2026-12-01: the rest of FeroSSH's tmux menu becomes phase 21, after the other transports; the extras move to phase 22.

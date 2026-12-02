@@ -468,7 +468,11 @@ enum Cmd {
     Forward(FwdCmd),
     /// `~.`: end this connection's shell, as the user asked.
     Disconnect,
+    /// `~B`: a break, on a serial console or Telnet.
+    Break,
 }
+
+mod direct;
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -666,6 +670,8 @@ pub struct SessionHandle {
     size: Mutex<(u16, u16)>,
     /// The escape character (`None`: escapes are off).
     escape: Option<u8>,
+    /// A serial console or Telnet, where `~B` sends a break.
+    can_break: bool,
     /// Escape sequences typed into the shell.
     escapes: Mutex<crate::escape::Escapes>,
     // Dropping this cancels the task (connect, prompts or shell).
@@ -727,6 +733,7 @@ impl SessionHandle {
             }
         }
         let escape = config.escape;
+        let can_break = !config.profile.kind.is_ssh();
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let task_term = terminal.clone();
@@ -750,6 +757,7 @@ impl SessionHandle {
             cmd: tx,
             size: Mutex::new((cols, rows)),
             escape,
+            can_break,
             escapes: Mutex::default(),
             _cancel: cancel_tx,
         }
@@ -786,6 +794,7 @@ impl SessionHandle {
             cmd: tx,
             size: Mutex::new((cols, rows)),
             escape: None,
+            can_break: false,
             escapes: Mutex::default(),
             _cancel: cancel_tx,
         }
@@ -1125,6 +1134,10 @@ impl SessionHandle {
                 self.echo(&out);
             }
             Escape::CommandLine => self.echo(&format!("{e}C\r\nssh> ")),
+            Escape::Unsupported('B') if self.can_break => {
+                self.echo(&format!("{e}B\r\n"));
+                let _ = self.cmd.send(Cmd::Break);
+            }
             Escape::Unsupported(c) => {
                 let c = if c.is_control() {
                     format!("^{}", char::from((c as u8) + 0x40))
@@ -1491,6 +1504,13 @@ async fn run(
     rows: u16,
 ) -> Result<String, Failure> {
     cfg.profile.validate().map_err(other)?;
+    match cfg.profile.kind {
+        Kind::Serial => return direct::serial(&cfg.profile, terminal, shared, cmd).await,
+        Kind::Telnet => {
+            return direct::telnet(&cfg.profile, terminal, shared, cmd, cols, rows).await;
+        }
+        _ => {}
+    }
     let jumps = cfg.jumps.clone().map_err(Failure::Other)?;
     let key = cfg
         .share
@@ -1696,6 +1716,8 @@ async fn run(
                     .await
                     .map_err(|e| broken(&session, e))?,
                 Some(Cmd::Forward(c)) => forwarder.command(c),
+                // Only serial consoles and Telnet send breaks.
+                Some(Cmd::Break) => {}
                 Some(Cmd::Disconnect) => {
                     by_user = true;
                     escaped = true;

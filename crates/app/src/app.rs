@@ -1732,7 +1732,9 @@ impl App {
         };
         // An account for files only runs no commands (`internal-sftp`
         // takes any for itself): nothing is sampled.
-        if kind == fero_core::config::Kind::Sftp {
+        // Nor on a serial console or Telnet: no commands run beside the
+        // terminal there.
+        if kind != fero_core::config::Kind::Terminal {
             self.status_feed = None;
             return crate::stats::Shown::Unavailable { host };
         }
@@ -3287,9 +3289,13 @@ impl App {
             .get(self.active)
             .is_some_and(|t| t.font_size.is_some());
         let in_tmux = self.tabs.get(self.active).is_some_and(|t| t.tmux.active);
+        // SSH, not a serial console or Telnet: file transfer and forwards.
+        let ssh_tab = self
+            .active_tab()
+            .is_some_and(|t| t.playback.is_none() && t.profile.kind.is_ssh());
         // A terminal connection, which can run the copy command.
         let runs_commands = self.active_tab().is_some_and(|t| {
-            t.playback.is_none() && t.profile.kind != fero_core::config::Kind::Sftp
+            t.playback.is_none() && t.profile.kind == fero_core::config::Kind::Terminal
         });
         let logging = self
             .active_tab()
@@ -3593,14 +3599,14 @@ impl App {
                     ui,
                     "File transfer",
                     k(Command::ShowFiles),
-                    has_tab,
+                    ssh_tab,
                     Action::ShowFiles,
                 );
                 act(
                     ui,
                     "Port forwards",
                     k(Command::ShowForwards),
-                    has_tab,
+                    ssh_tab,
                     Action::ShowForwards,
                 );
                 act(

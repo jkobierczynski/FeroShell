@@ -251,6 +251,7 @@ pub fn parse_escape_char(text: &str) -> Result<Option<u8>, String> {
 pub fn help(e: &str) -> String {
     let rows = [
         (".", "end the connection"),
+        ("B", "send a break (serial consoles and Telnet)"),
         (
             "C",
             "open a command line (-L, -R, -D to add a forward, -KL, -KR, -KD to cancel one)",
