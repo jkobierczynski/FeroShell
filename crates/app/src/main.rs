@@ -66,6 +66,7 @@ mod ssh_hosts;
 mod stats;
 mod testpattern;
 mod theme;
+mod tmux_keys;
 mod tmux_ui;
 mod toolpane;
 mod ui_colours;

@@ -34,6 +34,7 @@ use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview,
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 
+mod tmux_keys;
 mod tmux_panes;
 use crate::view::TerminalView;
 use crate::view::{MenuItem, TermIo};
@@ -339,6 +340,9 @@ enum Modal {
     ConfirmDetachOthers(u64),
     /// An OSC 8 link whose text does not say where it goes.
     ConfirmLink(crate::render::Link),
+    /// The tmux keybindings (prefix `?`): the help text, one key per line
+    /// with a tab before what it does.
+    TmuxKeys(String),
 }
 
 /// The settings ticked in the menus.
@@ -355,6 +359,7 @@ struct MenuTicks {
     highlight: bool,
     share: bool,
     zmodem: bool,
+    tmux_keys: bool,
     reopen_layout: bool,
     window_colours: crate::ui_colours::WindowColours,
 }
@@ -751,9 +756,15 @@ pub struct App {
     tmux_splits: HashMap<u64, tmux_panes::PendingSplit>,
     /// Where windows that tmux opened for a split go, until shown:
     /// (gateway, window) to (pane beside, direction) or a new tab.
-    tmux_places: HashMap<(u64, WindowId), tmux_panes::PlaceKey>,
+    tmux_places: HashMap<(u64, WindowId), tmux_panes::Place>,
     /// The layout kept in each gateway's tmux session.
     tmux_sync: HashMap<u64, tmux_panes::SyncState>,
+    /// The tmux keybindings' state (prefix pressed, repeating, the tab and
+    /// pane that had the keyboard before).
+    tmux_key_state: tmux_keys::KeyState,
+    /// Tabs (by group) showing one pane zoomed to fill them (tmux prefix
+    /// `z`): until `z` again or another pane takes the keyboard.
+    zoomed: HashMap<u64, u64>,
     /// The session manager tool's state.
     session_mgr: crate::sessions::Manager,
     /// Save layout as workspace: the name typed, and whether that name's
@@ -1055,6 +1066,8 @@ impl App {
             tmux_splits: HashMap::new(),
             tmux_places: HashMap::new(),
             tmux_sync: HashMap::new(),
+            tmux_key_state: tmux_keys::KeyState::default(),
+            zoomed: HashMap::new(),
             session_mgr: crate::sessions::Manager::default(),
             save_workspace: None,
             pending_workspace: None,
@@ -3366,6 +3379,7 @@ impl App {
             highlight: st.highlight,
             share: st.share_connections,
             zmodem: st.zmodem,
+            tmux_keys: st.tmux_keybindings,
             reopen_layout: st.reopen_last_layout,
             window_colours: st.window_colours,
         };
@@ -3995,6 +4009,14 @@ impl App {
                             );
                         }
                         ui.separator();
+                        ui.checkbox(&mut ticks.tmux_keys, "Use tmux keybindings")
+                            .on_hover_text(
+                                "In a pane of a tmux session, your tmux prefix (Ctrl+B unless \
+                                 your tmux config says otherwise) then c, %, \", n, p, an \
+                                 arrow and the other window and pane keys work the tabs and \
+                                 panes. The prefix then ? lists them.",
+                            );
+                        ui.separator();
                         act(
                             ui,
                             "Show control-mode panel",
@@ -4134,6 +4156,7 @@ impl App {
         st.highlight = ticks.highlight;
         st.share_connections = ticks.share;
         st.zmodem = ticks.zmodem;
+        st.tmux_keybindings = ticks.tmux_keys;
         self.zmodem
             .store(ticks.zmodem, std::sync::atomic::Ordering::Relaxed);
         st.reopen_last_layout = ticks.reopen_layout;
@@ -4483,6 +4506,17 @@ impl App {
             .get(&active.group)
             .cloned()
             .unwrap_or_else(|| Layout::single(active_id));
+        // A pane zoomed with tmux's `z` fills the tab while it has the
+        // keyboard.
+        let zoom = self
+            .zoomed
+            .get(&group)
+            .copied()
+            .filter(|z| *z == active_id && layout.contains(*z));
+        if zoom.is_none() {
+            self.zoomed.remove(&group);
+        }
+        let layout = zoom.map_or(layout, Layout::single);
         let split = layout.len() > 1;
         let mut area = ui.available_rect_before_wrap();
         let targets = self.broadcast_targets();
@@ -4497,7 +4531,10 @@ impl App {
             crate::view::set_pointer_claimed(ui.ctx(), self.pane_drag_busy());
         }
         // As dragged this frame.
-        let layout = self.layouts.get(&group).cloned().unwrap_or(layout);
+        let layout = match zoom {
+            Some(_) => layout,
+            None => self.layouts.get(&group).cloned().unwrap_or(layout),
+        };
         let mut clicked = None;
         self.pane_rects = layout.rects(area, gap);
         // What the panes' context menus offer to move them into.
@@ -5361,6 +5398,25 @@ impl App {
                 ui.label("Licensed under the Apache License 2.0.");
                 ui.hyperlink("https://github.com/jkobierczynski/FeroShell");
             }),
+            Modal::TmuxKeys(text) => dialogs::info(ctx, "tmux-keys", |ui| {
+                let mut lines = text.split('\n');
+                ui.heading(lines.next().unwrap_or_default());
+                egui::Grid::new("tmux-keys").striped(true).show(ui, |ui| {
+                    for line in lines.by_ref() {
+                        if line.is_empty() {
+                            break;
+                        }
+                        let (k, what) = line.split_once('\t').unwrap_or((line, ""));
+                        ui.monospace(k);
+                        ui.label(what);
+                        ui.end_row();
+                    }
+                });
+                for line in lines.filter(|l| !l.is_empty()) {
+                    ui.add_space(4.0);
+                    ui.label(line);
+                }
+            }),
             Modal::Shortcuts => dialogs::info(ctx, "shortcuts", |ui| {
                 ui.heading("Keyboard shortcuts");
                 let height = (ctx.content_rect().height() - 160.0).max(200.0);
@@ -5996,7 +6052,7 @@ impl App {
                                 Split::Right => Dir::Right,
                                 Split::Down => Dir::Down,
                             };
-                            self.split_tmux_window(id, d);
+                            self.split_tmux_window(id, Some(d));
                         } else {
                             // The same session again, beside or below, in
                             // the folder the shell is in.
@@ -6560,6 +6616,8 @@ impl eframe::App for App {
                 .active_tab()
                 .is_some_and(|t| t.session.prompt().is_some());
         if !modal_open {
+            // Before the shortcuts: the key after the tmux prefix is tmux's.
+            self.tmux_keys(&ctx);
             self.shortcuts(&ctx);
         }
         // The terminal gets the keyboard unless a text field or dialog has

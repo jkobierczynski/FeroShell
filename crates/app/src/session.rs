@@ -444,6 +444,9 @@ pub struct TmuxView {
     /// Whether the saved layout has been read since attaching (it is read
     /// before the windows are listed).
     pub options_read: bool,
+    /// The session's key settings, as tmux expands
+    /// [`fero_core::tmux::KEYS_FORMAT`] (`C-b None 0 500`), once read.
+    pub keys: Option<String>,
 }
 
 impl TmuxView {
@@ -2478,6 +2481,13 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
                 };
             }
             lock(&shared.panes).clear();
+            // For the tmux keybindings (each session has its own prefix).
+            c.read_keys();
+        }
+        E::Keys(k) => {
+            if let Some(v) = lock(&shared.tmux).as_mut() {
+                v.keys = Some(k);
+            }
         }
         E::WindowAdded(_) | E::WindowRenamed { .. } | E::ActivePane { .. } => publish(c, shared),
         E::WindowClosed(_) => {

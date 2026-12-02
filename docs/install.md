@@ -1159,7 +1159,40 @@ so tmux 3.0 or later is needed on the server.
 The tab you started from shows the connection (`· tmux`); its windows follow
 it in the tab bar. Click a pane to type in it. Split with Alt+Shift+= (right)
 or Alt+Shift+- (down), open windows with the `+` next to them, and find
-the rest under Session › tmux. tmux's own key bindings (Ctrl+B …) work too.
+the rest under Session › tmux.
+
+**tmux keybindings.** In control mode tmux never sees its prefix key, so
+Ctrl+B goes to the program in the pane. If your fingers know tmux's keys,
+tick Session › tmux › Use tmux keybindings (off by default). In a pane of a
+tmux session your prefix (Ctrl+B unless your tmux config sets another;
+FeroShell asks tmux, `prefix2` too) followed by one of these keys then works
+the tabs and panes:
+
+| Key after the prefix | Does |
+|---|---|
+| `c` | New tab (a tmux window) |
+| `%` / `"` | Split right / down |
+| `n` / `p` / `l` | Next / previous / last tab |
+| `0`–`9` | Tab by number (counted from tmux's `base-index`) |
+| `o` / `;` | Next pane / last pane |
+| Arrows | Move to the pane in that direction |
+| Ctrl+arrows or Alt+arrows | Resize the pane |
+| `x` / `&` | Close the pane / the tab (asks first) |
+| `!` | Move the pane to a tab of its own |
+| `z` | Zoom the pane to fill its tab; again, or moving to another pane, brings the others back |
+| `d` / `s` or `w` | Detach / switch tmux session |
+| `[` or PageUp, PageDown | Scroll back / forward a page |
+| `:` / `f` | Command palette / find |
+| `?` | This list |
+| The prefix again | Sends the prefix to the program |
+
+Arrows, Ctrl or Alt+arrows, `[`, PageUp and PageDown repeat as in tmux:
+after the first one, press them again without the prefix within tmux's
+`repeat-time` (half a second unless your tmux config sets another). Any
+other key after the prefix does nothing, as in tmux. In tmux layout (tmux
+older than 3.3, or a session FeroSSH keeps in tmux layout) the pane keys
+act on tmux's own panes; resize, zoom and `!` are not available there.
+They never act in a plain SSH tab, which may run a tmux of its own.
 
 **Detach** (Session › tmux) leaves the tmux session running on the server.
 If the connection drops, Reconnect attaches to the same session again, with
