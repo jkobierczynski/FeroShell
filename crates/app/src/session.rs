@@ -1911,26 +1911,10 @@ async fn run(
             }
         }
     };
-    let (session, lease, shared_conn) = if let Some((session, lease)) = joined {
+    let (mut session, mut lease, mut shared_conn) = if let Some((session, lease)) = joined {
         (session, Some(lease), true)
     } else {
-        let mut via: Option<(Arc<Session>, String)> = None;
-        for (i, hop) in jumps.iter().enumerate() {
-            *lock(&shared.hop) = Some(Hop {
-                name: hop.name.clone(),
-                destination: hop.destination(),
-                index: i + 1,
-                count: jumps.len(),
-            });
-            shared.set_status(Status::Connecting);
-            let s = connect_one(hop, via.take(), cfg, &secrets, shared)
-                .await
-                .map_err(|f| f.on_jump_host(&hop.name))?;
-            via = Some((Arc::new(s), hop.name.clone()));
-        }
-        *lock(&shared.hop) = None;
-        shared.set_status(Status::Connecting);
-        let session = Arc::new(connect_one(&cfg.profile, via, cfg, &secrets, shared).await?);
+        let session = login(cfg, &jumps, &secrets, shared).await?;
         let lease = maker.and_then(|m| m.register(&session));
         (session, lease, false)
     };
@@ -1983,10 +1967,40 @@ async fn run(
         None
     };
     let command = tmux_profile.as_deref().or(start.as_deref());
-    let channel = session
+    let channel = match session
         .open_with_agent(command, &pty, agent, x11.as_deref())
         .await
-        .map_err(other)?;
+    {
+        Ok(c) => c,
+        // A shared connection that is still up refused another session
+        // (sshd's MaxSessions, 10 by default; tinysshd takes one): this
+        // terminal logs in on its own, and the ones that open next share
+        // that login instead (as FeroSSH does).
+        Err(_) if shared_conn && session.end_reason().is_none() => {
+            drop(lease.take());
+            let own = login(cfg, &jumps, &secrets, shared).await?;
+            lease = key.clone().map(|k| crate::connections::replace(k, &own));
+            session = own;
+            shared_conn = false;
+            if agent {
+                let f = session.agent_forwarding(|| {
+                    crate::agent_fwd::Forwarding::new(
+                        format!("{}@{}", cfg.profile.user, cfg.profile.host),
+                        cfg.profile.allow_rsa_sha2,
+                        Arc::new(SystemAgent),
+                    )
+                });
+                let asker: Arc<dyn crate::agent_fwd::Asker> = shared.clone();
+                f.add_asker(&asker);
+            }
+            // No X11 on the new login: its display was set up on the old.
+            session
+                .open_with_agent(command, &pty, agent, None)
+                .await
+                .map_err(other)?
+        }
+        Err(e) => return Err(other(e)),
+    };
     let summary = connected_summary(&session, shared, shared_conn);
     shared.set_status(Status::Connected(summary));
     let mut forwarder = Forwarder::new(
@@ -2879,6 +2893,35 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
         E::Unshared(u) => shared.tell(u.text()),
         _ => {}
     }
+}
+
+/// Log in to the target through the jump hosts: a connection of this
+/// terminal's own.
+async fn login(
+    cfg: &SessionConfig,
+    jumps: &[Profile],
+    secrets: &Arc<dyn Secrets>,
+    shared: &Arc<Shared>,
+) -> Result<Arc<Session>, Failure> {
+    let mut via: Option<(Arc<Session>, String)> = None;
+    for (i, hop) in jumps.iter().enumerate() {
+        *lock(&shared.hop) = Some(Hop {
+            name: hop.name.clone(),
+            destination: hop.destination(),
+            index: i + 1,
+            count: jumps.len(),
+        });
+        shared.set_status(Status::Connecting);
+        let s = connect_one(hop, via.take(), cfg, secrets, shared)
+            .await
+            .map_err(|f| f.on_jump_host(&hop.name))?;
+        via = Some((Arc::new(s), hop.name.clone()));
+    }
+    *lock(&shared.hop) = None;
+    shared.set_status(Status::Connecting);
+    Ok(Arc::new(
+        connect_one(&cfg.profile, via, cfg, secrets, shared).await?,
+    ))
 }
 
 /// Connect to `profile` (directly, or through `via`) and authenticate.

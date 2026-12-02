@@ -6113,6 +6113,17 @@ impl App {
                     if let Some(t) = self.tabs.get(self.active) {
                         if t.playback.is_some() {
                             self.toast("A recording being played cannot be duplicated");
+                        } else if t.session.tmux_link().is_some()
+                            && t.session.tmux_joined().is_none()
+                        {
+                            // A tab in a tmux session: a new tmux window in a
+                            // tab of its own, so it is in the session (and comes
+                            // back on attaching), on the same channel.
+                            let id = t.id;
+                            self.new_tmux_window_tab(id);
+                        } else if t.tmux.active && t.session.tmux_joined().is_none() {
+                            // tmux's own layout: a new window is a new tab there.
+                            t.session.tmux_command(TmuxCmd::NewWindow);
                         } else {
                             let profile = t.profile.clone();
                             let pane = t.tmux_focus().map(|(_, p)| p);

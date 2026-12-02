@@ -163,7 +163,7 @@ command palette and Help › Keyboard shortcuts always show the keys in use.
 |---|---|
 | Ctrl+Shift+N | Connect to… |
 | Ctrl+Shift+R | Reconnect |
-| Ctrl+Shift+T | New tab (the same session again) |
+| Ctrl+Shift+T | New tab (the same session again; in tmux, a new tmux window) |
 | Ctrl+Shift+W | Close pane (the tab with its last pane; in a tmux window the tmux pane) |
 | Ctrl+F4 (macOS ⇧⌘W) | Close tab |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste (also Ctrl+Insert / Shift+Insert) |
@@ -666,10 +666,17 @@ and it opens at once. The status line says *shared connection*.
   ports would be taken).
 - Several terminals on one connection share one worker process (see
   *One process per connection*).
+- A server allows only so many sessions on one connection (OpenSSH's
+  sshd 10 by default, its `MaxSessions`; tinysshd one). When it refuses
+  another, the new terminal logs in on its own instead, and the ones
+  opened after it share that login. Closed tabs, panes and file browsers
+  give their session back, so only the terminals that are open count.
+- In a tab attached to tmux, a new tab (Ctrl+Shift+T) is a new tmux window
+  in its own tab, so it belongs to the tmux session, comes back when you
+  attach again, and takes no session of the connection.
 - Turn it off under Settings › *New tabs and splits on a connected host
-  share its connection* if a server limits channels per connection
-  (OpenSSH's `MaxSessions`, 10 by default) or you want each terminal to
-  be independent. It applies to terminals opened afterwards.
+  share its connection* if you want each terminal to be independent. It
+  applies to terminals opened afterwards.
 - Terminals that start together (a workspace, or several reconnecting
   at once after a drop) log in once: the first makes the connection and
   the others wait for it and join it. If that login fails, the next one
