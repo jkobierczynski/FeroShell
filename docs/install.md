@@ -788,9 +788,16 @@ for a password or passphrase asks again.
 
 A silent drop is noticed through the keepalive: after three unanswered
 keepalives (90 seconds with the default of 30). With the keepalive off, a
-drop is only noticed when something is sent. Turn it off per session with
-*Advanced › Reconnect automatically when the connection drops*. Connecting
-gives up after 30 seconds without an answer from the server.
+drop is only noticed when something is sent. Turn it off for every
+connection with **File › Reconnect automatically** (on by default), or per
+session with *Advanced › Reconnect automatically when the connection
+drops*. Connecting gives up after 30 seconds without an answer from the
+server.
+
+**File › Disconnect** ends the focused terminal's connection (only its own
+channel when other terminals share the connection), and does not reconnect
+by itself; *Reconnect* or *Close tab* follow. While FeroShell is waiting to
+reconnect, it stops the retries instead, as *Stop* does.
 
 ## Hosts from ~/.ssh/config
 

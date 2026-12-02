@@ -554,6 +554,8 @@ enum Cmd {
     Forward(FwdCmd),
     /// `~.`: end this connection's shell, as the user asked.
     Disconnect,
+    /// File › Disconnect: the same, from the menu.
+    HangUp,
     /// `~B`: a break, on a serial console or Telnet.
     Break,
 }
@@ -1465,6 +1467,12 @@ impl SessionHandle {
         (self.shared.wake)();
     }
 
+    /// File › Disconnect: end this terminal's shell (the connection too
+    /// when no other terminal shares it).
+    pub fn disconnect(&self) {
+        let _ = self.cmd.send(Cmd::HangUp);
+    }
+
     fn run_escape(&self, x: crate::escape::Escape) {
         use crate::escape::{Escape, help, shown};
         let e = shown(self.escape.unwrap_or(b'~'));
@@ -1843,6 +1851,20 @@ fn unreachable_text(e: &RemoteError) -> String {
     }
 }
 
+/// How the connection ended, once the worker has said so: a channel can
+/// end (its stream closed with the connection) a moment before the
+/// worker's word on why arrives. Without it a dropped connection looked
+/// like a clean close, and was not reconnected.
+async fn end_soon(session: &Session) -> Option<SessionEnd> {
+    for _ in 0..20 {
+        if let Some(end) = session.end_reason() {
+            return Some(end);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    session.end_reason()
+}
+
 /// A write failed in an open session: a dropped connection if the
 /// session says so.
 fn broken(session: &Session, e: impl std::fmt::Display) -> Failure {
@@ -2038,6 +2060,7 @@ async fn run(
     let mut by_user = false;
     // Ended with the escape `~.`.
     let mut escaped = false;
+    let mut hung_up = false;
     let mut zm = Zmodem::new();
     // The open ZMODEM question: (prompt id, answer).
     let mut zm_prompt: Option<(u64, oneshot::Receiver<Answer>)> = None;
@@ -2119,6 +2142,12 @@ async fn run(
                 Some(Cmd::Disconnect) => {
                     by_user = true;
                     escaped = true;
+                    let _ = writer.close().await;
+                    break;
+                }
+                Some(Cmd::HangUp) => {
+                    by_user = true;
+                    hung_up = true;
                     let _ = writer.close().await;
                     break;
                 }
@@ -2214,7 +2243,7 @@ async fn run(
     // closed it: did the connection drop under it?
     if exit.is_none()
         && !by_user
-        && let Some(end) = session.end_reason()
+        && let Some(end) = end_soon(&session).await
         && end.is_drop()
     {
         if ctl.is_some() {
@@ -2236,6 +2265,7 @@ async fn run(
     }
     Ok(match exit {
         _ if escaped => "closed with the escape sequence".into(),
+        _ if hung_up => "closed with File › Disconnect".into(),
         _ if detached && tmux_profile.is_some() => "tmux detached".into(),
         Some(0) => "the shell exited".into(),
         Some(s) => format!("the shell exited with status {s}"),
@@ -2354,7 +2384,7 @@ async fn files_only(
                     let _ = reply.send(Err(NO_COMMANDS.into()));
                 }
                 Some(Cmd::Forward(c)) => forwarder.command(c),
-                Some(Cmd::Disconnect) | None => {
+                Some(Cmd::Disconnect | Cmd::HangUp) | None => {
                     by_user = true;
                     break;
                 }
@@ -2365,7 +2395,7 @@ async fn files_only(
     }
     drop(forwarder);
     if !by_user
-        && let Some(end) = session.end_reason()
+        && let Some(end) = end_soon(&session).await
         && end.is_drop()
     {
         return Err(Failure::Dropped(end_text(&end)));

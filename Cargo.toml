@@ -14,7 +14,7 @@ repository = "https://github.com/jkobierczynski/FeroShell"
 # Pinned to a fero-core commit: hermes/tmux-share (on hermes/no-wrap, hermes/tmux-keys,
 # hermes/tmux-native, hermes/transports and hermes/tmux-sessions),
 # awaiting review; back to main once merged.
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "5dc4e25dcbda819b3fb7208281707a50e0f141d1" }
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "a5502d68b804a0c5dbb01073d956ff002cef6d74" }
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
 feroshell-fido = { path = "crates/fido" }

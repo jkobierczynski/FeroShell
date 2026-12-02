@@ -67,6 +67,7 @@ pub(super) async fn serial(
                 Some(Cmd::Input(b)) => port.write(b),
                 Some(Cmd::Break) => port.send_break(),
                 Some(Cmd::Disconnect) => return Ok("closed with the escape sequence".into()),
+                Some(Cmd::HangUp) => return Ok("closed with File › Disconnect".into()),
                 None => return Ok("the port was closed".into()),
                 // A serial line has no window size; the rest are SSH's.
                 Some(c) => refuse(c),
@@ -160,6 +161,10 @@ pub(super) async fn telnet(
                         .write_all(&feroshell_telnet::BREAK)
                         .await
                         .map_err(|e| dropped(&addr, e))?;
+                }
+                Some(Cmd::HangUp) => {
+                    let _ = write.shutdown().await;
+                    return Ok("closed with File › Disconnect".into());
                 }
                 Some(Cmd::Disconnect) => {
                     let _ = write.shutdown().await;

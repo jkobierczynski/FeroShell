@@ -368,6 +368,7 @@ enum Modal {
 #[allow(clippy::struct_excessive_bools)]
 struct MenuTicks {
     copy_on_select: bool,
+    auto_reconnect: bool,
     tools_rail: bool,
     tools_pinned: bool,
     tab_strip: bool,
@@ -641,6 +642,10 @@ enum Action {
     CloseTab(u64),
     ForceCloseTab(u64),
     Reconnect(u64),
+    /// File › Disconnect: end the connection, or stop the retries.
+    Disconnect(u64),
+    /// File › Reconnect automatically, on or off.
+    ToggleAutoReconnect,
     /// Skip the wait of an automatic reconnect.
     RetryNow(u64),
     /// Stop reconnecting by itself.
@@ -3224,6 +3229,8 @@ impl App {
             Command::QuickConnect => Action::QuickConnect,
             Command::NewProfile => Action::NewProfile,
             Command::Reconnect => Action::Reconnect(id?),
+            Command::Disconnect => Action::Disconnect(id?),
+            Command::AutoReconnect => Action::ToggleAutoReconnect,
             Command::RenameTerminal => Action::Rename(id?),
             Command::HideTerminal => Action::Hide(id?),
             Command::Sessions => Action::ShowSessions,
@@ -3437,6 +3444,7 @@ impl App {
         let st = &self.settings.settings;
         let mut ticks = MenuTicks {
             copy_on_select: st.copy_on_select,
+            auto_reconnect: st.auto_reconnect,
             tools_rail: st.tools_rail,
             tools_pinned: st.tools_pinned,
             tab_strip: st.tab_bar == crate::settings::TabBar::Always,
@@ -3467,6 +3475,11 @@ impl App {
                     ui.close();
                 }
             };
+        // Connected (or reconnecting): something to disconnect.
+        let can_disconnect = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.retry.is_some() || !t.session.status().is_finished());
         egui::MenuBar::new().ui(ui, |ui| {
             let active = self.tabs.get(self.active).map(|t| t.id);
             let id = active.unwrap_or(0);
@@ -3492,6 +3505,18 @@ impl App {
                     has_tab,
                     Action::Reconnect(id),
                 );
+                act(
+                    ui,
+                    "Disconnect",
+                    k(Command::Disconnect),
+                    can_disconnect,
+                    Action::Disconnect(id),
+                );
+                ui.checkbox(&mut ticks.auto_reconnect, "Reconnect automatically")
+                    .on_hover_text(
+                        "Log in again by itself when a connection drops (for saved \
+                         sessions that allow it).",
+                    );
                 // FeroSSH's: the last eight, numbered, newest first.
                 ui.menu_button("Recent connections", |ui| {
                     if recent.is_empty() {
@@ -4248,6 +4273,7 @@ impl App {
         self.actions.append(&mut pushed);
         let st = &mut self.settings.settings;
         st.copy_on_select = ticks.copy_on_select;
+        st.auto_reconnect = ticks.auto_reconnect;
         st.tools_rail = ticks.tools_rail;
         st.tools_pinned = ticks.tools_pinned;
         st.tab_bar = if ticks.tab_strip {
@@ -5176,11 +5202,13 @@ impl App {
     /// Start, advance or end the automatic reconnects.
     fn retries(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
+        let auto = self.settings.settings.auto_reconnect;
         let mut fire = Vec::new();
         let mut toasts = Vec::new();
         for tab in &mut self.tabs {
             let status = tab.session.status();
             if tab.retry.is_none()
+                && auto
                 && tab.profile.auto_reconnect
                 && matches!(status, Status::Lost(_))
             {
@@ -6074,6 +6102,21 @@ impl App {
                         tab.prompt = PromptState::default();
                         tab.tmux = TmuxTab::default();
                     }
+                }
+                Action::Disconnect(id) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        if t.retry.take().is_some() {
+                            self.toast("Stopped reconnecting");
+                        } else if t.session.status().is_finished() {
+                            self.toast("Not connected");
+                        } else {
+                            t.session.disconnect();
+                        }
+                    }
+                }
+                Action::ToggleAutoReconnect => {
+                    let s = &mut self.settings.settings;
+                    s.auto_reconnect = !s.auto_reconnect;
                 }
                 Action::RetryNow(id) => {
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id)
