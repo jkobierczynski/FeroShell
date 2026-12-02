@@ -49,7 +49,8 @@ struct Ask {
     snippet: Snippet,
     args: Vec<(Arg, String)>,
     id: egui::Id,
-    focus: bool,
+    /// The box to focus next frame.
+    focus: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -123,13 +124,56 @@ impl List<'_> {
         let Some(s) = self.snippets.get(i) else {
             return;
         };
-        let mut label = s.name.clone();
-        if let Some(n) = s.hotkey {
-            label.push_str(&format!("   {}", steps::hotkey_name(n)));
+        let name = s.name.clone();
+        // A row as in FeroSSH: the name, then the script's first line.
+        let row_h = ui.spacing().interact_size.y;
+        let (rect, r) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_h),
+            egui::Sense::click(),
+        );
+        let selected = *self.selected == Some(i);
+        let visuals = ui.style().interact_selectable(&r, selected);
+        if selected || r.hovered() {
+            ui.painter().rect_filled(rect, 2.0, visuals.weak_bg_fill);
         }
-        let r = ui
-            .selectable_label(*self.selected == Some(i), label)
-            .on_hover_text(s.lines.join("\n"));
+        let split = rect.left() + (rect.width() * 0.45).clamp(80.0, 220.0);
+        let pad = ui.spacing().button_padding.x;
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let name_rect = egui::Rect::from_min_max(rect.min, egui::pos2(split - pad, rect.max.y));
+        ui.painter().with_clip_rect(name_rect).text(
+            egui::pos2(rect.left() + pad, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            font,
+            visuals.text_color(),
+        );
+        // The hotkey at the right end; the first line stops before it.
+        let mut right = rect.right();
+        if let Some(n) = s.hotkey {
+            let key = ui.painter().text(
+                egui::pos2(rect.right() - pad, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                steps::hotkey_name(n),
+                egui::TextStyle::Small.resolve(ui.style()),
+                ui.visuals().weak_text_color(),
+            );
+            right = key.left() - pad;
+        }
+        let first = first_line(&s.lines);
+        if !first.is_empty() && right > split {
+            let line_rect = egui::Rect::from_min_max(
+                egui::pos2(split, rect.min.y),
+                egui::pos2(right, rect.max.y),
+            );
+            ui.painter().with_clip_rect(line_rect).text(
+                egui::pos2(split, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                first,
+                egui::TextStyle::Monospace.resolve(ui.style()),
+                ui.visuals().weak_text_color(),
+            );
+        }
+        let r = r.on_hover_text(s.lines.join("\n"));
         if r.clicked() {
             *self.selected = Some(i);
         }
@@ -149,11 +193,24 @@ impl List<'_> {
     }
 }
 
+/// The first line of a script with something on it, trimmed: what the
+/// list shows beside the name.
+fn first_line(lines: &[String]) -> &str {
+    lines
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+}
+
 impl Folder {
     fn count(&self) -> usize {
         self.scripts.len() + self.folders.iter().map(|(_, f)| f.count()).sum::<usize>()
     }
 }
+
+/// How many of the selected script's lines show under the list.
+const PREVIEW_LINES: usize = 6;
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
@@ -353,7 +410,7 @@ impl Page {
             args: args.into_iter().map(|a| (a, String::new())).collect(),
             snippet,
             id: egui::Id::unique(("script-args", std::time::Instant::now())),
-            focus: true,
+            focus: Some(0),
         });
         None
     }
@@ -381,6 +438,9 @@ impl Page {
         self.last_frame = Some(frame);
         if !self.loaded {
             self.reload(dir);
+        }
+        if self.ask.is_some() {
+            return self.ask_ui(ui);
         }
         let mut pick = None;
         ui.horizontal(|ui| {
@@ -437,8 +497,28 @@ impl Page {
         }
         let mut run = None;
         let mut edit = None;
+        let sel = self.selected.filter(|i| shown.contains(i));
+        let preview: Vec<&str> = sel
+            .and_then(|i| self.snippets.get(i))
+            .map(|s| {
+                s.lines
+                    .iter()
+                    .map(String::as_str)
+                    .take(PREVIEW_LINES)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let more = sel
+            .and_then(|i| self.snippets.get(i))
+            .map_or(0, |s| s.lines.len().saturating_sub(PREVIEW_LINES));
+        let mono_h = ui.text_style_height(&egui::TextStyle::Monospace);
+        let preview_h = if sel.is_some() {
+            (preview.len() + usize::from(more > 0)) as f32 * (mono_h + 2.0) + 16.0
+        } else {
+            0.0
+        };
         egui::ScrollArea::vertical()
-            .max_height(ui.available_height() - 40.0)
+            .max_height((ui.available_height() - 40.0 - preview_h).max(60.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 let mut tree = Folder::default();
@@ -469,7 +549,16 @@ impl Page {
                 list.folder(ui, &tree, "");
             });
         ui.separator();
-        let sel = self.selected.filter(|i| shown.contains(i));
+        // The selected script's first lines, as FeroSSH shows them.
+        if sel.is_some() {
+            for line in &preview {
+                ui.add(egui::Label::new(RichText::new(*line).monospace()).truncate());
+            }
+            if more > 0 {
+                ui.label(RichText::new(format!("… {more} more line{}", plural(more))).weak());
+            }
+            ui.add_space(6.0);
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(sel.is_some(), egui::Button::new("Run"))
@@ -525,11 +614,9 @@ impl Page {
         pick
     }
 
-    /// The editor and the arguments prompt, wherever the page is: drawn
-    /// every frame.
-    pub fn windows(&mut self, ctx: &egui::Context, dir: &Path) -> Option<Pick> {
+    /// The editor, wherever the page is: drawn every frame.
+    pub fn windows(&mut self, ctx: &egui::Context, dir: &Path) {
         self.editor(ctx, dir);
-        self.ask_window(ctx)
     }
 
     fn editor(&mut self, ctx: &egui::Context, dir: &Path) {
@@ -648,43 +735,80 @@ impl Page {
         }
     }
 
-    fn ask_window(&mut self, ctx: &egui::Context) -> Option<Pick> {
+    /// The arguments of the script about to run, in the pane in place of
+    /// the list, as FeroSSH's: a box per argument, what will be typed,
+    /// Run and Cancel. Enter goes to the next box and runs from the last;
+    /// Ctrl+Enter or Shift+Enter runs from any; Escape cancels.
+    fn ask_ui(&mut self, ui: &mut egui::Ui) -> Option<Pick> {
         let a = self.ask.as_mut()?;
-        let mut open = true;
         let mut run = false;
         let mut cancel = false;
-        egui::Window::new(format!("Run {}", a.snippet.name))
-            .id(a.id)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                egui::Grid::new(a.id.with("grid"))
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        for (k, (arg, value)) in a.args.iter_mut().enumerate() {
-                            ui.label(format!("${}", arg.number));
-                            let r = ui.add(
-                                egui::TextEdit::singleline(value)
-                                    .hint_text(arg.default.as_str())
-                                    .desired_width(260.0),
-                            );
-                            if k == 0 && a.focus {
-                                r.request_focus();
-                                a.focus = false;
-                            }
-                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                run = true;
-                            }
-                            ui.end_row();
+        ui.heading(format!("Run {}", a.snippet.name));
+        ui.label(
+            RichText::new(
+                "Enter goes to the next box and runs the script from the last; \
+                 Shift+Enter runs it at once. Escape cancels.",
+            )
+            .weak(),
+        );
+        ui.add_space(4.0);
+        let count = a.args.len();
+        let mut next = None;
+        egui::Grid::new(a.id.with("grid"))
+            .num_columns(2)
+            .show(ui, |ui| {
+                for (k, (arg, value)) in a.args.iter_mut().enumerate() {
+                    ui.label(format!("${}", arg.number));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(value)
+                            .id(a.id.with(k))
+                            .hint_text(arg.default.as_str())
+                            .desired_width(ui.available_width().max(120.0)),
+                    );
+                    if a.focus == Some(k) {
+                        r.request_focus();
+                    }
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let quick = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
+                        if quick || k + 1 == count {
+                            run = true;
+                        } else {
+                            next = Some(k + 1);
                         }
-                    });
-                ui.horizontal(|ui| {
-                    run |= ui.button("Run").clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
+                    }
+                    ui.end_row();
+                }
             });
-        if cancel || !open || ui_escape(ctx) {
+        a.focus = next;
+        // What will be typed, with the boxes filled in.
+        ui.add_space(6.0);
+        ui.label(RichText::new("Typed:").weak());
+        let values: Vec<(u8, String)> = a
+            .args
+            .iter()
+            .map(|(arg, v)| (arg.number, v.clone()))
+            .collect();
+        let snippet = &a.snippet;
+        let filled = steps::fill(
+            &snippet.lines,
+            |n| arg_value(snippet, &values, n),
+            |name| format!("${{{name}}}"),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt(a.id.with("typed"))
+            .max_height((ui.available_height() - 50.0).max(60.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for line in &filled {
+                    ui.add(egui::Label::new(format!("› {line}")).truncate());
+                }
+            });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            run |= ui.button("Run").clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+        if cancel || ui_escape(ui.ctx()) {
             self.ask = None;
             return None;
         }
@@ -705,6 +829,16 @@ fn ui_escape(ctx: &egui::Context) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn first_line_skips_blank_lines_and_trims() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::first_line(&l(&["", "  ", "  git fetch $1  ", "x"])),
+            "git fetch $1"
+        );
+        assert_eq!(super::first_line(&l(&[])), "");
+    }
     use super::*;
 
     #[test]
