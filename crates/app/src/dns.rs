@@ -181,13 +181,26 @@ mod tests {
         );
     }
 
+    /// A UDP socket and a TCP listener on the same loopback port. Windows
+    /// keeps some port ranges for itself (binding there fails with
+    /// WSAEACCES), so a port that is free for one may be refused for the
+    /// other: try a few.
+    async fn udp_and_tcp_on_one_port() -> (UdpSocket, tokio::net::TcpListener, SocketAddr) {
+        for _ in 0..50 {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            if let Ok(tcp) = tokio::net::TcpListener::bind(addr).await {
+                return (udp, tcp, addr);
+            }
+        }
+        panic!("no loopback port free for both UDP and TCP");
+    }
+
     /// A server that answers with the query's header flipped to an answer
     /// (TC set on UDP the first time, so the client asks again over TCP).
     #[tokio::test]
     async fn asks_over_udp_then_tcp_when_truncated() {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = udp_and_tcp_on_one_port().await;
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (n, from) = udp.recv_from(&mut buf).await.unwrap();
