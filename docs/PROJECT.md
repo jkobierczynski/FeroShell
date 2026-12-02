@@ -540,8 +540,7 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 **Phase 23: FeroSSH menu items still missing (asked 2026-12-02, after 21e)**
 - **Done (branch `hermes/phase21e-sharing`):** File › Disconnect (ends the connection, or stops the retries) and File › Reconnect automatically (setting `auto_reconnect`, on). Fixed on the way: a dropped connection often showed as "the connection was closed" and was not reconnected, because the channel ended a moment before the worker said why (`end_soon` waits up to a second for it).
 - **Done (branch `hermes/phase21e-sharing`):** Edit › Stop following at a match… (a bar for a regex per terminal or tmux pane; `Highlighter::stop_at`, `Scanner::own_stop`; the matched line held on the middle row with the match selected, which stays selected as the lines move under the still view), Edit › Follow new output (Ctrl+Shift+End), Edit › Clear scrollback (fero-core `Terminal::clear_scrollback`, tmux `clear-history` for a tmux pane). The stop line is now looked for up to two screens from the counted guess (a cleared screen or wrapped lines put it further off than the 8 lines looked at before).
-- Save selection as script. S
-- Right click pastes (option). S
+- **Done (branch `hermes/phase21e-sharing`):** Edit › Save selection as script… (`scripts_ui::Page::new_from`: the selection as lines, at most 50, the name field focused; Enter in the name saves, as in FeroSSH) and Edit › Right-click pastes (setting `right_click_paste`, off; `view::Habits` carries it with copy on select; Shift+right click, a link or a program with the mouse still get the menu or the button).
 - Command history: suggest commands as you type; clear command history for this host; for all hosts. M
 - Font for this pane; font ligatures; custom themes (font and theme). M
 - F11 full screen as an option in a submenu. S

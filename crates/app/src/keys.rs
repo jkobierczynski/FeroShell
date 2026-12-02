@@ -57,6 +57,8 @@ pub enum Command {
     Paste,
     SelectAll,
     StopAtMatch,
+    SaveSelectionScript,
+    RightClickPaste,
     FollowOutput,
     ClearScrollback,
     SelectOutput,
@@ -126,6 +128,8 @@ impl Command {
         Command::CopyLastOutput,
         Command::SelectAll,
         Command::StopAtMatch,
+        Command::SaveSelectionScript,
+        Command::RightClickPaste,
         Command::FollowOutput,
         Command::ClearScrollback,
         // Settings
@@ -216,6 +220,10 @@ impl Command {
             Command::SelectAll => ("select-all", "Select all", "Edit"),
             Command::StopAtMatch => ("stop-at-match", "Stop following at a match…", "Edit"),
             Command::FollowOutput => ("follow-output", "Follow new output", "Edit"),
+            Command::SaveSelectionScript => {
+                ("save-selection-script", "Save selection as script…", "Edit")
+            }
+            Command::RightClickPaste => ("right-click-paste", "Right-click pastes", "Edit"),
             Command::ClearScrollback => ("clear-scrollback", "Clear scrollback", "Edit"),
             Command::ZoomIn => ("zoom-in", "Larger text", "Settings"),
             Command::ZoomOut => ("zoom-out", "Smaller text", "Settings"),

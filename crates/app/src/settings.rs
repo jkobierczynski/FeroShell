@@ -34,6 +34,8 @@ pub struct Settings {
     pub scrollback_lines: usize,
     /// Copy the selection to the clipboard as soon as the mouse is released.
     pub copy_on_select: bool,
+    /// Edit › Right-click pastes, as in PuTTY.
+    pub right_click_paste: bool,
     /// File › Reconnect automatically: log in again by itself when a
     /// connection drops (for profiles that allow it, the default).
     pub auto_reconnect: bool,
@@ -186,6 +188,7 @@ impl Default for Settings {
             font_size: 14.0,
             scrollback_lines: 10_000,
             copy_on_select: false,
+            right_click_paste: false,
             auto_reconnect: true,
             allow_title_change: true,
             desktop_notifications: true,

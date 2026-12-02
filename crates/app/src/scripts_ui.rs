@@ -17,6 +17,32 @@ use eframe::egui::{self, RichText};
 use feroshell_script::steps::{self, Arg, Place};
 use feroshell_script::{Snippet, library, store};
 
+/// The most lines a script made from a selection takes (as a recorded one).
+const MAX_LINES: usize = feroshell_script::record::MAX_LINES;
+
+/// Selected text as script lines: control characters dropped, tabs as
+/// spaces, trailing spaces and empty lines at the ends trimmed.
+fn paste_lines(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|l| {
+            l.chars()
+                .map(|c| if c == '\t' { ' ' } else { c })
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
+    while lines.first().is_some_and(String::is_empty) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
 /// What the page asks the app to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
@@ -40,6 +66,10 @@ struct Edit {
     folders: String,
     hotkey: Option<u8>,
     problem: Option<String>,
+    /// A hint above the buttons (a script made from a selection).
+    note: Option<String>,
+    /// Give the name field the keyboard next frame.
+    focus_name: bool,
     id: egui::Id,
 }
 
@@ -415,6 +445,30 @@ impl Page {
         None
     }
 
+    /// Edit › Save selection as script: the editor of a new script with
+    /// `text` as its lines. False when it has no lines.
+    pub fn new_from(&mut self, text: &str) -> bool {
+        let mut lines = paste_lines(text);
+        if lines.is_empty() {
+            return false;
+        }
+        let cut = lines.len() > MAX_LINES;
+        lines.truncate(MAX_LINES);
+        self.open_editor(Snippet {
+            lines,
+            ..Snippet::default()
+        });
+        if let Some(e) = &mut self.edit {
+            e.focus_name = true;
+            e.note = Some(if cut {
+                format!("Only the first {MAX_LINES} lines were taken. Name the script, then Save.")
+            } else {
+                "Name the script, then Save.".to_owned()
+            });
+        }
+        true
+    }
+
     fn open_editor(&mut self, snippet: Snippet) {
         self.edit = Some(Edit {
             name: snippet.name.clone(),
@@ -424,6 +478,8 @@ impl Page {
             folders: snippet.folders.join(", "),
             hotkey: snippet.hotkey,
             problem: None,
+            note: None,
+            focus_name: false,
             id: egui::Id::unique(("script-editor", std::time::Instant::now())),
             snippet,
         });
@@ -641,7 +697,14 @@ impl Page {
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label("Name");
-                    ui.text_edit_singleline(&mut e.name);
+                    let r = ui.text_edit_singleline(&mut e.name);
+                    if std::mem::take(&mut e.focus_name) {
+                        r.request_focus();
+                    }
+                    // Enter in the name saves, as in FeroSSH.
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        save = true;
+                    }
                     ui.end_row();
                     ui.label("Category");
                     ui.add(egui::TextEdit::singleline(&mut e.category).hint_text("Network/Cisco"));
@@ -690,9 +753,11 @@ impl Page {
             );
             if let Some(p) = &e.problem {
                 ui.colored_label(ui.visuals().error_fg_color, p);
+            } else if let Some(n) = &e.note {
+                ui.weak(n);
             }
             ui.horizontal(|ui| {
-                save = ui.button("Save").clicked();
+                save |= ui.button("Save").clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
@@ -829,6 +894,24 @@ fn ui_escape(ctx: &egui::Context) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_selection_becomes_script_lines() {
+        let text = "\n  \nshow ip int brief \t\n\tterminal length 0\x07\n\n";
+        assert_eq!(
+            paste_lines(text),
+            ["show ip int brief", " terminal length 0"]
+        );
+        let mut page = Page::default();
+        assert!(!page.new_from(" \n\n"));
+        assert!(page.edit.is_none());
+        let many: String = (0..60).map(|i| format!("echo {i}\n")).collect();
+        assert!(page.new_from(&many));
+        let e = page.edit.as_ref().unwrap();
+        assert_eq!(e.text.lines().count(), MAX_LINES);
+        assert!(e.snippet.file.is_none() && e.name.is_empty());
+        assert!(e.note.as_deref().unwrap().contains("first 50"));
+    }
 
     #[test]
     fn first_line_skips_blank_lines_and_trims() {
