@@ -528,8 +528,10 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
 Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). Session › tmux gets the rest of FeroSSH's:
 - Attach tmux from a plain shell tab (no typing `tmux -CC`), and Switch tmux session… (list, pick, or start a new one). S
 - Detach tmux shown greyed when not attached, as FeroSSH; Detach other clients (asks first). S
-- Use tmux keybindings for tabs and panes: the prefix key (Ctrl+B by default) then `c` `n` `p` `%` `"` `x` `s`/`w` and the like act on FeroShell's tabs and splits, as FeroSSH's `tmux_keys.rs`; a tick turns it off. M
-- One window per pane (own fonts): a tmux pane in its own native window. M
+- tmux as native panes, as FeroSSH (**FeroShell layout**): every tmux window holds one pane and is one native FeroShell pane, sized on its own (`refresh-client -C @window:WxH`, tmux 3.3+), with its own theme and font. FeroShell owns the splits and keeps them, with each pane's look, in the session option `@feroshell-layout`, so attaching from another PC brings them back. Borders drag, Alt+arrow moves between panes, panes drag to other places or tabs, and no gap is left between panes, all as for any split. The tab that ran `tmux -CC` is hidden while attached and comes back on detach. Split = new tmux window placed beside; closing a pane kills its window. Older tmux, or a window another client split, falls back to **tmux layout** (tmux's splits as native splits, resizes sent back with `select-layout`). L
+  - 21b: one tmux window = one native pane, the gateway tab hidden, split/close/focus/resize, per-window sizes.
+  - 21c: the layout and each pane's theme and font saved in `@feroshell-layout` and restored on attach; panes moved to other tabs; tmux layout as fallback.
+- Use tmux keybindings for tabs and panes (Session › tmux, a tick): the prefix key read from the server (Ctrl+B by default) then `c` `n` `p` `%` `"` `x` `o` `z` arrows `s`/`w` and the like act on FeroShell's tabs and panes, as FeroSSH's `tmux_keys.rs`. M (21d)
 - Share this session… / Join a shared session… / Stop sharing: another user on the same host watches or joins a tmux session through a shared socket (by account or by session name, permissions set as FeroSSH does), and Stop sharing detaches them. L
 
 **Phase 22: extras**
@@ -550,3 +552,4 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 - 2026-11-29: themes port FeroSSH's palette values (phase 14).
 - 2026-11-29: FIDO2 keys through a pure-Rust CTAP2 client of our own (phase 16), `webauthn.dll` on Windows.
 - 2026-12-01: the rest of FeroSSH's tmux menu becomes phase 21, after the other transports; the extras move to phase 22.
+- 2026-12-02: tmux is rebuilt the FeroSSH way: each tmux window is a native pane with its own theme and font (phases 21b and 21c), the own pane renderer goes; the tmux keybindings follow (21d).
