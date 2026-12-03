@@ -3,31 +3,84 @@
 *Secure connections. Forged in Rust.*
 
 FeroShell is a small, secure, cross-platform SSH client for **Windows, Linux and
-macOS**, written in Rust with a single UI codebase. It is a sibling of
-[FeroSSH](https://github.com/jkobierczynski/FeroSSH) (Windows, Win32,
-AppContainer); both share the [`fero-core`](https://github.com/jkobierczynski/fero-core)
-library.
+macOS**, written in Rust with a single UI codebase
+([egui](docs/ui-decision.md)). It is the cross-platform sibling of
+[FeroSSH](https://github.com/jkobierczynski/FeroSSH) (Windows only) and follows
+its menus, tools and look; both are built on the
+[`fero-core`](https://github.com/jkobierczynski/fero-core) library.
 
-> **Status:** phase 11: session logs (text or raw, sealed with a hash chain) and asciicast recordings with a player, tabs with split panes and broadcast input, saved sessions, host key checks, key, agent,
-> password and keyboard-interactive login, OS keychain for key passphrases,
-> an SFTP browser with resumable transfers and drag-and-drop upload, tmux
-> integration (windows as tabs, panes as splits, reattach after a
-> reconnect), jump hosts (ProxyJump), each hop with its own host key
-> check and login, port forwarding (local, remote and SOCKS), and the
-> hosts from `~/.ssh/config`, with automatic reconnect.
-> UI toolkit: egui ([decision](docs/ui-decision.md)).
+**Latest release: [v0.3.0](https://github.com/jkobierczynski/FeroShell/releases/tag/v0.3.0)**:
+packages for Linux (x86_64), macOS (universal) and Windows (x86_64).
 
-![FeroShell with two tabs and the session manager](docs/screenshots/tabs-sidepane.png)
+![FeroShell: saved connections, tabs, split panes, and the Production theme on a production host](docs/screenshots/main-window.png)
 
-## Goals
+## Features
 
-- Single binary per platform, no runtime to install.
-- Minimalist UI: a menu bar, everything else optional and hidden by default.
-- Tabbed terminals, tmux control-mode integration, SFTP browser.
-- Correct VT/xterm emulation, truecolour, Unicode.
-- Modern cryptography only, strict host key verification, no telemetry.
+**Terminal**
+- Tabs and split panes, broadcast input, hidden panes, and workspaces that
+  reopen a whole layout.
+- xterm emulation with true colour and Unicode.
+- OSC 8 links, shell integration (prompt marks), find, and word wrap per
+  pane.
+- Keyword highlighting for errors, warnings and IP addresses.
+- 44 colour themes and eighteen fonts, both chosen per pane.
+- Your own themes as `.theme` files, which you can edit in the theme
+  manager.
+- Theme rules by tag or host pattern: production machines can get a red
+  theme of their own.
+- Session logs, as text or raw and sealed with a hash chain, and asciicast
+  recordings with a player.
 
-See [`docs/PROJECT.md`](docs/PROJECT.md) for the full project brief.
+**Connections**
+- SSH login with a key, the agent, a password or keyboard-interactive.
+- FIDO2 security keys, through FeroShell's own pure-Rust CTAP2 client.
+- Strict host key checks, including `@cert-authority`, `@revoked` and host
+  certificates.
+- Hosts from `~/.ssh/config`.
+- Jump hosts (ProxyJump), each hop checked and logged in on its own.
+- SOCKS 5 and HTTP proxies, and automatic reconnect.
+- Port forwarding (local, remote and SOCKS), agent forwarding and X11
+  forwarding.
+- Serial consoles and Telnet.
+- `ssh://` and `sftp://` links in the browser open in FeroShell (optional,
+  on Linux and Windows).
+
+**Tools**, on the rail at the left as in FeroSSH:
+- The connection manager and the session manager.
+- File transfer over SFTP, with resumable transfers, drag and drop, and
+  SHA-256 checks. ZMODEM (`rz`, `sz`) works too.
+- Port forwards, known hosts, the connection log, and logs and
+  recordings.
+- Scripts, with login scripts and hotkeys.
+- The theme manager and the command palette.
+
+**tmux, natively.** In control mode (`tmux -CC`), every tmux window is a
+native FeroShell pane with its own theme and font. FeroShell reattaches after
+a reconnect, can share a tmux session, and understands tmux's own
+keybindings if you want them.
+
+**Security**
+- The network side runs in a separate, sandboxed worker process, one per
+  connection:
+  - seccomp and Landlock on Linux
+  - `sandbox_init` on macOS
+  - an AppContainer on Windows
+- Modern cryptography only.
+- No telemetry.
+- An optional master password encrypts the saved connections and settings.
+
+## Screenshots
+
+| | |
+|---|---|
+| ![Theme manager: themes by kind, the rules that use them, a preview](docs/screenshots/theme-manager.png) | ![File transfer over SFTP](docs/screenshots/file-transfer.png) |
+| *Tools › Theme manager* | *Tools › File transfer* |
+
+![Edit colours: twenty colours, each with a picker and #RRGGBB](docs/screenshots/edit-colours.png)
+*Theme manager › Edit colours…*
+
+![tmux windows as native panes, each with its own theme](docs/screenshots/tmux-panes.png)
+*tmux in control mode: three tmux windows as native panes, in Nord, Tokyo Night and Gruvbox Dark*
 
 ## Supported platforms
 
@@ -39,28 +92,47 @@ See [`docs/PROJECT.md`](docs/PROJECT.md) for the full project brief.
 
 ## Installing and using
 
-See [docs/install.md](docs/install.md): downloads, first start, where files
-are stored, keyboard shortcuts.
-
-## Layout
-
-```
-crates/app        the FeroShell application (egui UI, sessions, settings)
-crates/platform   per-OS implementations of fero-core traits (TCP, files,
-                  SSH agent, OS keychain)
-packaging/        desktop entry, installer script, macOS Info.plist
-assets/           icon (SVG source plus generated PNG/RGBA)
-docs/             project documentation
-```
+Download a package from [Releases](https://github.com/jkobierczynski/FeroShell/releases).
+The install guide, [docs/install.md](docs/install.md), covers:
+- installing
+- the first start
+- where files are stored
+- keyboard shortcuts
+- the features above in detail
 
 ## Building
 
 ```sh
-cargo build --release          # target/release/feroshell
+cargo build --release          # target/release/feroshell and feroshell-worker
 ```
 
-Linux needs no GUI development packages to build; at run time it uses the
-system's X11 or Wayland and OpenGL libraries.
+Building on Linux needs no GUI development packages. At run time FeroShell
+uses the system's X11 or Wayland and OpenGL libraries.
+
+## Layout
+
+```
+crates/app          the FeroShell application (egui UI, sessions, settings)
+crates/worker       the SSH worker process, one per connection
+crates/ipc          messages and streams between the window and its workers
+crates/platform     per-OS implementations of fero-core traits (TCP, files,
+                    SSH agent, OS keychain)
+crates/appcontainer the Windows AppContainer for the worker
+crates/seatbelt     the macOS sandbox call (the only unsafe code)
+crates/fido         FIDO2 security keys (CTAPHID, CTAP2, OpenSSH sk- keys)
+crates/sealed       the encrypted vault (Argon2id, ChaCha20-Poly1305)
+crates/script       scripts and login scripts (from FeroSSH)
+crates/serial       serial ports
+crates/telnet       the Telnet protocol
+crates/zmodem       ZMODEM (rz/sz)
+crates/dragout      files dragged out of the window
+fuzz/               cargo-fuzz targets
+packaging/          desktop entry, installer script, macOS Info.plist
+assets/             icon (SVG source plus generated PNG/RGBA)
+docs/               install guide and project documentation
+```
+
+[`docs/PROJECT.md`](docs/PROJECT.md) has the project brief and the roadmap.
 
 ## Licence
 
