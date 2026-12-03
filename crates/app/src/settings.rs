@@ -41,6 +41,10 @@ pub struct Settings {
     pub command_suggestions: bool,
     /// Edit › Right-click pastes, as in PuTTY.
     pub right_click_paste: bool,
+    /// Settings › Font ligatures: join programming ligatures (`->`, `!=`,
+    /// `===`) in fonts that have them, in every terminal pane. Off, each
+    /// character is drawn on its own, as FeroSSH does by default.
+    pub font_ligatures: bool,
     /// Settings › F11 switches full screen. Off, the key goes to the
     /// terminal (for programs that use it); Full screen stays in the menu
     /// and the command palette.
@@ -202,6 +206,7 @@ impl Default for Settings {
             copy_on_select: false,
             command_suggestions: false,
             right_click_paste: false,
+            font_ligatures: false,
             full_screen_key: true,
             auto_reconnect: true,
             allow_title_change: true,

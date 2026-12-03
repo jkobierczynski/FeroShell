@@ -83,6 +83,9 @@ pub struct Run {
     pub cols: usize,
     /// Text (one char per cell, plus combining characters).
     pub text: String,
+    /// Where each cell's text starts in `text` (bytes), so that cells can
+    /// be shaped one by one (no ligatures between them).
+    pub starts: Vec<usize>,
     /// Style.
     pub style: Style,
     /// A single wide (two-cell) character.
@@ -369,12 +372,14 @@ pub fn snapshot(
                 if !wide && !last.wide && last.style == style && last.col + last.cols == vcol =>
             {
                 last.cols += 1;
+                last.starts.push(last.text.len());
                 last.text.push_str(&text);
             }
             _ => line.push(Run {
                 col: vcol,
                 cols: width,
                 text,
+                starts: vec![0],
                 style,
                 wide,
             }),
