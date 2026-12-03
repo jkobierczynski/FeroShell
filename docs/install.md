@@ -1426,6 +1426,33 @@ reconnect or from another computer. It needs an SSH tab with tmux on the
 server, not a serial console, Telnet or a file-transfer-only connection,
 and not someone else's shared tmux session.
 
+### Seeing what an agent changed
+
+**Session › Coding agents › Show what changed here (side-by-side git
+diff)** opens a tab with the changes in the git repository the pane (or
+the agent in it) works in, compared with the last commit:
+
+- A heading with the repository, its branch (an agent's worktree has its
+  own) and the commit compared with, then the changed files with their
+  added and removed lines.
+- Then each file, the old version on the left and the new one on the
+  right, line numbers on both sides, removed lines tinted red and added
+  lines green. New files git does not track yet show as added (up to
+  500, none over 1 MiB); files git ignores do not show.
+- In the tab, `r` asks git again, `n` and `p` go to the next and previous
+  file, and the arrow keys, PgUp/PgDn (or Space and `b`) and Home/End
+  scroll. Nothing typed there goes to the server.
+
+For a tmux pane FeroShell asks tmux which folder it is in; for any other
+pane it uses the folder the shell reports (see Shell integration). git
+runs on the server over the pane's own connection, with `sh`, so the
+server needs both. The folder goes to the script on its input, never in
+the command, and everything git prints is shown as text, so a file cannot
+send the terminal escape sequences. The tab takes the host's colours (a
+Production host stays red). Very large changes show in part (8 MiB of
+diff, 200,000 lines), and the tab says so. When the pane's connection
+closes, reconnect it and press `r`.
+
 ### An agent in a git worktree of its own
 
 Two agents in one folder edit the same files. **Session › Coding agents ›

@@ -1534,6 +1534,7 @@ dependencies = [
  "sha2",
  "tokio",
  "toml",
+ "unicode-width",
  "zeroize",
 ]
 

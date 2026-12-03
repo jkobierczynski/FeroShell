@@ -34,6 +34,7 @@ use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview,
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 
+mod diff_tab;
 mod stop_bar;
 mod tmux_keys;
 mod tmux_panes;
@@ -168,6 +169,8 @@ struct Tab {
     font: Option<String>,
     /// A recording played back (no connection) from this file.
     playback: Option<std::path::PathBuf>,
+    /// A diff tab (Show what changed here): no connection of its own.
+    diff: Option<Box<diff_tab::DiffTab>>,
     /// The find bar, while open.
     find: Option<FindBar>,
     /// A name the user gave it (Rename terminal); over what the server
@@ -254,7 +257,7 @@ fn connlog_events(
 ) -> Vec<crate::connlog::Entry> {
     use crate::connlog::{Kind, duration, now, reason};
     let mut out = Vec::new();
-    if tab.playback.is_some() {
+    if tab.local() {
         return out;
     }
     if tab.connlog.generation != tab.generation {
@@ -329,6 +332,12 @@ struct PasteJob {
 }
 
 impl Tab {
+    /// A tab with no host of its own: a recording played back or a diff
+    /// tab.
+    fn local(&self) -> bool {
+        self.playback.is_some() || self.diff.is_some()
+    }
+
     fn title(&self) -> String {
         let t = self.name.clone().unwrap_or_else(|| {
             self.session
@@ -669,6 +678,8 @@ enum Action {
     ListWorktrees(u64, String),
     /// Remove this agent's worktree (confirmed).
     RemoveWorktree(u64, crate::worktree::Worktree, WindowId),
+    /// Show what changed here (side-by-side git diff).
+    ShowChanges(u64),
     /// Session › tmux › Switch tmux session: list them and pick.
     TmuxSessions(u64),
     /// Session › tmux › Share this session.
@@ -1380,8 +1391,8 @@ impl App {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        if self.tabs[i].playback.is_some() {
-            self.toast("A recording being played is not logged");
+        if self.tabs[i].local() {
+            self.toast("A recording being played or a diff tab is not logged");
             return;
         }
         if let Some(path) = self.tabs[i].session.set_file(which, None) {
@@ -1488,6 +1499,7 @@ impl App {
             theme: None,
             font: None,
             playback: Some(path.unwrap_or_default()),
+            diff: None,
             find: None,
             name: None,
             connlog: TabLog::default(),
@@ -2229,6 +2241,7 @@ impl App {
             theme: None,
             font: None,
             playback: None,
+            diff: None,
             find: None,
             name: None,
             connlog: TabLog::default(),
@@ -2359,7 +2372,7 @@ impl App {
     /// when the focus moves to it, closed when it moves away.
     fn status_shown(&mut self, ctx: &egui::Context) -> crate::stats::Shown {
         let want = self.tabs.get(self.active).and_then(|t| {
-            (t.playback.is_none() && matches!(t.session.status(), Status::Connected(_)))
+            (!t.local() && matches!(t.session.status(), Status::Connected(_)))
                 .then(|| ((t.id, t.generation), t.profile.host.clone(), t.profile.kind))
         });
         let Some((key, host, kind)) = want else {
@@ -2460,7 +2473,7 @@ impl App {
             match s {
                 Shape::Pane(id) => {
                     let t = app.tabs.iter().find(|t| t.id == *id)?;
-                    if t.playback.is_some() {
+                    if t.local() {
                         return None;
                     }
                     let mut p = PaneSpec::new(Open::Connection(app.connection_name(t)));
@@ -2505,11 +2518,7 @@ impl App {
             let ids: Vec<u64> = layout
                 .ids()
                 .into_iter()
-                .filter(|id| {
-                    self.tabs
-                        .iter()
-                        .any(|t| t.id == *id && t.playback.is_none())
-                })
+                .filter(|id| self.tabs.iter().any(|t| t.id == *id && !t.local()))
                 .collect();
             let focus = ids.iter().position(|id| *id == layout.focused).unwrap_or(0);
             if Some(g) == active_group {
@@ -2986,7 +2995,9 @@ impl App {
         let active = self.tabs.get(self.active).map(|t| t.id);
         let now = Instant::now();
         let row = |t: &Tab, place: Place| {
-            let (state, health) = if t.playback.is_some() {
+            let (state, health) = if t.diff.is_some() {
+                ("Changes".to_owned(), Health::Off)
+            } else if t.local() {
                 ("Recording".to_owned(), Health::Off)
             } else if t.retry.is_some() {
                 ("Reconnecting".to_owned(), Health::Busy)
@@ -3026,14 +3037,16 @@ impl App {
                 id: t.id,
                 title: t.title(),
                 named: t.name.is_some(),
-                kind: if t.playback.is_some() {
+                kind: if t.diff.is_some() {
+                    "changes"
+                } else if t.local() {
                     "recording"
                 } else if t.session.tmux().is_some() {
                     "tmux"
                 } else {
                     "SSH"
                 },
-                destination: if t.playback.is_some() {
+                destination: if t.local() {
                     "played back".to_owned()
                 } else {
                     t.profile.destination()
@@ -3402,7 +3415,7 @@ impl App {
     /// there.
     fn script_place(&self) -> Option<feroshell_script::steps::Place> {
         let t = self.tabs.get(self.active)?;
-        if t.playback.is_some() {
+        if t.local() {
             return None;
         }
         self.script_vars(t, false).place(&t.profile.group)
@@ -3432,7 +3445,7 @@ impl App {
 
     /// Why terminal `t` cannot take a script, if it cannot.
     fn script_refusal(t: &Tab) -> Option<&'static str> {
-        if t.playback.is_some() {
+        if t.local() {
             Some("a recording being played back takes no input")
         } else if !matches!(t.session.status(), Status::Connected(_)) {
             Some("it is not connected")
@@ -4002,11 +4015,11 @@ impl App {
         // SSH, not a serial console or Telnet: file transfer and forwards.
         let ssh_tab = self
             .active_tab()
-            .is_some_and(|t| t.playback.is_none() && t.profile.kind.is_ssh());
+            .is_some_and(|t| !t.local() && t.profile.kind.is_ssh());
         // A terminal connection, which can run the copy command.
-        let runs_commands = self.active_tab().is_some_and(|t| {
-            t.playback.is_none() && t.profile.kind == fero_core::config::Kind::Terminal
-        });
+        let runs_commands = self
+            .active_tab()
+            .is_some_and(|t| !t.local() && t.profile.kind == fero_core::config::Kind::Terminal);
         let logging = self
             .active_tab()
             .is_some_and(|t| t.session.log_path().is_some());
@@ -4796,7 +4809,7 @@ impl App {
                     .tabs
                     .get(self.active)
                     .filter(|t| {
-                        t.playback.is_none() && t.profile.kind == fero_core::config::Kind::Terminal
+                        !t.local() && t.profile.kind == fero_core::config::Kind::Terminal
                     })
                     .map(|t| {
                         (
@@ -4845,6 +4858,13 @@ impl App {
                             None,
                             true,
                             Action::AgentDashboard,
+                        );
+                        act(
+                            ui,
+                            "Show what changed here (side-by-side git diff)",
+                            None,
+                            ssh_tab,
+                            Action::ShowChanges(tid),
                         );
                         ui.separator();
                         if ui
@@ -5059,7 +5079,7 @@ impl App {
             if let Some(t) = self.tabs.get(self.active) {
                 let (text, color) = match t.session.status() {
                     Status::Connected(algs) => {
-                        if t.playback.is_some() {
+                        if t.local() {
                             (algs, None)
                         } else {
                             (format!("{} · {algs}", t.profile.destination()), None)
@@ -7354,8 +7374,10 @@ impl App {
                 }
                 Action::DuplicateTab => {
                     if let Some(t) = self.tabs.get(self.active) {
-                        if t.playback.is_some() {
-                            self.toast("A recording being played cannot be duplicated");
+                        if t.local() {
+                            self.toast(
+                                "A recording being played or a diff tab cannot be duplicated",
+                            );
                         } else if t.session.tmux_link().is_some()
                             && t.session.tmux_joined().is_none()
                         {
@@ -7435,6 +7457,7 @@ impl App {
                 Action::StartAgentWorktree(id, command) => self.worktree_add(id, &command),
                 Action::ListWorktrees(id, command) => self.worktree_list(id, &command),
                 Action::RemoveWorktree(id, w, window) => self.worktree_remove(id, w, window),
+                Action::ShowChanges(id) => self.show_changes(ctx, id),
                 Action::AttachTmux(id) => {
                     if let Some(i) = self.tab_index(id) {
                         let t = &self.tabs[i];
@@ -7459,8 +7482,8 @@ impl App {
                 }
                 Action::Split(dir) => {
                     if let Some(t) = self.tabs.get(self.active) {
-                        if t.playback.is_some() {
-                            self.toast("A recording being played cannot be split");
+                        if t.local() {
+                            self.toast("A recording being played or a diff tab cannot be split");
                         } else if t.session.tmux_link().is_some() {
                             // A tmux window shown as a pane: tmux opens a
                             // window, which goes beside it.
@@ -7525,7 +7548,7 @@ impl App {
                 Action::SaveAllOutput => {
                     let (mut saved, mut failed) = (0, Vec::new());
                     for i in 0..self.tabs.len() {
-                        if self.tabs[i].playback.is_some() {
+                        if self.tabs[i].local() {
                             continue;
                         }
                         match self.save_output(i) {
@@ -8028,7 +8051,7 @@ impl App {
         let Some(t) = self.any_tab(id) else {
             return;
         };
-        if t.playback.is_some() || !t.profile.kind.is_ssh() {
+        if t.local() || !t.profile.kind.is_ssh() {
             self.toast("Only panes logged in over SSH can take files: nothing was uploaded.");
             return;
         }
@@ -8113,6 +8136,7 @@ impl App {
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
         self.paste_jobs_done(ctx);
+        self.diff_tabs_tick(ctx);
         self.worktree_jobs_done(ctx);
         // ~/.ssh/config edited elsewhere: list the hosts again.
         self.ssh_config.refresh();
