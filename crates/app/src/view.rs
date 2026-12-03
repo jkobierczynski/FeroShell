@@ -121,6 +121,10 @@ pub struct Habits {
     /// Settings › Font ligatures: cells are shaped together, so a font's
     /// ligatures join them.
     pub ligatures: bool,
+    /// Session › Coding agents › Shift+Enter types a new line.
+    pub shift_enter: crate::input::ShiftEnter,
+    /// Session › Coding agents › Kitty keyboard protocol.
+    pub kitty_keyboard: bool,
 }
 
 /// The files copied in a file manager, if the clipboard holds any.
@@ -165,6 +169,8 @@ pub struct TerminalView {
     last_cell: Option<(usize, usize)>,
     /// [`Habits::paste_files`], as of the last draw.
     paste_files: bool,
+    /// [`Habits::shift_enter`], as of the last draw.
+    shift_enter: crate::input::ShiftEnter,
     /// Files a paste asked for found on the clipboard, for [`ViewOutput`].
     pending_files: Vec<std::path::PathBuf>,
     /// Ctrl+Shift+V was pressed; the next `Event::Paste` is a real paste.
@@ -419,6 +425,7 @@ impl TerminalView {
         let ctx = ui.ctx().clone();
         let mut out = ViewOutput::default();
         self.paste_files = habits.paste_files;
+        self.shift_enter = habits.shift_enter;
         out.paste_files = std::mem::take(&mut self.pending_files);
         let response = ui.allocate_rect(area, Sense::click_and_drag());
         // The terminal is a focusable widget that keeps Tab, the arrows and
@@ -966,7 +973,7 @@ impl TerminalView {
                             ctrl: modifiers.ctrl,
                             alt: modifiers.alt,
                         };
-                        if let Some(b) = encode_key(k, m, mode) {
+                        if let Some(b) = encode_key(k, m, mode, self.shift_enter) {
                             // Keep the order: text so far, then the key.
                             if !bytes.is_empty() {
                                 session.send(std::mem::take(&mut bytes));
@@ -1200,7 +1207,9 @@ impl TerminalView {
                 // Alternate scroll: the wheel moves through less/vim/htop.
                 let k = if n > 0 { Key::Up } else { Key::Down };
                 for _ in 0..n.unsigned_abs() * 3 {
-                    bytes.extend(encode_key(k, Mods::default(), mode).unwrap_or_default());
+                    bytes.extend(
+                        encode_key(k, Mods::default(), mode, self.shift_enter).unwrap_or_default(),
+                    );
                 }
             } else {
                 session.terminal().scroll(n * 3);

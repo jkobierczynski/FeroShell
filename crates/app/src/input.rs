@@ -52,11 +52,81 @@ pub enum Key {
     Char(char),
 }
 
-/// Bytes for a non-text key, or `None` if it should be ignored.
+/// What Shift+Enter sends while the program has not turned on the kitty
+/// keyboard protocol (with it, Shift+Enter is always `ESC [13;2u`).
+/// FeroSSH's `ShiftEnter` setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShiftEnter {
+    /// The same as Enter, as xterm does.
+    #[default]
+    Enter,
+    /// `ESC CR`, as Alt+Enter: coding agents (Claude Code, Codex and
+    /// others) read it as a new line in their input box, and it passes
+    /// through tmux.
+    EscEnter,
+    /// `ESC [13;2u`, the kitty keyboard protocol's Shift+Enter.
+    CsiU,
+}
+
+/// `CSI code u`, or `CSI code ; m u` with modifiers `m` (the kitty
+/// keyboard protocol's form).
+fn csi_u(code: u32, m: u8) -> Vec<u8> {
+    if m > 1 {
+        format!("\x1b[{code};{m}u").into_bytes()
+    } else {
+        format!("\x1b[{code}u").into_bytes()
+    }
+}
+
+/// Bytes for a non-text key, or `None` if it should be ignored. Shift+Enter
+/// sends what [`ShiftEnter`] says unless the program turned on the kitty
+/// keyboard protocol.
 #[must_use]
-pub fn encode_key(key: Key, mods: Mods, mode: TermMode) -> Option<Vec<u8>> {
-    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+pub fn encode_key(
+    key: Key,
+    mods: Mods,
+    mode: TermMode,
+    shift_enter: ShiftEnter,
+) -> Option<Vec<u8>> {
     let m = mods.param();
+    if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+        // The kitty keyboard protocol, level 1 (what fero-core reports as
+        // on): Escape always; Enter, Tab and Backspace with a modifier,
+        // and Ctrl or Alt with a character, as CSI u; the other keys as
+        // xterm sends them.
+        match key {
+            Key::Escape => return Some(csi_u(27, m)),
+            Key::Enter if m > 1 => return Some(csi_u(13, m)),
+            Key::Tab if m > 1 => return Some(csi_u(9, m)),
+            Key::Backspace if m > 1 => return Some(csi_u(127, m)),
+            Key::Char(c) if mods.ctrl || mods.alt => {
+                return Some(csi_u(u32::from(c.to_ascii_lowercase()), m));
+            }
+            // F3 as CSI 13 ~: CSI 1 ; m R reads as a cursor position report.
+            Key::F(3) => {
+                return Some(if m == 1 {
+                    b"\x1b[13~".to_vec()
+                } else {
+                    format!("\x1b[13;{m}~").into_bytes()
+                });
+            }
+            _ => {}
+        }
+    } else if key == Key::Enter
+        && mods
+            == (Mods {
+                shift: true,
+                ..Mods::default()
+            })
+    {
+        match shift_enter {
+            ShiftEnter::Enter => {}
+            ShiftEnter::EscEnter => return Some(b"\x1b\r".to_vec()),
+            ShiftEnter::CsiU => return Some(csi_u(13, m)),
+        }
+    }
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let csi = |final_byte: char| -> Vec<u8> {
         if m == 1 {
             if app_cursor {
@@ -338,15 +408,15 @@ mod tests {
     #[test]
     fn arrows_follow_cursor_key_mode() {
         assert_eq!(
-            encode_key(Key::Up, NONE, TermMode::empty()).unwrap(),
+            encode_key(Key::Up, NONE, TermMode::empty(), ShiftEnter::Enter).unwrap(),
             b"\x1b[A"
         );
         assert_eq!(
-            encode_key(Key::Up, NONE, TermMode::APP_CURSOR).unwrap(),
+            encode_key(Key::Up, NONE, TermMode::APP_CURSOR, ShiftEnter::Enter).unwrap(),
             b"\x1bOA"
         );
         assert_eq!(
-            encode_key(Key::Left, CTRL, TermMode::empty()).unwrap(),
+            encode_key(Key::Left, CTRL, TermMode::empty(), ShiftEnter::Enter).unwrap(),
             b"\x1b[1;5D"
         );
     }
@@ -354,15 +424,15 @@ mod tests {
     #[test]
     fn ctrl_letters() {
         assert_eq!(
-            encode_key(Key::Char('c'), CTRL, TermMode::empty()).unwrap(),
+            encode_key(Key::Char('c'), CTRL, TermMode::empty(), ShiftEnter::Enter).unwrap(),
             [3]
         );
         assert_eq!(
-            encode_key(Key::Char('B'), CTRL, TermMode::empty()).unwrap(),
+            encode_key(Key::Char('B'), CTRL, TermMode::empty(), ShiftEnter::Enter).unwrap(),
             [2]
         );
         assert_eq!(
-            encode_key(Key::Char('['), CTRL, TermMode::empty()).unwrap(),
+            encode_key(Key::Char('['), CTRL, TermMode::empty(), ShiftEnter::Enter).unwrap(),
             [0x1b]
         );
     }
@@ -370,11 +440,11 @@ mod tests {
     #[test]
     fn function_keys() {
         assert_eq!(
-            encode_key(Key::F(1), NONE, TermMode::empty()).unwrap(),
+            encode_key(Key::F(1), NONE, TermMode::empty(), ShiftEnter::Enter).unwrap(),
             b"\x1bOP"
         );
         assert_eq!(
-            encode_key(Key::F(10), NONE, TermMode::empty()).unwrap(),
+            encode_key(Key::F(10), NONE, TermMode::empty(), ShiftEnter::Enter).unwrap(),
             b"\x1b[21~"
         );
     }
@@ -433,6 +503,60 @@ mod tests {
         assert_eq!(
             encode_mouse(MouseButton::Left, MouseAction::Press, 300, 0, m, click),
             None
+        );
+    }
+
+    #[test]
+    fn shift_enter_choices() {
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let m = TermMode::empty();
+        assert_eq!(
+            encode_key(Key::Enter, shift, m, ShiftEnter::Enter).unwrap(),
+            b"\r"
+        );
+        assert_eq!(
+            encode_key(Key::Enter, shift, m, ShiftEnter::EscEnter).unwrap(),
+            b"\x1b\r"
+        );
+        assert_eq!(
+            encode_key(Key::Enter, shift, m, ShiftEnter::CsiU).unwrap(),
+            b"\x1b[13;2u"
+        );
+        // Plain Enter is never changed.
+        let plain = Mods::default();
+        assert_eq!(
+            encode_key(Key::Enter, plain, m, ShiftEnter::EscEnter).unwrap(),
+            b"\r"
+        );
+    }
+
+    #[test]
+    fn kitty_level_one_keys() {
+        let k = TermMode::DISAMBIGUATE_ESC_CODES;
+        let none = Mods::default();
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let e = |key, mods| encode_key(key, mods, k, ShiftEnter::Enter).unwrap();
+        assert_eq!(e(Key::Escape, none), b"\x1b[27u");
+        assert_eq!(e(Key::Enter, none), b"\r");
+        assert_eq!(e(Key::Enter, shift), b"\x1b[13;2u");
+        assert_eq!(e(Key::Tab, shift), b"\x1b[9;2u");
+        assert_eq!(e(Key::Char('i'), ctrl), b"\x1b[105;5u");
+        assert_eq!(e(Key::Up, none), b"\x1b[A");
+        assert_eq!(e(Key::F(3), none), b"\x1b[13~");
+        // The setting does not apply while the protocol is on.
+        assert_eq!(
+            encode_key(Key::Enter, shift, k, ShiftEnter::EscEnter).unwrap(),
+            b"\x1b[13;2u"
         );
     }
 }

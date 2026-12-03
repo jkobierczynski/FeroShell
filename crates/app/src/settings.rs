@@ -137,6 +137,30 @@ pub struct Settings {
     /// files dropped on a pane, go to `~/.cache/ferossh/paste/` on the
     /// pane's host and their paths are typed.
     pub paste_uploads: bool,
+    /// Session › Coding agents › Shift+Enter types a new line (FeroSSH's
+    /// `ShiftEnter`): what Shift+Enter sends while the program has not
+    /// turned on the kitty keyboard protocol.
+    pub shift_enter: crate::input::ShiftEnter,
+    /// Session › Coding agents › Kitty keyboard protocol (FeroSSH's
+    /// `KittyKeyboard`): programs may turn it on, so Shift+Enter, Ctrl+I
+    /// and Escape reach them as their own keys. Off by default.
+    pub kitty_keyboard: bool,
+    /// Session › Coding agents › Ask before starting on Production: an
+    /// agent started on a connection with the Production theme or a
+    /// `production` tag is asked about first.
+    pub agent_confirm_production: bool,
+    /// Session › Coding agents › Forward web servers they start: an
+    /// address on the server's own machine (`http://localhost:5173`)
+    /// printed in an agent's pane is forwarded through the connection and
+    /// offered to open here (FeroSSH's port previews).
+    pub agent_web_servers: bool,
+    /// Session › Coding agents › Log agent panes: an agent's pane is
+    /// logged (as Session › Log this session) from when it starts.
+    pub agent_log: bool,
+    /// Session › Coding agents › Answer from the notification: an agent
+    /// waiting for an answer shows a notification with Yes and No (on
+    /// desktops that offer buttons in notifications).
+    pub agent_answer_from_notification: bool,
     /// The find bar's regular expression option.
     pub find_regex: bool,
     /// The colour theme of terminals with no other theme.
@@ -255,6 +279,12 @@ impl Default for Settings {
             last_update_check: 0,
             agent_commands: Vec::new(),
             paste_uploads: false,
+            shift_enter: crate::input::ShiftEnter::Enter,
+            kitty_keyboard: false,
+            agent_confirm_production: true,
+            agent_web_servers: false,
+            agent_log: false,
+            agent_answer_from_notification: false,
             find_regex: false,
             theme: crate::theme::DEFAULT.into(),
             theme_rules: crate::theme::ThemeRule::defaults(),

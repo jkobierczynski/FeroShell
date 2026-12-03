@@ -144,6 +144,17 @@ pub struct Attention {
     /// Session › Notify when this pane goes quiet (agents are watched
     /// anyway).
     pub asked: bool,
+    /// Session › Coding agents › Log agent panes has started its log
+    /// (once: a log the user stops stays stopped).
+    pub logged: bool,
+    /// Its web servers forwarded (Forward web servers they start), and
+    /// whether opening each was offered yet.
+    pub web: Vec<(crate::coding_agents::LocalUrl, bool)>,
+    /// The yes-or-no question last asked about (Answer from the
+    /// notification), so each is asked once.
+    pub question: Option<crate::coding_agents::Question>,
+    /// The output its screen was last read at for a question.
+    pub question_seen: Option<std::time::Instant>,
 }
 
 #[cfg(test)]
