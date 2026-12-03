@@ -290,8 +290,10 @@ with it. Save the connection if you want those.
 
 A strip of icons along the window's left edge opens the side pane's tools:
 as in FeroSSH, the Connection manager (saved sessions), the Session manager
-(what is open now), File transfer (SFTP), Port forwards and Logs from the
-top, the command palette and the pin at the bottom. Settings is a menu, as
+(what is open now), File transfer (SFTP), Port forwards, Scripts (`</>`),
+Known hosts, the Connection log, Logs and the Theme manager from the top,
+the command palette and the pin at the bottom. The Tools menu lists them in
+the same order, with *Open scripts folder* after the logs. Settings is a menu, as
 in FeroSSH (Settings › All settings… opens the settings page).
 
 The menus, dialogs and tools use the system's UI font, as FeroSSH does:
@@ -457,6 +459,19 @@ right-click menu has *Open link* and *Copy link*.
 A URL is found within one screen line: one that wraps onto the next line
 is cut at the line's end.
 
+**Settings › Open links** makes `ssh://` and `sftp://` links clicked in
+other programs (a browser, a wiki, an inventory) open in FeroShell:
+*Open ssh:// links with FeroShell* and *Open sftp:// links with FeroShell*,
+each off until you tick it. They are set for your account only, and taken
+out again when you untick them. On Linux a hidden
+`feroshell-ssh.desktop` (or `-sftp`) goes into `~/.local/share/applications`
+and is made the default for that scheme in `~/.config/mimeapps.list`;
+another program's default is never removed. On Windows the scheme is
+registered under `HKEY_CURRENT_USER\Software\Classes`. On macOS an app's
+bundle declares the links it opens, so the items are greyed. The link is
+passed as `feroshell -- ssh://user@host:port`; you can start FeroShell that
+way yourself too.
+
 ## Shell integration
 
 A shell that marks its prompts and commands (OSC 133) and reports its
@@ -521,9 +536,13 @@ passes the marks on.
 ## Full screen, menu bar, test pattern
 
 - **Settings › Full screen** (F11; ⌃⌘F on macOS) fills the screen with the
-  window; the same key, or *Leave full screen* in the terminal's
-  right-click menu, ends it. Programs that use F11 themselves (some
-  editors) then need another key for it: Settings › Key bindings….
+  window, with a tick while it is on; the same key, or *Leave full screen*
+  in the terminal's right-click menu, ends it.
+- **Settings › F11 switches full screen** (on): untick it and F11 goes to
+  the terminal like the other function keys, for programs that use it
+  (some editors); Full screen stays in the menu and the command palette.
+  With another key for Full screen (Settings › Key bindings…) the item
+  names that key.
 - **Settings › Hide menu bar** (Ctrl+Shift+M, ⇧⌘M on macOS) gives its row to
   the terminals; the shortcut, *Show menu bar* in the right-click menu
   or the command palette (Ctrl+Shift+A) bring it back. The choice is
@@ -604,8 +623,8 @@ characters removed and cut to 80/300 characters.
 
 ## Connection log
 
-The Connection log tool (the list icon on the tools rail, below Port
-forwards) lists every connection as FeroSSH's does: one row each time a
+The Connection log tool (Tools › Connection log, Ctrl+Shift+I; ⇧⌘I on
+macOS; the list icon on the tools rail, below Known hosts) lists every connection as FeroSSH's does: one row each time a
 connection is made, ends, drops or fails, newest first. The columns are
 Time, Event (Connected, Disconnected, Lost, Failed), Connection, Address,
 Type, Via (jump hosts or proxy), Host key (`ED25519 SHA256:…`) and

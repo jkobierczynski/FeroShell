@@ -41,6 +41,10 @@ pub struct Settings {
     pub command_suggestions: bool,
     /// Edit › Right-click pastes, as in PuTTY.
     pub right_click_paste: bool,
+    /// Settings › F11 switches full screen. Off, the key goes to the
+    /// terminal (for programs that use it); Full screen stays in the menu
+    /// and the command palette.
+    pub full_screen_key: bool,
     /// File › Reconnect automatically: log in again by itself when a
     /// connection drops (for profiles that allow it, the default).
     pub auto_reconnect: bool,
@@ -198,6 +202,7 @@ impl Default for Settings {
             copy_on_select: false,
             command_suggestions: false,
             right_click_paste: false,
+            full_screen_key: true,
             auto_reconnect: true,
             allow_title_change: true,
             desktop_notifications: true,
