@@ -36,6 +36,8 @@ pub enum Page {
     Logs,
     /// The command palette (drawn by the app).
     Palette,
+    /// The theme manager: themes and fonts (drawn by the app).
+    Themes,
 }
 
 /// Something the user asked for in the side pane.
@@ -110,6 +112,9 @@ pub struct FileInfo<'a> {
     pub log_folder: &'a std::path::Path,
     /// The names of the user's theme files' themes.
     pub custom_themes: &'a [String],
+    /// Open Settings › Themes by host or tag (the theme manager's Use in
+    /// a rule… added one).
+    pub open_theme_rules: bool,
 }
 
 impl SidePane {
@@ -144,6 +149,7 @@ impl SidePane {
                     Page::Scripts => "Scripts",
                     Page::Logs => "Logs and recordings",
                     Page::Palette => "Command palette",
+                    Page::Themes => "Theme manager",
                 },
                 count,
             );
@@ -158,6 +164,7 @@ impl SidePane {
                 ui.selectable_value(&mut self.page, Page::Scripts, "Scripts");
                 ui.selectable_value(&mut self.page, Page::ConnectionLog, "Connection log");
                 ui.selectable_value(&mut self.page, Page::Logs, "Logs");
+                ui.selectable_value(&mut self.page, Page::Themes, "Themes");
             });
             ui.separator();
         }
@@ -169,6 +176,7 @@ impl SidePane {
             | Page::KnownHosts
             | Page::Scripts
             | Page::ConnectionLog
+            | Page::Themes
             | Page::Palette => None,
             Page::Logs => self.logs_page(ui, files.log_folder),
             Page::Settings => {
@@ -653,13 +661,19 @@ fn list_field(ui: &mut egui::Ui, id: egui::Id, list: &mut Vec<String>) {
 }
 
 /// Settings › Theme: the default and the rules by host or tag.
-fn theme_settings(ui: &mut egui::Ui, s: &mut Settings, custom: &[String]) {
+fn theme_settings(ui: &mut egui::Ui, s: &mut Settings, custom: &[String], open_rules: bool) {
     use crate::theme::{ThemeRule, Tint};
     ui.horizontal(|ui| {
         ui.label("Theme");
         theme_combo(ui, "default-theme", &mut s.theme, custom, None);
     });
-    ui.collapsing("Themes by host or tag", |ui| {
+    let rules = egui::CollapsingHeader::new("Themes by host or tag");
+    let rules = if open_rules {
+        rules.open(Some(true))
+    } else {
+        rules
+    };
+    rules.show(ui, |ui| {
         ui.weak(
             "The first rule that matches a session sets its theme. Hosts are \
              patterns like *.prod.example.com, !sandbox (space-separated); a tag is \
@@ -849,7 +863,7 @@ fn settings_page(ui: &mut egui::Ui, s: &mut Settings, files: &FileInfo<'_>) -> O
         ui.label("lines");
     });
     ui.weak("Font changes apply at once; scrollback applies to new tabs.");
-    theme_settings(ui, s, files.custom_themes);
+    theme_settings(ui, s, files.custom_themes, files.open_theme_rules);
     highlight_settings(ui, s);
     ui.checkbox(&mut s.copy_on_select, "Copy selected text automatically");
     ui.checkbox(

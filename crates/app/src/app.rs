@@ -816,6 +816,12 @@ pub struct App {
     /// The connection log (Connection log tool).
     connlog: crate::connlog::Store,
     connlog_page: crate::connlog_ui::Page,
+    /// Tools › Theme manager.
+    theme_manager: crate::theme_manager::Page,
+    /// Theme manager › Edit colours….
+    colour_editor: Option<crate::colour_editor::Editor>,
+    /// Settings › Themes by host or tag opens (once) at the next draw.
+    open_theme_rules: bool,
     known_hosts_page: crate::known_hosts_ui::Page,
     /// Tools › Scripts.
     scripts_page: crate::scripts_ui::Page,
@@ -1164,6 +1170,9 @@ impl App {
             zmodem: Arc::new(std::sync::atomic::AtomicBool::new(settings.settings.zmodem)),
             connlog: crate::connlog::Store::persisted(startup.persist.clone()),
             connlog_page: crate::connlog_ui::Page::default(),
+            theme_manager: crate::theme_manager::Page::default(),
+            colour_editor: None,
+            open_theme_rules: false,
             known_hosts_page: crate::known_hosts_ui::Page::default(),
             scripts_page: crate::scripts_ui::Page::default(),
             script_runs: Vec::new(),
@@ -1578,6 +1587,12 @@ impl App {
             .tabs
             .iter()
             .filter_map(|t| self.pane_font(t))
+            .chain(
+                self.theme_manager
+                    .preview_font()
+                    .filter(|_| self.side_pane_open && self.side_pane.page == Page::Themes)
+                    .map(str::to_owned),
+            )
             .filter(|f| fonts::installed(f))
             .collect();
         wanted.sort();
@@ -1784,6 +1799,187 @@ impl App {
         self.themes = crate::theme::Library::load(&self.paths.config_dir.join("themes"));
         self.themes_read = std::time::Instant::now();
         Ok(said)
+    }
+
+    /// Tools › Theme manager.
+    fn show_theme_manager(&mut self, ui: &mut egui::Ui) -> Option<crate::theme_manager::Pick> {
+        let custom: Vec<String> = self
+            .themes
+            .custom
+            .iter()
+            .map(|c| c.theme.name.to_string())
+            .collect();
+        let s = &self.settings.settings;
+        let rows = crate::theme_manager::rows(&s.theme_rules, &custom, &fonts::installed);
+        let default_font = s.font_family().to_owned();
+        let active = &self.pane_fonts_active;
+        let family = |f: &str| {
+            if f.eq_ignore_ascii_case(&default_font) {
+                Some(egui::FontFamily::Monospace)
+            } else {
+                active.contains(f).then(|| fonts::pane_family(f))
+            }
+        };
+        let view = crate::theme_manager::View {
+            rows: &rows,
+            themes: &self.themes,
+            default_theme: &s.theme,
+            default_font: &default_font,
+            default_size: s.font_size,
+            font_family: &family,
+        };
+        self.theme_manager.show(ui, &view)
+    }
+
+    /// What the theme manager asked for.
+    fn theme_pick(&mut self, pick: crate::theme_manager::Pick) {
+        use crate::theme_manager::{Group, Pick};
+        match pick {
+            Pick::Apply(r) if r.group == Group::Fonts => {
+                if !r.dim {
+                    self.actions.push(Action::SetFont(Some(r.name)));
+                } else if let Some(url) = fonts::page(&r.name) {
+                    self.actions.push(Action::FollowLink(url.to_owned()));
+                } else {
+                    self.toast(format!(
+                        "{} comes with Windows; it is not installed here",
+                        r.name
+                    ));
+                }
+            }
+            Pick::Apply(r) if r.group == Group::Custom => {
+                self.actions.push(Action::UseCustomTheme(r.name));
+            }
+            Pick::Apply(r) => self.actions.push(Action::SetTheme(Some(r.name))),
+            Pick::SetDefault(r) if r.group == Group::Fonts => {
+                self.toast(format!("New tabs open in {} from now on", r.name));
+                self.settings.settings.font_family = r.name;
+            }
+            Pick::SetDefault(r) => self.actions.push(Action::SetDefaultTheme(r.name)),
+            Pick::UseInRule(r) => {
+                self.settings
+                    .settings
+                    .theme_rules
+                    .push(crate::theme::ThemeRule {
+                        theme: r.name.clone(),
+                        ..crate::theme::ThemeRule::default()
+                    });
+                self.open_theme_rules = true;
+                self.side_pane.page = Page::Settings;
+                self.toast(format!(
+                    "A new rule with {} is last in Themes by host or tag: give it hosts or tags",
+                    r.name
+                ));
+            }
+            Pick::EditColours(name) => self.edit_colours(&name),
+            Pick::OpenFolder => self.actions.push(Action::OpenThemesFolder),
+        }
+    }
+
+    /// Open the colour editor on theme `name`.
+    fn edit_colours(&mut self, name: &str) {
+        let (theme, own) = match self.themes.custom_named(name) {
+            Some(c) => (c.theme.clone(), true),
+            None => match crate::theme::Theme::builtin_named(name) {
+                Some(t) => (t.clone(), false),
+                None => return,
+            },
+        };
+        let can_save = own && self.theme_file_of(name).is_some();
+        self.colour_editor = Some(crate::colour_editor::Editor::new(theme, can_save));
+    }
+
+    /// Draw the colour editor, and save what it asks to.
+    fn colour_editor_ui(&mut self, ctx: &egui::Context) {
+        use crate::colour_editor::Outcome;
+        let Some(ed) = &mut self.colour_editor else {
+            return;
+        };
+        let themes = &self.themes;
+        let exists = |n: &str| themes.custom_named(n).is_some();
+        let Some(outcome) = ed.show(ctx, &exists) else {
+            return;
+        };
+        let original = ed.original.clone();
+        let result = match outcome {
+            Outcome::Cancel => Ok(None),
+            Outcome::Save(t) => self.save_colours(&original, &t, None).map(Some),
+            Outcome::SaveAs(name, t) => self.save_colours(&original, &t, Some(&name)).map(Some),
+        };
+        match result {
+            Ok(said) => {
+                self.colour_editor = None;
+                if let Some(said) = said {
+                    self.toast(said);
+                }
+            }
+            Err(e) => {
+                if let Some(ed) = &mut self.colour_editor {
+                    ed.problem = Some(e);
+                }
+            }
+        }
+    }
+
+    /// Write `edited` (the colours of `original`): back to its own file,
+    /// or as a new theme `new_name`. The font, size and window lines come
+    /// from the theme's file, when it has one.
+    fn save_colours(
+        &mut self,
+        original: &crate::theme::Theme,
+        edited: &crate::theme::Theme,
+        new_name: Option<&str>,
+    ) -> Result<String, String> {
+        let dir = self.paths.config_dir.join("themes");
+        let own = self.themes.custom_named(&original.name).cloned();
+        let (path, name, own) = match new_name {
+            None => {
+                let path = self
+                    .theme_file_of(&original.name)
+                    .ok_or_else(|| format!("{} has no theme file", original.name))?;
+                // Not over colours changed in the file meanwhile.
+                let stem = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let now = std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| crate::theme::parse_custom(&t, &stem))?;
+                if !crate::colour_editor::changed(original, &now.theme).is_empty() {
+                    return Err(format!(
+                        "{} changed since the editor opened, so Save leaves it as it is. \
+                         Save as keeps your colours in a new theme.",
+                        path.display()
+                    ));
+                }
+                (path, original.name.to_string(), Some(now))
+            }
+            Some(n) => {
+                let n = crate::theme::check_name(n)?;
+                let path = self
+                    .theme_file_of(&n)
+                    .unwrap_or_else(|| dir.join(crate::theme::file_name(&n)));
+                (path, n, own)
+            }
+        };
+        let text = crate::theme::write(
+            &name,
+            edited,
+            own.as_ref().and_then(|c| c.font.as_deref()),
+            own.as_ref().and_then(|c| c.size),
+            own.as_ref().and_then(|c| c.window),
+        );
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.themes = crate::theme::Library::load(&dir);
+        self.themes_read = std::time::Instant::now();
+        Ok(if new_name.is_some() {
+            format!(
+                "Saved the theme {name}: Settings › Custom themes and the theme manager list it"
+            )
+        } else {
+            format!("Saved the colours of {name}: its panes show them now")
+        })
     }
 
     /// Settings › Custom themes: the focused pane gets the theme's colours,
@@ -3604,6 +3800,7 @@ impl App {
             Command::ShowSettings => Action::ShowPage(Page::Settings),
             Command::ShowKnownHosts => Action::ShowPage(Page::KnownHosts),
             Command::ShowScripts => Action::ShowPage(Page::Scripts),
+            Command::ShowThemes => Action::ShowPage(Page::Themes),
             Command::ZoomIn => Action::Zoom(1.0),
             Command::ZoomOut => Action::Zoom(-1.0),
             Command::ZoomReset => Action::ZoomReset,
@@ -4135,6 +4332,13 @@ impl App {
                     k(Command::ShowLogs),
                     true,
                     Action::ShowLogs,
+                );
+                act(
+                    ui,
+                    "Theme manager",
+                    k(Command::ShowThemes),
+                    true,
+                    Action::ShowPage(Page::Themes),
                 );
                 act(ui, "New key file…", None, true, Action::NewKeyFile);
                 act(ui, "New security key…", None, true, Action::NewSecurityKey);
@@ -5760,6 +5964,7 @@ impl App {
         {
             self.open_workspace(ctx, &ws);
         }
+        self.colour_editor_ui(ctx);
         if let Some(name) = &mut self.save_theme {
             let exists = !name.trim().is_empty() && self.themes.custom_named(name.trim()).is_some();
             let problem = (!name.trim().is_empty())
@@ -7435,6 +7640,7 @@ impl eframe::App for App {
                 (Page::Forwards, Command::ShowForwards),
                 (Page::KnownHosts, Command::ShowKnownHosts),
                 (Page::Scripts, Command::ShowScripts),
+                (Page::Themes, Command::ShowThemes),
                 (Page::Palette, Command::Palette),
             ]
             .into_iter()
@@ -7479,6 +7685,7 @@ impl eframe::App for App {
         let mut file_toasts = Vec::new();
         let mut connlog_pick = None;
         let mut script_pick = None;
+        let mut theme_pick = None;
         if self.side_pane_open {
             let paths = self.paths.clone();
             let log_folder = self.log_dir();
@@ -7496,6 +7703,7 @@ impl eframe::App for App {
                 log_dir: &paths.log_dir,
                 log_folder: &log_folder,
                 custom_themes: &custom_themes,
+                open_theme_rules: std::mem::take(&mut self.open_theme_rules),
             };
             let session_rows = if self.side_pane.page == Page::Live {
                 self.session_rows()
@@ -7519,7 +7727,11 @@ impl eframe::App for App {
             // pane of its own, most of the window wide, so the other tools
             // keep their width.
             let wide = self.side_pane.page == Page::ConnectionLog;
-            let (panel_id, width) = if self.side_pane.page == Page::KnownHosts {
+            let (panel_id, width) = if self.side_pane.page == Page::Themes {
+                // Names and the rules using them, with a preview (FeroSSH's
+                // theme manager is as wide).
+                ("side-themes", 560.0_f32.min(ui.available_width() * 0.6))
+            } else if self.side_pane.page == Page::KnownHosts {
                 // A wide list too (FeroSSH's columns).
                 (
                     "side-known-hosts",
@@ -7631,6 +7843,10 @@ impl eframe::App for App {
                     if self.side_pane.page == Page::ConnectionLog {
                         connlog_pick = self.connlog_page.show(ui, &self.connlog);
                     }
+                    if self.side_pane.page == Page::Themes {
+                        self.reload_themes();
+                        theme_pick = self.show_theme_manager(ui);
+                    }
                     if self.side_pane.page == Page::Scripts {
                         let place = self.script_place();
                         script_pick = self.scripts_page.show(ui, &paths.scripts(), place.as_ref());
@@ -7661,6 +7877,9 @@ impl eframe::App for App {
             }
             if let Some(p) = connlog_pick.take() {
                 self.connlog_pick(p);
+            }
+            if let Some(p) = theme_pick.take() {
+                self.theme_pick(p);
             }
             if let Some(crate::scripts_ui::Pick::Run { snippet, values }) = script_pick.take() {
                 self.run_script(&snippet, &values);

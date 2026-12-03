@@ -360,6 +360,39 @@ Staging (*Default rules* brings them back). A pane's theme is, in order:
 your pick in Settings › Theme (this pane), the session's saved theme, the first matching
 rule's theme, the default; a rule's tint applies over any of them.
 
+**Tools › Theme manager** (the palette icon on the tools rail, also in the
+command palette) shows all the looks in one list, in foldable groups: dark,
+light, warning and classic themes, your own themes, and the eighteen fonts.
+Fonts that are not installed are greyed. The Rules column shows which theme
+rules (Settings › Themes by host or tag) use each theme. The search takes
+any words: `-word` leaves rows out, and `unused` finds what no rule uses. A
+click on a column heading sorts within the groups.
+
+Under the list, a strip previews the picked theme in the default font, or
+the picked font in the default theme. The line below it says what new tabs
+open with. The buttons:
+- *Apply to this pane* (Enter or a double click) puts the theme or font on
+  the focused pane. On a font that is not installed it reads *Download…*
+  and opens the font's download page.
+- *Set as default* makes new tabs open with that theme or font.
+- *Use in a rule…* adds a theme rule with that theme at the end of
+  Settings › Themes by host or tag, and opens it there to be given hosts
+  or tags.
+- *Edit colours…* opens the colour editor for the picked theme.
+- *Open themes folder*.
+
+The **colour editor** lists the theme's twenty colours: foreground,
+background, cursor, cursor text and the 16 ANSI colours, each normal one
+beside its bright one. Each has a swatch and its `#RRGGBB`, over a preview
+of a prompt and the colours by name. Click a swatch to pick a colour, or
+type one; a line says which colours changed.
+- *Save* writes one of your own themes back to its file, keeping its font,
+  size and window lines. Panes showing that theme change at once. If the
+  file was changed by hand since the editor opened, Save leaves it alone.
+- *Save as…* saves the colours as a new theme under the name you give.
+- A built-in theme is never changed: it only has Save as, which suggests
+  "My <theme>".
+
 **Custom themes** (Settings › Custom themes (font and colours)) are your own
 themes: text files ending in `.theme` in the `themes` folder of the config
 folder. The format is FeroSSH's, so a theme file works in both. Each file
