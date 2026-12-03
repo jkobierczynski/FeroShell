@@ -357,13 +357,23 @@ mod tests {
         assert!(!text.contains("nginx") && !text.contains("box"));
         let name = files(&dir)[0].display().to_string();
         assert!(!name.contains("box"));
-        // Another window (a new FeroShell) reads it back.
-        let again = Histories::new(dir.clone(), Arc::clone(&secrets), || {});
         let has = |h: &Histories, typed: &str, line: &str| {
             h.choices("me@box:22", typed).iter().any(|c| c == line)
         };
-        wait(|| has(&again, "sys", "systemctl status nginx"));
-        assert!(has(&again, "j", "journalctl -u nginx"));
+        // Another window (a new FeroShell) reads it back. The file is
+        // written after each command, so a window opened between the two
+        // writes reads only the first: open new ones until both are there.
+        let mut again = None;
+        wait(|| {
+            let h = Histories::new(dir.clone(), Arc::clone(&secrets), || {});
+            wait(|| has(&h, "sys", "systemctl status nginx"));
+            let both = has(&h, "j", "journalctl -u nginx");
+            if both {
+                again = Some(h);
+            }
+            both
+        });
+        let again = again.expect("read back");
         // Forgotten: gone from the file too.
         again.remove("me@box:22", "journalctl -u nginx");
         assert!(!has(&again, "jo", "journalctl -u nginx"));
