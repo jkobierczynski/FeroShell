@@ -877,7 +877,14 @@ mod tests {
             panic!("not listed");
         };
         assert_eq!(found.len(), 3, "{found:?}");
-        assert!(matches!(remove(&third), Removal::Removed { .. }));
+        let (out, err) = run(remove_command(), &remove_input(&third).unwrap());
+        let removed = parse_remove(&out, &err);
+        assert!(
+            matches!(removed, Removal::Removed { .. }),
+            "{removed:?} {third:?}\nout: {}\nerr: {}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
         // A folder name that could not come back: nothing is made.
         let tab = root.join("tab\there");
         std::fs::create_dir_all(&tab).unwrap();
