@@ -30,6 +30,8 @@ feroshell-script.workspace = true
 # The clipboard for a script's ${clipboard}: already in the tree through
 # egui-winit (eframe reads and writes the clipboard with it).
 arboard = { version = "3.7", default-features = false }
+# Pasted images as PNG files (already in the tree through png).
+miniz_oxide = "0.8"
 feroshell-sealed.workspace = true
 # Files dragged out to the desktop (Windows, macOS); the window handle
 # for it comes through raw-window-handle, already in the tree via winit.

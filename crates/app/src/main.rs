@@ -48,6 +48,7 @@ mod logging;
 mod newkey;
 mod palette;
 mod passwordcmd;
+mod paste_upload;
 mod portable;
 mod profiles;
 mod proxycmd;

@@ -1526,6 +1526,7 @@ dependencies = [
  "getrandom 0.4.3",
  "jiff",
  "libc",
+ "miniz_oxide 0.8.9",
  "raw-window-handle",
  "regex-automata",
  "regex-syntax",

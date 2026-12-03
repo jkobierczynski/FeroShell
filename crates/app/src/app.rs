@@ -319,6 +319,14 @@ fn connlog_events(
     out
 }
 
+/// An upload for Paste and drop files.
+struct PasteJob {
+    tab: u64,
+    pane: Option<PaneId>,
+    host: String,
+    done: tokio::sync::oneshot::Receiver<crate::paste_upload::Done>,
+}
+
 impl Tab {
     fn title(&self) -> String {
         let t = self.name.clone().unwrap_or_else(|| {
@@ -675,6 +683,10 @@ enum Action {
     AgentDashboard,
     /// Session › Notify when this pane goes quiet.
     ToggleQuietWatch(u64),
+    /// Session › Coding agents › Paste and drop files.
+    TogglePasteUploads,
+    /// Upload these for terminal `.0` and type their paths there.
+    PasteUpload(u64, Vec<crate::paste_upload::Item>),
     /// Name terminal `id` (`None`: back to what the server or profile says).
     SetName(u64, Option<String>),
     /// Take terminal `id` out of view; it keeps running.
@@ -971,6 +983,10 @@ pub struct App {
         bool,
         std::sync::mpsc::Receiver<crate::update_check::Outcome>,
     )>,
+    /// Pastes and drops being uploaded for Paste and drop files: the
+    /// terminal (and tmux pane) the paths are typed into, its host, and
+    /// the upload's outcome when it comes.
+    paste_jobs: Vec<PasteJob>,
     /// The tabs a pane's context menu can move it into, this frame.
     pane_menu_targets: Vec<(u64, String)>,
     /// Where each tab's entry in the tab bar was drawn, by group.
@@ -1275,6 +1291,7 @@ impl App {
             drag_hover: None,
             pane_rects: Vec::new(),
             update_check: None,
+            paste_jobs: Vec::new(),
             pane_menu_targets: Vec::new(),
             tab_rects: Vec::new(),
             tab_bar_rect: Rect::NOTHING,
@@ -4812,6 +4829,7 @@ impl App {
                         pushed.push(Action::ToggleQuietWatch(tid));
                         ui.close();
                     }
+                    let mut uploads = self.settings.settings.paste_uploads;
                     ui.menu_button("Coding agents", |ui| {
                         act(
                             ui,
@@ -4820,6 +4838,21 @@ impl App {
                             true,
                             Action::AgentDashboard,
                         );
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut uploads, "Paste and drop files: upload and type the path")
+                            .on_hover_text(
+                                "Pasting an image or files copied in a file manager, or dropping \
+                                 files on a pane, uploads them to ~/.cache/ferossh/paste/ on the \
+                                 pane's host and types their paths at the cursor, for coding agents. \
+                                 Off: drops upload to the shell's folder and pasting an image does \
+                                 nothing.",
+                            )
+                            .clicked()
+                        {
+                            pushed.push(Action::TogglePasteUploads);
+                            ui.close();
+                        }
                         ui.separator();
                         for c in commands {
                             act(
@@ -5777,6 +5810,7 @@ impl App {
         let habits = crate::view::Habits {
             copy_on_select: self.settings.settings.copy_on_select,
             right_click_paste: self.settings.settings.right_click_paste,
+            paste_files: self.settings.settings.paste_uploads,
             ligatures: self.settings.settings.font_ligatures,
         };
         let histories = self
@@ -5899,6 +5933,40 @@ impl App {
         }
         if let Some(link) = out.open_link {
             self.actions.push(Action::OpenLink(link));
+        }
+        if !out.paste_files.is_empty() {
+            let items = out
+                .paste_files
+                .into_iter()
+                .map(crate::paste_upload::Item::File)
+                .collect();
+            self.actions.push(Action::PasteUpload(tab.id, items));
+        }
+        if let Some(image) = out.paste_image {
+            let [w, h] = image.size;
+            let rgba: Vec<u8> = image
+                .pixels
+                .iter()
+                .flat_map(|c| c.to_srgba_unmultiplied())
+                .collect();
+            match u32::try_from(w)
+                .ok()
+                .zip(u32::try_from(h).ok())
+                .ok_or_else(|| "The clipboard image is too large to paste.".to_owned())
+                .and_then(|(w, h)| crate::paste_upload::encode_png(w, h, &rgba))
+            {
+                Ok(png) => self.actions.push(Action::PasteUpload(
+                    tab.id,
+                    vec![crate::paste_upload::Item::Bytes(
+                        crate::paste_upload::image_name_now(),
+                        png,
+                    )],
+                )),
+                Err(e) => self.toasts.push(Toast {
+                    text: e,
+                    until: Instant::now() + Duration::from_secs(6),
+                }),
+            }
         }
         if out.zoom != 0.0 {
             self.actions.push(Action::ZoomTerminal(tab.id, out.zoom));
@@ -6989,6 +7057,17 @@ impl App {
                     self.side_pane.page = Page::Live;
                     self.side_pane_open = true;
                 }
+                Action::TogglePasteUploads => {
+                    let st = &mut self.settings.settings;
+                    st.paste_uploads = !st.paste_uploads;
+                    let on = st.paste_uploads;
+                    self.toast(if on {
+                        "Pasted images and files, and files dropped on a pane, go to ~/.cache/ferossh/paste on the host; their paths are typed"
+                    } else {
+                        "Pasting an image does nothing; files dropped on a pane go to the shell's folder"
+                    });
+                }
+                Action::PasteUpload(id, items) => self.paste_upload(id, items),
                 Action::ToggleQuietWatch(id) => {
                     if let Some(t) = self.any_tab_mut(id) {
                         t.attn.asked = !t.attn.asked;
@@ -7865,6 +7944,26 @@ impl App {
         if dropped.is_empty() {
             return;
         }
+        // Paste and drop files: to the paste folder of the pane under the
+        // pointer, its paths typed there.
+        if self.settings.settings.paste_uploads {
+            let under = ctx
+                .pointer_latest_pos()
+                .and_then(|p| self.pane_rects.iter().find(|(_, r)| r.contains(p)))
+                .map(|(id, _)| *id)
+                .or(tab);
+            match under {
+                Some(id) => {
+                    let items = dropped
+                        .into_iter()
+                        .map(crate::paste_upload::Item::File)
+                        .collect();
+                    self.paste_upload(id, items);
+                }
+                None => self.toast("Connect a session first, then drop files on it."),
+            }
+            return;
+        }
         match tab {
             Some(id) => {
                 self.files.upload_paths(id, dropped);
@@ -7887,6 +7986,14 @@ impl App {
         };
         if !matches!(t.session.status(), Status::Connected(_)) {
             self.toast("That pane is not connected: nothing was uploaded.");
+            return;
+        }
+        if self.settings.settings.paste_uploads {
+            let items = paths
+                .into_iter()
+                .map(crate::paste_upload::Item::File)
+                .collect();
+            self.paste_upload(id, items);
             return;
         }
         let cwd = t
@@ -7969,8 +8076,99 @@ impl App {
         }
     }
 
+    /// Paste and drop files: upload `items` to the paste folder on
+    /// terminal `id`'s host; their paths are typed there once all are up
+    /// ([`App::paste_jobs_done`]).
+    fn paste_upload(&mut self, id: u64, items: Vec<crate::paste_upload::Item>) {
+        let Some(t) = self.any_tab(id) else {
+            return;
+        };
+        if t.playback.is_some() || !t.profile.kind.is_ssh() {
+            self.toast("Only panes logged in over SSH can take files: nothing was uploaded.");
+            return;
+        }
+        if !matches!(t.session.status(), Status::Connected(_)) {
+            self.toast("That pane is not connected: nothing was uploaded.");
+            return;
+        }
+        if items.is_empty() {
+            return;
+        }
+        let pane = t.tmux_focus().map(|(_, p)| p);
+        let host = t.profile.destination();
+        let sftp = t.session.open_sftp();
+        let (tx, done) = tokio::sync::oneshot::channel();
+        let n = items.len();
+        self.runtime.spawn(async move {
+            let outcome = match sftp.await {
+                Ok(Ok(sftp)) => crate::paste_upload::upload(sftp, items).await,
+                Ok(Err(e)) => crate::paste_upload::Done {
+                    paths: Vec::new(),
+                    problems: vec![format!("no file transfer channel ({e})")],
+                },
+                Err(_) => crate::paste_upload::Done {
+                    paths: Vec::new(),
+                    problems: vec!["the session ended".into()],
+                },
+            };
+            let _ = tx.send(outcome);
+        });
+        self.toast(format!(
+            "Uploading {n} {} to ~/{} on {host}…",
+            if n == 1 { "file" } else { "files" },
+            crate::paste_upload::FOLDER
+        ));
+        self.paste_jobs.push(PasteJob {
+            tab: id,
+            pane,
+            host,
+            done,
+        });
+    }
+
+    /// Paste and drop files: type the paths of finished uploads, as one
+    /// bracketed paste, and say what failed.
+    fn paste_jobs_done(&mut self, ctx: &egui::Context) {
+        if self.paste_jobs.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+        let mut finished = Vec::new();
+        self.paste_jobs.retain_mut(|j| match j.done.try_recv() {
+            Ok(d) => {
+                finished.push((j.tab, j.pane, j.host.clone(), d));
+                false
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => true,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => false,
+        });
+        for (id, pane, host, done) in finished {
+            for p in &done.problems {
+                self.toast(format!("Not uploaded to {host}: {p}"));
+            }
+            if done.paths.is_empty() {
+                continue;
+            }
+            let text = crate::paste_upload::typed(&done.paths);
+            let Some(t) = self.any_tab(id) else {
+                continue;
+            };
+            match pane.and_then(|p| t.session.tmux_pane(p)) {
+                Some(io) => {
+                    let mode = *io.terminal().term().mode();
+                    io.send(crate::input::encode_paste(&text, mode));
+                }
+                None => {
+                    let mode = *t.session.terminal().term().mode();
+                    t.session.send(crate::input::encode_paste(&text, mode));
+                }
+            }
+        }
+    }
+
     fn housekeeping(&mut self, ctx: &egui::Context) {
         self.update_check_tick(ctx);
+        self.paste_jobs_done(ctx);
         // ~/.ssh/config edited elsewhere: list the hosts again.
         self.ssh_config.refresh();
         if self.side_pane_open && self.side_pane.page == Page::Sessions {

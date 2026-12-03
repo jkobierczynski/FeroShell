@@ -132,6 +132,11 @@ pub struct Settings {
     /// offered (FeroSSH's `AgentCommand` lines); empty: `claude`, `codex`
     /// and `aider`.
     pub agent_commands: Vec<String>,
+    /// Session › Coding agents › Paste and drop files: upload and type the
+    /// path (FeroSSH's `UploadAndTypePath`): a pasted image or files, or
+    /// files dropped on a pane, go to `~/.cache/ferossh/paste/` on the
+    /// pane's host and their paths are typed.
+    pub paste_uploads: bool,
     /// The find bar's regular expression option.
     pub find_regex: bool,
     /// The colour theme of terminals with no other theme.
@@ -249,6 +254,7 @@ impl Default for Settings {
             update_check_weekly: false,
             last_update_check: 0,
             agent_commands: Vec::new(),
+            paste_uploads: false,
             find_regex: false,
             theme: crate::theme::DEFAULT.into(),
             theme_rules: crate::theme::ThemeRule::defaults(),
