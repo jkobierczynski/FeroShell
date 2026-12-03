@@ -548,8 +548,11 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 - **Done (branch `hermes/phase23-custom-themes`, on `hermes/phase23-fonts`):** Settings › Custom themes (font and colours) as FeroSSH's: `theme::Custom` (palette, `Font`, `FontSize`, `Window` look or `WindowBackground`/`WindowText`/`WindowAccent`, checked with FeroSSH's `all_readable`), smaller mistakes as warnings ("(see file)") and bad files greyed with the reason; picking sets the pane's theme, font (if installed), size and window colours; *Save this look as a theme…* (`theme::write`, `theme::file_name`, palette `save-theme`); a theme's own window colours show under Follow the terminal theme. The custom themes left View › Theme (this pane) for this menu, as in FeroSSH.
 
 **Phase 22: extras**
-- Server status bar (CPU, memory, disk, network) on its own channel. M
-- Coding-agent helpers: start an agent in tmux, an agent dashboard, paste images/files to the host. L
+- Server status bar (CPU, memory, disk, network) on its own channel: done earlier (Look L6, `hermes/look-status-font`).
+- Coding-agent helpers, split as FeroSSH's Session › Coding agents:
+  - **22a done (branch `hermes/phase22a-agents`, stacked on `hermes/tmux-tab-names`; fero-core `hermes/tmux-agents`):** Start … in tmux (`agent_commands`, default claude, codex, aider): a tmux window of its own in the pane's folder, named and marked `@ferossh-agent` (FeroSSH's option), the command typed at its shell. Into the tmux session the pane shows, else one shown on the same host, else session `agents`, attached by the shell (FeroSSH's start script). fero-core `Controller::start_agent`, `Window::agent`, `agent_name`.
+  - 22b: Agent dashboard (the session manager's `is:agent` view: working, needs you, quiet, idle; last line) and the quiet watch on agent panes. M
+  - 22c: Paste and drop files: upload to `~/.cache/ferossh/paste/` and type the paths. M
 - Signed update check (opt-in, never downloads). S
 - Remote apps through FeroStream. L (depends on FeroStream for Linux/macOS)
 

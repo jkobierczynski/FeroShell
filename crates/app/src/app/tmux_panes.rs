@@ -463,6 +463,72 @@ impl App {
     pub(super) fn new_tmux_window_tab(&mut self, from: u64) {
         self.split_tmux_window(from, None);
     }
+    /// Session › Coding agents › Start … in tmux, from tab `from`: in a
+    /// tmux window of its own, in a new tab that takes the keyboard. Into
+    /// the tmux session this pane shows, else one another tab shows on
+    /// the same host, else session `agents`, which the shell attaches
+    /// ([`crate::coding_agents`]).
+    pub(super) fn start_agent(&mut self, from: u64, command: &str) {
+        let Some(i) = self.tab_index(from) else {
+            return;
+        };
+        let t = &self.tabs[i];
+        let name = fero_core::tmux::agent_name(command);
+        // The folder the prompt shows, when tmux cannot say (see
+        // `split_tmux_window`): `~` or an absolute path.
+        let guess = t.session.cwd(None).and_then(|c| match c.path.as_str() {
+            "." => Some("~".to_owned()),
+            p if p.starts_with('/') => Some(c.path),
+            _ => None,
+        });
+        // tmux shows in this pane (a window pane, or a gateway's own view).
+        let here = t.session.tmux_link().is_some() || t.session.tmux().is_some();
+        let gateway = if here {
+            None
+        } else {
+            let host = t.profile.destination();
+            self.tmux_gateways
+                .iter()
+                .position(|g| g.profile.destination() == host && g.session.tmux_joined().is_none())
+        };
+        if !here && gateway.is_none() {
+            match t.session.start_agent_here(command) {
+                Ok(()) => self.toast(format!(
+                    "Starting {name} in tmux session \"{}\"",
+                    crate::coding_agents::SESSION
+                )),
+                Err(why) => self.toast(why),
+            }
+            return;
+        }
+        if here && t.session.tmux_joined().is_some() {
+            self.toast("Not in someone else's shared tmux session");
+            return;
+        }
+        let pane = if here {
+            t.session
+                .tmux_pane_link()
+                .or(t.tmux_focus().map(|(_, p)| p))
+        } else {
+            None
+        };
+        let token = self.next_tab_id;
+        let session = match gateway {
+            Some(g) => &self.tmux_gateways[g].session,
+            None => &t.session,
+        };
+        session.tmux_command(TmuxCmd::StartAgent(token, pane, guess, command.to_owned()));
+        self.next_tab_id += 1;
+        self.tmux_splits.insert(
+            token,
+            PendingSplit {
+                target: from,
+                dir: None,
+                since: Instant::now(),
+            },
+        );
+        self.toast(format!("Starting {name} in tmux"));
+    }
 }
 
 impl App {
