@@ -150,6 +150,7 @@ impl App {
             theme: look.theme.clone(),
             font: look.font.clone(),
             playback: None,
+            diff: None,
             find: None,
             name: None,
             // Logged as the gateway's connection, not again.

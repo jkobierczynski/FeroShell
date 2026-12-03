@@ -796,6 +796,28 @@ impl ExecOpener {
 }
 
 /// Handle to a running session. Dropping it ends the session.
+/// The keys typed into a text tab ([`SessionHandle::text`]).
+pub struct TextKeys(mpsc::UnboundedReceiver<Cmd>);
+
+impl std::fmt::Debug for TextKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextKeys").finish_non_exhaustive()
+    }
+}
+
+impl TextKeys {
+    /// What was typed since the last call, one entry per send.
+    pub fn take(&mut self) -> Vec<Vec<u8>> {
+        let mut keys = Vec::new();
+        while let Ok(c) = self.0.try_recv() {
+            if let Cmd::Input(bytes) = c {
+                keys.push(bytes);
+            }
+        }
+        keys
+    }
+}
+
 pub struct SessionHandle {
     terminal: Arc<Mutex<Terminal>>,
     shared: Arc<Shared>,
@@ -810,6 +832,8 @@ pub struct SessionHandle {
     /// A tmux window shown as a native pane: its window and pane on the
     /// gateway's connection (see [`SessionHandle::tmux_window`]).
     link: Option<(WindowId, PaneId)>,
+    /// A text tab ([`SessionHandle::text`]): typing does not scroll it.
+    text: bool,
     // Dropping this cancels the task (connect, prompts or shell).
     _cancel: oneshot::Sender<()>,
 }
@@ -896,6 +920,7 @@ impl SessionHandle {
             can_break,
             escapes: Mutex::default(),
             link: None,
+            text: false,
             _cancel: cancel_tx,
         }
     }
@@ -934,8 +959,48 @@ impl SessionHandle {
             can_break: false,
             escapes: Mutex::default(),
             link: None,
+            text: false,
             _cancel: cancel_tx,
         }
+    }
+
+    /// A tab that shows only what FeroShell writes into it (the diff tab
+    /// of Session › Coding agents › Show what changed here): no host, no
+    /// task; what is typed there comes back through [`TextKeys`] and goes
+    /// nowhere else. `status` is its status line.
+    pub fn text(
+        title: &str,
+        status: &str,
+        settings: TerminalSettings,
+        cols: u16,
+        rows: u16,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, TextKeys) {
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        let terminal = Arc::new(Mutex::new(Terminal::new(cols, rows, settings)));
+        let shared = Shared::new(Arc::new(wake), None, Vec::new(), SessionLog::default());
+        *lock(&shared.title) = Some(title.to_owned());
+        shared.set_status(Status::Connected(status.to_owned()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (cancel_tx, _) = oneshot::channel::<()>();
+        let handle = Self {
+            terminal,
+            shared,
+            cmd: tx,
+            size: Mutex::new((cols, rows)),
+            escape: None,
+            can_break: false,
+            escapes: Mutex::default(),
+            link: None,
+            text: true,
+            _cancel: cancel_tx,
+        };
+        (handle, TextKeys(rx))
+    }
+
+    /// A text tab's status line ([`SessionHandle::text`]).
+    pub fn set_text_status(&self, status: &str) {
+        self.shared.set_status(Status::Connected(status.to_owned()));
     }
 
     /// The host key the server was accepted with, for the connection
@@ -1253,6 +1318,7 @@ impl SessionHandle {
             can_break: false,
             escapes: Mutex::default(),
             link: Some((window, pane)),
+            text: false,
             _cancel: cancel,
         })
     }
@@ -1559,7 +1625,9 @@ impl SessionHandle {
         {
             return;
         }
-        self.terminal().scroll_to_bottom();
+        if !self.text {
+            self.terminal().scroll_to_bottom();
+        }
         let _ = self.cmd.send(Cmd::Input(bytes));
     }
 

@@ -25,6 +25,7 @@ mod connlog;
 mod connlog_ui;
 mod copy_id;
 mod dialogs;
+mod diff;
 mod dns;
 mod edit_local;
 mod escape;
