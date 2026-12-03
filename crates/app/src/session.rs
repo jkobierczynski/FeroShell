@@ -419,6 +419,8 @@ pub struct TmuxWindow {
     /// The name was given (`rename-window`, here or elsewhere), not tmux's
     /// automatic one after the program running.
     pub named: bool,
+    /// The coding agent it was started for (`@ferossh-agent`).
+    pub agent: Option<String>,
     /// Layout, once known.
     pub layout: Option<Layout>,
     /// Active pane.
@@ -619,6 +621,8 @@ struct Shared {
     scanners: Mutex<HashMap<Option<PaneId>, crate::shell::Scanner>>,
     /// The titles tmux panes' programs set (OSC 0 and 2).
     pane_titles: Mutex<HashMap<PaneId, String>>,
+    /// When the shell (`None`) and each tmux pane last printed something.
+    last_output: Mutex<HashMap<Option<PaneId>, Instant>>,
     /// The shell's output since [`SessionHandle::take_tap`], while a
     /// script waits for text (`None`: not kept).
     tap: Mutex<Option<Vec<u8>>>,
@@ -673,6 +677,7 @@ impl Shared {
             serial: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             scanners: Mutex::new(HashMap::new()),
             pane_titles: Mutex::new(HashMap::new()),
+            last_output: Mutex::new(HashMap::new()),
             tap: Mutex::new(None),
             keys_typed: AtomicU64::new(0),
             sharing: Mutex::new(Sharing::default()),
@@ -1053,6 +1058,29 @@ impl SessionHandle {
             return window_title(window, titles.get(&pane).map(String::as_str));
         }
         lock(&self.shared.title).clone()
+    }
+
+    /// The coding agent this tmux window pane runs (its window is marked
+    /// `@ferossh-agent`), if it is one.
+    #[must_use]
+    pub fn tmux_agent(&self) -> Option<String> {
+        let (w, _) = self.link?;
+        lock(&self.shared.tmux).as_ref()?.window(w)?.agent.clone()
+    }
+
+    /// When this terminal (a tmux window pane: its pane) last printed
+    /// something.
+    #[must_use]
+    pub fn last_output(&self) -> Option<Instant> {
+        lock(&self.shared.last_output)
+            .get(&self.link.map(|(_, p)| p))
+            .copied()
+    }
+
+    /// The screen's lines as text (no scrollback).
+    #[must_use]
+    pub fn screen_lines(&self) -> Vec<String> {
+        self.terminal().screen_lines()
     }
 
     /// Messages for the user (for example a keychain error), oldest first.
@@ -2672,6 +2700,9 @@ fn feed_terminal(
     pane_id: Option<PaneId>,
 ) -> Vec<u8> {
     let pane = pane_id.is_some();
+    if !bytes.is_empty() {
+        lock(&shared.last_output).insert(pane_id, Instant::now());
+    }
     let (responses, events) = {
         let mut t = lock(terminal);
         let mut scanners = lock(&shared.scanners);
@@ -2895,6 +2926,7 @@ fn publish(c: &Controller, shared: &Shared) {
             index: w.index,
             name: w.name.clone(),
             named: w.named,
+            agent: w.agent.clone(),
             layout: w.layout.clone(),
             active_pane: w.active_pane,
         })
@@ -2963,7 +2995,10 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
                 v.keys = Some(k);
             }
         }
-        E::WindowAdded(_) | E::WindowRenamed { .. } | E::ActivePane { .. } => publish(c, shared),
+        E::WindowAdded(_)
+        | E::WindowRenamed { .. }
+        | E::ActivePane { .. }
+        | E::WindowAgent { .. } => publish(c, shared),
         E::WindowClosed(_) => {
             publish(c, shared);
             let live: Vec<PaneId> = c
@@ -3759,6 +3794,7 @@ mod tests {
             index: 1,
             name: name.into(),
             named,
+            agent: None,
             layout: None,
             active_pane: None,
         };

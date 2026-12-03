@@ -140,6 +140,7 @@ impl App {
             activity: false,
             notice: None,
             notified_at: None,
+            attn: crate::attention::Attention::default(),
             tmux: TmuxTab::default(),
             generation: 0,
             retry: None,
