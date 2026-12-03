@@ -33,8 +33,8 @@ const TOP: [Page; 9] = [
     Page::Live,
     Page::Files,
     Page::Forwards,
-    Page::KnownHosts,
     Page::Scripts,
+    Page::KnownHosts,
     Page::ConnectionLog,
     Page::Logs,
     Page::Themes,
@@ -249,18 +249,17 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
                 p.add(egui::Shape::line(pts, s));
             }
         }
-        // A scroll of code: a page with a prompt and two lines.
+        // Code: `</>`, FeroSSH's icon for its scripts.
         RailItem::Tool(Page::Scripts) => {
-            p.rect_stroke(
-                Rect::from_min_max(at(0.05, 0.05), at(0.95, 0.95)),
-                2.0,
+            p.add(egui::Shape::line(
+                vec![at(0.3, 0.2), at(0.0, 0.5), at(0.3, 0.8)],
                 s,
-                egui::StrokeKind::Middle,
-            );
-            p.line_segment([at(0.22, 0.3), at(0.4, 0.45)], s);
-            p.line_segment([at(0.4, 0.45), at(0.22, 0.6)], s);
-            p.line_segment([at(0.5, 0.6), at(0.78, 0.6)], s);
-            p.line_segment([at(0.22, 0.78), at(0.78, 0.78)], s);
+            ));
+            p.add(egui::Shape::line(
+                vec![at(0.7, 0.2), at(1.0, 0.5), at(0.7, 0.8)],
+                s,
+            ));
+            p.line_segment([at(0.58, 0.1), at(0.42, 0.9)], s);
         }
         // A bulleted list (FeroSSH's icon for the connection log).
         RailItem::Tool(Page::ConnectionLog) => {
@@ -331,8 +330,8 @@ mod tests {
                 RailItem::Tool(Page::Live),
                 RailItem::Tool(Page::Files),
                 RailItem::Tool(Page::Forwards),
-                RailItem::Tool(Page::KnownHosts),
                 RailItem::Tool(Page::Scripts),
+                RailItem::Tool(Page::KnownHosts),
                 RailItem::Tool(Page::ConnectionLog),
                 RailItem::Tool(Page::Logs),
                 RailItem::Tool(Page::Themes),

@@ -376,6 +376,7 @@ struct MenuTicks {
     copy_on_select: bool,
     suggest: bool,
     right_click_paste: bool,
+    full_screen_key: bool,
     auto_reconnect: bool,
     tools_rail: bool,
     tools_pinned: bool,
@@ -686,6 +687,10 @@ enum Action {
     /// Make this theme the default.
     SetDefaultTheme(String),
     OpenThemesFolder,
+    /// Tools › Open scripts folder.
+    OpenScriptsFolder,
+    /// Settings › Open links: `SCHEMES[n]` links open here, or no longer.
+    OpenLinks(usize, bool),
     /// Settings › Custom themes: give the focused pane a custom theme's
     /// colours, font, size and window colours.
     UseCustomTheme(String),
@@ -911,6 +916,9 @@ pub struct App {
     /// it has now (usable in text: see `fonts::active_pane_fonts`).
     pane_fonts: Vec<String>,
     pane_fonts_active: std::collections::BTreeSet<String>,
+    /// Settings › Open links: whether ssh:// and sftp:// links open here
+    /// (read from the system at start and after each change).
+    open_links: [bool; 2],
     window_title: String,
     last_save: Instant,
     actions: Vec<Action>,
@@ -1221,6 +1229,7 @@ impl App {
             font_family,
             pane_fonts: Vec::new(),
             pane_fonts_active: std::collections::BTreeSet::new(),
+            open_links: crate::url_handlers::SCHEMES.map(crate::url_handlers::is_on),
             window_title: String::new(),
             last_save: Instant::now(),
             actions: Vec::new(),
@@ -3700,8 +3709,10 @@ impl App {
         // Copy, paste and select all belong to a text field that has the
         // keyboard (the find bar).
         let field = ctx.text_edit_focused();
+        let full_screen_key = self.settings.settings.full_screen_key;
         let pressed = self.keymap.take_pressed(ctx, self.active_is_split(), |c| {
             !(field && matches!(c, Command::Copy | Command::Paste | Command::SelectAll))
+                && (full_screen_key || c != Command::FullScreen)
         });
         for c in pressed {
             if let Some(a) = self.command_action(c) {
@@ -3837,6 +3848,7 @@ impl App {
             Command::ShowSettings => Action::ShowPage(Page::Settings),
             Command::ShowKnownHosts => Action::ShowPage(Page::KnownHosts),
             Command::ShowScripts => Action::ShowPage(Page::Scripts),
+            Command::ShowConnectionLog => Action::ShowPage(Page::ConnectionLog),
             Command::ShowThemes => Action::ShowPage(Page::Themes),
             Command::ZoomIn => Action::Zoom(1.0),
             Command::ZoomOut => Action::Zoom(-1.0),
@@ -3973,6 +3985,7 @@ impl App {
             copy_on_select: st.copy_on_select,
             suggest: st.command_suggestions,
             right_click_paste: st.right_click_paste,
+            full_screen_key: st.full_screen_key,
             auto_reconnect: st.auto_reconnect,
             tools_rail: st.tools_rail,
             tools_pinned: st.tools_pinned,
@@ -4288,17 +4301,34 @@ impl App {
                     true,
                     Action::ToggleMenuBar,
                 );
-                act(
-                    ui,
-                    if self.fullscreen {
-                        "Leave full screen"
-                    } else {
-                        "Full screen"
-                    },
-                    k(Command::FullScreen),
-                    true,
-                    Action::ToggleFullScreen,
-                );
+                // ✓ while on, as in FeroSSH.
+                let mut full = egui::Button::new("Full screen").selected(self.fullscreen);
+                if let Some(s) = k(Command::FullScreen) {
+                    full = full.shortcut_text(s);
+                }
+                if ui
+                    .add(full)
+                    .on_hover_text(
+                        "The window covers the whole screen, without its title bar and \
+                         menu bar (Alt shows the menu bar)",
+                    )
+                    .clicked()
+                {
+                    pushed.push(Action::ToggleFullScreen);
+                    ui.close();
+                }
+                let fs_key = self
+                    .keymap
+                    .menu_label(Command::FullScreen)
+                    .unwrap_or_else(|| "F11".to_owned());
+                ui.checkbox(
+                    &mut ticks.full_screen_key,
+                    format!("{fs_key} switches full screen"),
+                )
+                .on_hover_text(format!(
+                    "Off, {fs_key} goes to the terminal, for programs that use it; Full screen \
+                     stays in this menu and the command palette"
+                ));
                 ui.separator();
                 act(
                     ui,
@@ -4307,6 +4337,39 @@ impl App {
                     true,
                     Action::KeyBindings,
                 );
+                ui.menu_button("Open links", |ui| {
+                    let why = crate::url_handlers::unsupported();
+                    for (n, scheme) in crate::url_handlers::SCHEMES.iter().enumerate() {
+                        let mut on = self.open_links[n];
+                        let r = ui
+                            .add_enabled(
+                                why.is_none(),
+                                egui::Checkbox::new(
+                                    &mut on,
+                                    format!("Open {scheme}:// links with FeroShell"),
+                                ),
+                            )
+                            .on_disabled_hover_text(why.unwrap_or_default());
+                        if r.changed() {
+                            pushed.push(Action::OpenLinks(n, on));
+                        }
+                    }
+                    // Said under the items: a tooltip would cover the next one.
+                    ui.separator();
+                    ui.set_max_width(300.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Links in a browser, a wiki or an inventory then open in \
+                                 FeroShell. For your account only; turning it off takes it out \
+                                 again.",
+                            )
+                            .small()
+                            .weak(),
+                        )
+                        .wrap(),
+                    );
+                });
                 act(ui, "Master password…", None, true, Action::MasterPassword);
                 act(
                     ui,
@@ -4351,13 +4414,6 @@ impl App {
                 );
                 act(
                     ui,
-                    "Known hosts",
-                    k(Command::ShowKnownHosts),
-                    true,
-                    Action::ShowPage(Page::KnownHosts),
-                );
-                act(
-                    ui,
                     "Scripts",
                     k(Command::ShowScripts),
                     true,
@@ -4365,10 +4421,31 @@ impl App {
                 );
                 act(
                     ui,
+                    "Known hosts",
+                    k(Command::ShowKnownHosts),
+                    true,
+                    Action::ShowPage(Page::KnownHosts),
+                );
+                act(
+                    ui,
+                    "Connection log",
+                    k(Command::ShowConnectionLog),
+                    true,
+                    Action::ShowPage(Page::ConnectionLog),
+                );
+                act(
+                    ui,
                     "Logs and recordings",
                     k(Command::ShowLogs),
                     true,
                     Action::ShowLogs,
+                );
+                act(
+                    ui,
+                    "Open scripts folder",
+                    None,
+                    true,
+                    Action::OpenScriptsFolder,
                 );
                 act(
                     ui,
@@ -4883,6 +4960,7 @@ impl App {
         st.copy_on_select = ticks.copy_on_select;
         st.command_suggestions = ticks.suggest;
         st.right_click_paste = ticks.right_click_paste;
+        st.full_screen_key = ticks.full_screen_key;
         st.auto_reconnect = ticks.auto_reconnect;
         st.tools_rail = ticks.tools_rail;
         st.tools_pinned = ticks.tools_pinned;
@@ -7352,6 +7430,27 @@ impl App {
                     self.toast(format!("{name} is now the default theme"));
                     self.settings.settings.theme = name;
                 }
+                Action::OpenScriptsFolder => {
+                    let dir = self.paths.scripts();
+                    if let Err(e) = std::fs::create_dir_all(&dir)
+                        .and_then(|()| feroshell_platform::open_in_file_manager(&dir))
+                    {
+                        self.toast(format!("Could not open {}: {e}", dir.display()));
+                    }
+                }
+                Action::OpenLinks(n, on) => {
+                    let Some(scheme) = crate::url_handlers::SCHEMES.get(n) else {
+                        continue;
+                    };
+                    match crate::url_handlers::set(scheme, on) {
+                        Ok(()) if on => {
+                            self.toast(format!("{scheme}:// links open in FeroShell now"));
+                        }
+                        Ok(()) => self.toast(format!("{scheme}:// links no longer open here")),
+                        Err(e) => self.toast(format!("Could not change {scheme}:// links: {e}")),
+                    }
+                    self.open_links[n] = crate::url_handlers::is_on(scheme);
+                }
                 Action::OpenThemesFolder => {
                     let dir = self.paths.config_dir.join("themes");
                     let made = std::fs::create_dir_all(&dir).and_then(|()| {
@@ -7675,8 +7774,9 @@ impl eframe::App for App {
                 (Page::Live, Command::Sessions),
                 (Page::Files, Command::ShowFiles),
                 (Page::Forwards, Command::ShowForwards),
-                (Page::KnownHosts, Command::ShowKnownHosts),
                 (Page::Scripts, Command::ShowScripts),
+                (Page::KnownHosts, Command::ShowKnownHosts),
+                (Page::ConnectionLog, Command::ShowConnectionLog),
                 (Page::Themes, Command::ShowThemes),
                 (Page::Palette, Command::Palette),
             ]
@@ -8082,6 +8182,13 @@ pub fn resolve_destination(
         && let Ok(p) = sftp_profile(arg, profiles, ssh_config, default_user)
     {
         return p;
+    }
+    if arg
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("ssh://"))
+        && let Ok(crate::links::Target::Ssh(d)) = crate::links::classify(arg)
+    {
+        return resolve_destination(&d.text(), profiles, ssh_config, default_user);
     }
     if let Some(h) = ssh_config.resolve(arg) {
         return h.profile;

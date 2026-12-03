@@ -73,6 +73,7 @@ mod tmux_keys;
 mod tmux_ui;
 mod toolpane;
 mod ui_colours;
+mod url_handlers;
 mod vault;
 mod vault_ui;
 mod view;
@@ -123,6 +124,12 @@ fn main() -> eframe::Result {
                 std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
             }
             "--no-sandbox" => remote::disable_sandbox(),
+            // What follows is the destination even if it starts with a
+            // dash: an `ssh://` link from the system is passed this way.
+            "--" => {
+                destination = args.next();
+                break;
+            }
             "--remove-sandbox-profile" => {
                 let code = remote::remove_sandbox_profile();
                 std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
