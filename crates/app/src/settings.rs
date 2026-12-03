@@ -154,6 +154,11 @@ pub struct Settings {
     /// printed in an agent's pane is forwarded through the connection and
     /// offered to open here (FeroSSH's port previews).
     pub agent_web_servers: bool,
+    /// Settings › Offer to forward web servers (FeroSSH's port previews,
+    /// asked in a popup): an address on the server's own machine
+    /// (`http://0.0.0.0:8080/`) printed in any terminal is offered to be
+    /// forwarded through the connection and opened in the browser here.
+    pub offer_web_servers: bool,
     /// Session › Coding agents › Log agent panes: an agent's pane is
     /// logged (as Session › Log this session) from when it starts.
     pub agent_log: bool,
@@ -283,6 +288,7 @@ impl Default for Settings {
             kitty_keyboard: false,
             agent_confirm_production: true,
             agent_web_servers: false,
+            offer_web_servers: true,
             agent_log: false,
             agent_answer_from_notification: false,
             find_regex: false,

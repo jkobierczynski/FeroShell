@@ -389,6 +389,10 @@ enum Modal {
     /// Forward web servers they start: an agent's web server listens
     /// here now. Agent tab title, its port there, the address here.
     OpenAgentWebServer(String, u16, String),
+    /// Settings › Offer to forward web servers: a terminal printed the
+    /// address of a web server on its server. Tab, `user@host`, the
+    /// server.
+    OfferWebServer(u64, String, crate::coding_agents::LocalUrl),
     /// Answer from the notification: tab, agent, host, the question.
     AnswerAgent(u64, String, String, crate::coding_agents::Question),
     /// Session › tmux › Switch tmux session.
@@ -421,6 +425,7 @@ struct MenuTicks {
     status_bar: bool,
     notifications: bool,
     bell: bool,
+    web_offer: bool,
     timestamps: bool,
     highlight: bool,
     share: bool,
@@ -443,6 +448,11 @@ const DIVIDER_GAP: f32 = 1.0;
 const PANE_INSET: f32 = 3.0;
 /// Seconds a dragged pane rests over a tab before that tab is shown.
 const TAB_HOVER_SHOW: f64 = 0.6;
+/// How often a busy terminal's screen is read for web servers.
+const WEB_SCAN_EVERY: Duration = Duration::from_millis(300);
+/// How long a web server's forward may take to listen here before the
+/// browser is given up on (FeroSSH's `PREVIEW_WAIT`).
+const WEB_FORWARD_WAIT: Duration = Duration::from_secs(30);
 
 /// View › Theme: the themes in columns by group (as in FeroSSH), the one
 /// in use ticked; resting on one shows it on the focused pane.
@@ -3562,46 +3572,92 @@ impl App {
                     },
                 ));
         }
-        // A forward that listens now is offered, one at a time.
-        let mut failed = Vec::new();
-        if self.modal.is_none() {
-            'offer: for t in &mut self.tabs {
-                if t.attn.web.iter().all(|(_, offered)| *offered) {
+        // Forwards that listen now are opened (or offered, for an agent's),
+        // and a web server a terminal printed is offered: one popup at a
+        // time.
+        let mut notes = Vec::new();
+        let now = Instant::now();
+        for t in &mut self.tabs {
+            if !t
+                .attn
+                .web
+                .iter()
+                .any(|w| matches!(w.state, crate::attention::WebState::Forwarding { .. }))
+            {
+                continue;
+            }
+            let title = t.title();
+            let forwards = t.session.forwards();
+            for w in &mut t.attn.web {
+                let crate::attention::WebState::Forwarding {
+                    bind_port,
+                    since,
+                    open_now,
+                } = w.state
+                else {
                     continue;
-                }
-                let title = t.title();
-                let forwards = t.session.forwards();
-                for (u, offered) in t.attn.web.iter_mut().filter(|(_, o)| !*o) {
-                    let state = forwards.iter().find_map(|f| match &f.forward {
-                        fero_core::forward::Forward::Local {
-                            host,
-                            port,
-                            bind_port: 0,
-                            ..
-                        } if *host == u.host && *port == u.port => Some(f.state.clone()),
-                        _ => None,
-                    });
-                    match state {
-                        Some(crate::forwards::FwdState::Listening(on)) => {
-                            *offered = true;
-                            let here = on.split(", ").next().unwrap_or(&on).to_owned();
-                            let scheme = if u.https { "https" } else { "http" };
-                            self.modal = Some(Modal::OpenAgentWebServer(
-                                title,
-                                u.port,
-                                format!("{scheme}://{here}/"),
-                            ));
-                            break 'offer;
-                        }
-                        Some(crate::forwards::FwdState::Failed(why)) => {
-                            *offered = true;
-                            failed.push(format!("Port {} not forwarded: {why}", u.port));
-                        }
-                        _ => {}
+                };
+                let u = &w.url;
+                let state = forwards.iter().find_map(|f| match &f.forward {
+                    fero_core::forward::Forward::Local {
+                        bind_port: b,
+                        host,
+                        port,
+                        ..
+                    } if *b == bind_port && *host == u.host && *port == u.port => {
+                        Some(f.state.clone())
                     }
+                    _ => None,
+                });
+                match state {
+                    Some(crate::forwards::FwdState::Listening(on)) => {
+                        let here = on.split(", ").next().unwrap_or(&on).to_owned();
+                        let scheme = if u.https { "https" } else { "http" };
+                        let url = format!("{scheme}://{here}/");
+                        if open_now {
+                            self.actions.push(Action::FollowLink(url));
+                        } else if self.modal.is_none() {
+                            self.modal =
+                                Some(Modal::OpenAgentWebServer(title.clone(), u.port, url));
+                        } else {
+                            continue;
+                        }
+                        w.state = crate::attention::WebState::Done;
+                    }
+                    Some(crate::forwards::FwdState::Failed(why)) => {
+                        w.state = crate::attention::WebState::Done;
+                        notes.push(format!("Port {} was not forwarded: {why}", u.port));
+                    }
+                    _ if now.duration_since(since) >= WEB_FORWARD_WAIT => {
+                        w.state = crate::attention::WebState::Done;
+                        notes.push(format!(
+                            "The forward of port {} did not start listening here, so the \
+                             browser was not opened. Tools › Port forwards shows it.",
+                            u.port
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
+        if self.modal.is_none()
+            && let Some((id, who, u)) = self.tabs.iter().find_map(|t| {
+                let w = t
+                    .attn
+                    .web
+                    .iter()
+                    .find(|w| w.state == crate::attention::WebState::Ask)?;
+                let who = if t.profile.user.is_empty() {
+                    t.profile.name.clone()
+                } else {
+                    format!("{}@{}", t.profile.user, t.profile.name)
+                };
+                Some((t.id, who, w.url.clone()))
+            })
+        {
+            self.modal = Some(Modal::OfferWebServer(id, who, u));
+        }
+        let failed = notes;
         for f in failed {
             self.toast(f);
         }
@@ -3625,6 +3681,39 @@ impl App {
         {
             self.modal = Some(Modal::AnswerAgent(id, agent, host, q));
         }
+    }
+
+    /// Settings › Offer to forward web servers was answered for tab `id`'s
+    /// web server `u`: forwarded from the same port here when it is free
+    /// (any other otherwise), to open once it listens; or left alone.
+    fn web_server_answer(&mut self, id: u64, u: &crate::coding_agents::LocalUrl, yes: bool) {
+        let Some(i) = self.tab_index(id) else { return };
+        let tab = &mut self.tabs[i];
+        let Some(w) = tab.attn.web.iter_mut().find(|w| w.url.port == u.port) else {
+            return;
+        };
+        if !yes {
+            w.state = crate::attention::WebState::Done;
+            return;
+        }
+        let bind_port = if std::net::TcpListener::bind(("127.0.0.1", u.port)).is_ok() {
+            u.port
+        } else {
+            0
+        };
+        w.state = crate::attention::WebState::Forwarding {
+            bind_port,
+            since: Instant::now(),
+            open_now: true,
+        };
+        tab.session.forward_command(crate::forwards::FwdCmd::Add(
+            fero_core::forward::Forward::Local {
+                bind_address: "127.0.0.1".to_owned(),
+                bind_port,
+                host: u.host.clone(),
+                port: u.port,
+            },
+        ));
     }
 
     /// Answers agent tab `id`'s question `asked`, if it still shows it.
@@ -4333,6 +4422,7 @@ impl App {
             status_bar: st.status_bar,
             notifications: st.desktop_notifications,
             bell: st.bell_notifies,
+            web_offer: st.offer_web_servers,
             timestamps: st.log_timestamps,
             highlight: st.highlight,
             share: st.share_connections,
@@ -4547,6 +4637,12 @@ impl App {
                     );
                 ui.checkbox(&mut ticks.notifications, "Desktop notifications");
                 ui.checkbox(&mut ticks.bell, "Notify on the bell too");
+                ui.checkbox(&mut ticks.web_offer, "Offer to forward web servers")
+                    .on_hover_text(
+                        "A terminal that prints the address of a web server on its server \
+                         (http://0.0.0.0:8080/) asks whether to forward that port to this PC \
+                         and open it in the browser",
+                    );
                 ui.separator();
                 act(
                     ui,
@@ -5511,6 +5607,7 @@ impl App {
         st.desktop_notifications = ticks.notifications;
         st.status_bar = ticks.status_bar;
         st.bell_notifies = ticks.bell;
+        st.offer_web_servers = ticks.web_offer;
         st.log_timestamps = ticks.timestamps;
         st.highlight = ticks.highlight;
         st.share_connections = ticks.share;
@@ -6572,50 +6669,90 @@ impl App {
         let mut working = false;
         // Session › Coding agents options at work on agent tabs.
         let st = &self.settings.settings;
-        let (agent_log, agent_web, agent_answer) = (
+        let (agent_log, agent_web, agent_answer, offer_web) = (
             st.agent_log,
             st.agent_web_servers,
             st.agent_answer_from_notification && desktop,
+            st.offer_web_servers,
         );
         let mut to_log = Vec::new();
         let mut to_forward = Vec::new();
         let mut to_ask = Vec::new();
+        let mut web_rescan = false;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let in_view = focused && Some(tab.group) == shown_group;
             if in_view {
                 tab.attn.wants_you = None;
             }
             let agent = tab.session.tmux_agent();
+            // Web servers it printed: an agent's are forwarded at once
+            // (Forward web servers they start), any other terminal's are
+            // offered in a popup (Offer to forward web servers).
+            let agent_scan = agent.is_some() && agent_web;
+            let offer_scan = offer_web
+                && tab.profile.kind == fero_core::config::Kind::Terminal
+                && matches!(tab.session.status(), Status::Connected(_));
+            if agent_scan || offer_scan {
+                let last = tab.session.last_output();
+                let new = last.is_some() && last != tab.attn.web_seen;
+                let due = tab
+                    .attn
+                    .web_scanned
+                    .is_none_or(|t| now.duration_since(t) >= WEB_SCAN_EVERY);
+                web_rescan |= new && !due;
+                if new && due {
+                    tab.attn.web_seen = last;
+                    tab.attn.web_scanned = Some(now);
+                    let lines = tab.session.terminal().screen_lines();
+                    let urls = crate::coding_agents::local_urls(&lines.join("\n"));
+                    let mut forwards = None;
+                    for u in urls {
+                        if tab.attn.web.len() >= crate::coding_agents::MAX_WEB_SERVERS
+                            || tab.attn.web.iter().any(|w| w.url.port == u.port)
+                        {
+                            continue;
+                        }
+                        // One forwarded already (by hand, or for another
+                        // pane of this connection) is not offered again.
+                        let forwards = forwards.get_or_insert_with(|| tab.session.forwards());
+                        let known = forwards.iter().any(|f| {
+                            matches!(&f.forward, fero_core::forward::Forward::Local { host, port, .. }
+                                if *port == u.port && (host == &u.host || host == "localhost" || host == "127.0.0.1"))
+                        });
+                        let state = if known {
+                            crate::attention::WebState::Done
+                        } else if agent_scan {
+                            to_forward.push((tab.id, u.clone()));
+                            crate::attention::WebState::Forwarding {
+                                bind_port: 0,
+                                since: now,
+                                open_now: false,
+                            }
+                        } else {
+                            crate::attention::WebState::Ask
+                        };
+                        tab.attn
+                            .web
+                            .push(crate::attention::WebServer { url: u, state });
+                    }
+                }
+            }
             if let Some(name) = &agent {
                 if agent_log && !tab.attn.logged {
                     tab.attn.logged = true;
                     to_log.push(tab.id);
                 }
-                // Read its screen when it changed and an option looks; for
-                // a question, also when it went out of view showing one.
+                // A question it shows when it went out of view, read once
+                // per change of its output.
                 let last = tab.session.last_output();
-                let changed = last != tab.attn.seen;
-                let ask = agent_answer && !in_view && last != tab.attn.question_seen;
-                if (changed && agent_web) || ask {
+                if agent_answer && !in_view && last != tab.attn.question_seen {
+                    tab.attn.question_seen = last;
                     let lines = tab.session.terminal().screen_lines();
-                    if agent_web {
-                        for u in crate::coding_agents::local_urls(&lines.join("\n")) {
-                            if tab.attn.web.len() < crate::coding_agents::MAX_WEB_SERVERS
-                                && !tab.attn.web.iter().any(|(w, _)| w.port == u.port)
-                            {
-                                tab.attn.web.push((u.clone(), false));
-                                to_forward.push((tab.id, u));
-                            }
-                        }
-                    }
-                    if ask {
-                        tab.attn.question_seen = last;
-                        let q = crate::coding_agents::question(&lines);
-                        if q.is_some() && q != tab.attn.question {
-                            tab.attn.question.clone_from(&q);
-                            if let Some(q) = q {
-                                to_ask.push((tab.id, name.clone(), q));
-                            }
+                    let q = crate::coding_agents::question(&lines);
+                    if q.is_some() && q != tab.attn.question {
+                        tab.attn.question.clone_from(&q);
+                        if let Some(q) = q {
+                            to_ask.push((tab.id, name.clone(), q));
                         }
                     }
                 }
@@ -6706,7 +6843,23 @@ impl App {
                 }
             }
         }
+        let had_modal = self.modal.is_some();
         self.agent_options(to_log, to_forward, to_ask);
+        // A popup it opened shows at once; web servers still to read,
+        // ask about or wait on are looked at again shortly.
+        if !had_modal && self.modal.is_some() {
+            ctx.request_repaint();
+        }
+        if web_rescan
+            || self.tabs.iter().any(|t| {
+                t.attn
+                    .web
+                    .iter()
+                    .any(|w| w.state != crate::attention::WebState::Done)
+            })
+        {
+            ctx.request_repaint_after(WEB_SCAN_EVERY);
+        }
         // A stretch of work is told when it goes quiet: frames come to look.
         if working {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -7233,6 +7386,27 @@ impl App {
                         true
                     }
                     Some(false) => true,
+                    None => false,
+                }
+            }
+            Modal::OfferWebServer(id, who, u) => {
+                let (id, u) = (*id, u.clone());
+                match dialogs::confirm(
+                    ctx,
+                    "offer-web-server",
+                    "Forward the web server?",
+                    &format!(
+                        "{} is listening on {who}. Forward it through the connection to \
+                         this PC and open it in the browser? (Tools › Port forwards \
+                         lists the forward.)",
+                        u.shown
+                    ),
+                    "Forward and open",
+                ) {
+                    Some(yes) => {
+                        self.web_server_answer(id, &u, yes);
+                        true
+                    }
                     None => false,
                 }
             }
