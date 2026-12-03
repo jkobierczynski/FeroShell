@@ -338,6 +338,7 @@ mod tests {
                     id: WindowId(*id),
                     index: *id,
                     name: format!("w{id}"),
+                    named: false,
                     layout: Layout::parse(layout),
                     active_pane: Layout::parse(layout).and_then(|l| l.panes().first().copied()),
                 })

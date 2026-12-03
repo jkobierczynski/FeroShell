@@ -6756,7 +6756,20 @@ impl App {
                 }
                 Action::SetName(id, name) => {
                     if let Some(t) = self.any_tab_mut(id) {
-                        t.name = name;
+                        // A tmux window: the name goes to tmux (as in
+                        // FeroSSH), so other clients see it and a name given
+                        // there later shows here too. Not in someone else's
+                        // session.
+                        match t.session.tmux_link() {
+                            Some(w) if t.session.tmux_joined().is_none() => {
+                                t.session.tmux_command(TmuxCmd::RenameWindow(
+                                    w,
+                                    name.unwrap_or_default(),
+                                ));
+                                t.name = None;
+                            }
+                            _ => t.name = name,
+                        }
                     }
                 }
                 Action::Hide(id) => {

@@ -416,6 +416,9 @@ pub struct TmuxWindow {
     pub index: u32,
     /// Name (sanitised).
     pub name: String,
+    /// The name was given (`rename-window`, here or elsewhere), not tmux's
+    /// automatic one after the program running.
+    pub named: bool,
     /// Layout, once known.
     pub layout: Option<Layout>,
     /// Active pane.
@@ -508,6 +511,9 @@ pub enum TmuxCmd {
     StopSharing,
     /// Forget a pane's scrollback in tmux too.
     ClearHistory(PaneId),
+    /// Name a window; an empty name gives it back to tmux's automatic
+    /// name.
+    RenameWindow(WindowId, String),
 }
 
 /// How long a typed Share or Join line waits for control mode to start;
@@ -607,6 +613,8 @@ struct Shared {
     serial: u64,
     /// Shell integration marks of the shell (`None`) and each tmux pane.
     scanners: Mutex<HashMap<Option<PaneId>, crate::shell::Scanner>>,
+    /// The titles tmux panes' programs set (OSC 0 and 2).
+    pane_titles: Mutex<HashMap<PaneId, String>>,
     /// The shell's output since [`SessionHandle::take_tap`], while a
     /// script waits for text (`None`: not kept).
     tap: Mutex<Option<Vec<u8>>>,
@@ -660,6 +668,7 @@ impl Shared {
             log,
             serial: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             scanners: Mutex::new(HashMap::new()),
+            pane_titles: Mutex::new(HashMap::new()),
             tap: Mutex::new(None),
             keys_typed: AtomicU64::new(0),
             sharing: Mutex::new(Sharing::default()),
@@ -1023,13 +1032,21 @@ impl SessionHandle {
         }
     }
 
-    /// Window title set by the server (sanitised), if any.
+    /// Window title set by the server (sanitised), if any. For a tmux
+    /// window, as FeroSSH: the name given to the window (`rename-window`,
+    /// here or elsewhere), else the title its program set, else tmux's
+    /// automatic name (the program running).
     #[must_use]
     pub fn title(&self) -> Option<String> {
-        if let Some((w, _)) = self.link {
-            return lock(&self.shared.tmux)
-                .as_ref()
-                .and_then(|v| v.window(w).map(|w| w.name.clone()));
+        if let Some((w, pane)) = self.link {
+            let view = lock(&self.shared.tmux);
+            let window = view.as_ref().and_then(|v| v.window(w))?;
+            if window.named {
+                return Some(window.name.clone());
+            }
+            let pane = window.active_pane.unwrap_or(pane);
+            let titles = lock(&self.shared.pane_titles);
+            return window_title(window, titles.get(&pane).map(String::as_str));
         }
         lock(&self.shared.title).clone()
     }
@@ -2316,6 +2333,7 @@ async fn run(
         if ctl.is_some() {
             *lock(&shared.tmux) = None;
             lock(&shared.panes).clear();
+            lock(&shared.pane_titles).clear();
         }
         return Err(Failure::Dropped(end_text(&end)));
     }
@@ -2329,6 +2347,7 @@ async fn run(
         // a reconnect, drop the panes.
         *lock(&shared.tmux) = None;
         lock(&shared.panes).clear();
+        lock(&shared.pane_titles).clear();
     }
     Ok(match exit {
         _ if escaped => "closed with the escape sequence".into(),
@@ -2653,8 +2672,18 @@ fn feed_terminal(
     }
     for e in events {
         match e {
-            TerminalEvent::Title(s) if !pane => *lock(&shared.title) = Some(s),
-            TerminalEvent::ResetTitle if !pane => *lock(&shared.title) = None,
+            TerminalEvent::Title(s) => match pane_id {
+                None => *lock(&shared.title) = Some(s),
+                Some(p) => {
+                    lock(&shared.pane_titles).insert(p, s);
+                }
+            },
+            TerminalEvent::ResetTitle => match pane_id {
+                None => *lock(&shared.title) = None,
+                Some(p) => {
+                    lock(&shared.pane_titles).remove(&p);
+                }
+            },
             TerminalEvent::Bell => shared.bell.store(true, Ordering::Relaxed),
             TerminalEvent::ClipboardWrite(s) => *lock(&shared.clipboard) = Some(s),
             _ => {}
@@ -2677,6 +2706,7 @@ fn start_control(terminal: &Mutex<Terminal>, shared: &Shared, cfg: &SessionConfi
     };
     *lock(&shared.tmux) = Some(TmuxView::default());
     lock(&shared.panes).clear();
+    lock(&shared.pane_titles).clear();
     {
         // A Share or Join typed lately is this control mode.
         let mut sh = lock(&shared.sharing);
@@ -2698,6 +2728,7 @@ fn end_control(terminal: &Mutex<Terminal>, shared: &Shared) -> Option<Vec<u8>> {
     *lock(&shared.tmux) = None;
     *lock(&shared.tmux_session) = None;
     lock(&shared.panes).clear();
+    lock(&shared.pane_titles).clear();
     // The reason is sanitised by fero-core.
     let reason = lock(&shared.tmux_exit)
         .take()
@@ -2769,6 +2800,17 @@ fn shared_text(session: &str, socket: &str, asked: &ShareAsked) -> String {
     )
 }
 
+/// A tmux window's tab title: the name given to it, else the title its
+/// (active) pane's program set, else tmux's automatic name.
+fn window_title(window: &TmuxWindow, own: Option<&str>) -> Option<String> {
+    if window.named {
+        return Some(window.name.clone());
+    }
+    own.filter(|t| !t.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| Some(window.name.clone()).filter(|n| !n.is_empty()))
+}
+
 /// tmux before 3.0 has no `send-keys -H`, so typing would not work.
 fn tmux_too_old(version: &str) -> bool {
     let digits: String = version
@@ -2800,6 +2842,7 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
         }
         TmuxCmd::SetOption(name, value) => c.set_option(&name, &value),
         TmuxCmd::ClearHistory(p) => c.clear_history(p),
+        TmuxCmd::RenameWindow(w, name) => c.rename_window(w, &name),
         TmuxCmd::StopSharing => {
             c.stop_sharing();
         }
@@ -2817,6 +2860,7 @@ fn publish(c: &Controller, shared: &Shared) {
             id: w.id,
             index: w.index,
             name: w.name.clone(),
+            named: w.named,
             layout: w.layout.clone(),
             active_pane: w.active_pane,
         })
@@ -2876,6 +2920,7 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
                 };
             }
             lock(&shared.panes).clear();
+            lock(&shared.pane_titles).clear();
             // For the tmux keybindings (each session has its own prefix).
             c.read_keys();
         }
@@ -2894,6 +2939,7 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
                 .flat_map(Layout::panes)
                 .collect();
             lock(&shared.panes).retain(|p, _| live.contains(p));
+            lock(&shared.pane_titles).retain(|p, _| live.contains(p));
         }
         E::Layout { window, layout } => {
             {
@@ -3671,6 +3717,35 @@ impl crate::agent::SecurityKeyUi for UiSecurityKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tmux_tab_shows_the_given_name_then_the_programs_title() {
+        let w = |name: &str, named| TmuxWindow {
+            id: WindowId(1),
+            index: 1,
+            name: name.into(),
+            named,
+            layout: None,
+            active_pane: None,
+        };
+        assert_eq!(
+            window_title(&w("db", true), Some("vim x")).as_deref(),
+            Some("db")
+        );
+        assert_eq!(
+            window_title(&w("vim", false), Some("vim x")).as_deref(),
+            Some("vim x")
+        );
+        assert_eq!(
+            window_title(&w("vim", false), Some(" ")).as_deref(),
+            Some("vim")
+        );
+        assert_eq!(
+            window_title(&w("bash", false), None).as_deref(),
+            Some("bash")
+        );
+        assert_eq!(window_title(&w("", false), None), None);
+    }
 
     /// The password source ([`crate::passwordcmd`]) against an in-process
     /// russh server: an unprivileged OpenSSH server cannot check passwords.
