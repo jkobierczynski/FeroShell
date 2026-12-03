@@ -110,6 +110,9 @@ pub struct Habits {
     /// A right click pastes; Shift+right click (or a right click on a
     /// link) still brings up the menu.
     pub right_click_paste: bool,
+    /// Settings › Font ligatures: cells are shaped together, so a font's
+    /// ligatures join them.
+    pub ligatures: bool,
 }
 
 /// An extra entry for a terminal's context menu, set by the window before
@@ -433,7 +436,7 @@ impl TerminalView {
             marks,
             &self.theme,
         );
-        paint(ui.painter(), &frame, area, cell, font);
+        paint(ui.painter(), &frame, area, cell, font, habits.ligatures);
         self.ghost = self.find_ghost(session, &frame, focused);
         if let (Some(g), Some(c)) = (&self.ghost, &frame.cursor) {
             paint_ghost(
@@ -1501,7 +1504,61 @@ fn cell_rect(area: Rect, cell: Vec2, ppp: f32, col: usize, row: usize, cols: usi
     )
 }
 
-fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &FontId) {
+/// The layout of `run`. egui shapes text with the font's features on;
+/// without Settings › Font ligatures the terminal fonts are loaded with
+/// their ligature features taken out ([`crate::fonts::install`]), so a run
+/// is simply laid out whole. With ligatures the cursor's cell is shaped
+/// apart: a ligature never runs under the cursor (as in FeroSSH; colour
+/// changes and the selection already end a run).
+fn shaped(
+    run: &crate::render::Run,
+    ligatures: bool,
+    cursor: Option<usize>,
+    format: TextFormat,
+) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    if !ligatures {
+        job.append(&run.text, 0.0, format);
+        return job;
+    }
+    for part in pieces(run, cursor) {
+        let start = job.text.len();
+        job.text.push_str(&run.text[part]);
+        // Sections of their own: `append` would merge equal formats.
+        job.sections.push(egui::text::LayoutSection {
+            leading_space: 0.0,
+            byte_range: egui::text::ByteIndex(start)..egui::text::ByteIndex(job.text.len()),
+            format: format.clone(),
+        });
+    }
+    job
+}
+
+/// The parts of `run` (byte ranges of its text) shaped apart with
+/// ligatures on: the whole run, but the cursor's cell on its own.
+fn pieces(run: &crate::render::Run, cursor: Option<usize>) -> Vec<std::ops::Range<usize>> {
+    let end = run.text.len();
+    let mut cuts = vec![0, end];
+    if let Some(i) = cursor
+        .and_then(|c| c.checked_sub(run.col))
+        .filter(|i| *i < run.starts.len())
+    {
+        cuts.push(run.starts[i]);
+        cuts.push(run.starts.get(i + 1).copied().unwrap_or(end));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2).map(|w| w[0]..w[1]).collect()
+}
+
+fn paint(
+    painter: &egui::Painter,
+    frame: &Frame,
+    area: Rect,
+    cell: Vec2,
+    font: &FontId,
+    ligatures: bool,
+) {
     painter.rect_filled(area, CornerRadius::ZERO, color(frame.background));
     let ppp = painter.ctx().pixels_per_point();
     for (row, runs) in frame.lines.iter().enumerate() {
@@ -1528,19 +1585,20 @@ fn paint(painter: &egui::Painter, frame: &Frame, area: Rect, cell: Vec2, font: &
                     Stroke::NONE
                 }
             };
-            let mut job = LayoutJob::default();
-            job.append(
-                &run.text,
-                0.0,
-                TextFormat {
-                    font_id: font.clone(),
-                    color: fg,
-                    italics: run.style.italic,
-                    underline: line(run.style.underline),
-                    strikethrough: line(run.style.strike),
-                    ..Default::default()
-                },
-            );
+            let format = TextFormat {
+                font_id: font.clone(),
+                color: fg,
+                italics: run.style.italic,
+                underline: line(run.style.underline),
+                strikethrough: line(run.style.strike),
+                ..Default::default()
+            };
+            let cursor = frame
+                .cursor
+                .as_ref()
+                .filter(|c| c.row == row)
+                .map(|c| c.col);
+            let job = shaped(run, ligatures, cursor, format);
             let galley = painter.layout_job(job);
             let pos = Pos2::new(x, y);
             if run.style.bold {
@@ -1649,6 +1707,61 @@ fn map_key(key: EKey, m: Modifiers) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(col: usize, cells: &[&str]) -> crate::render::Run {
+        let mut text = String::new();
+        let mut starts = Vec::new();
+        for c in cells {
+            starts.push(text.len());
+            text.push_str(c);
+        }
+        crate::render::Run {
+            col,
+            cols: cells.len(),
+            text,
+            starts,
+            style: crate::render::Style {
+                fg: crate::render::Rgb(0, 0, 0),
+                bg: crate::render::Rgb(0, 0, 0),
+                bold: false,
+                italic: false,
+                underline: false,
+                strike: false,
+            },
+            wide: false,
+        }
+    }
+
+    #[test]
+    fn with_ligatures_only_the_cursor_cell_is_shaped_apart() {
+        // "a->b" at column 10; "e\u{301}" is a cell with a combining mark.
+        let r = run(10, &["a", "-", ">", "e\u{301}", "b"]);
+        let parts = |cursor| {
+            pieces(&r, cursor)
+                .into_iter()
+                .map(|p| r.text[p].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parts(None), ["a->e\u{301}b"]);
+        assert_eq!(parts(Some(12)), ["a-", ">", "e\u{301}b"]);
+        assert_eq!(parts(Some(13)), ["a->", "e\u{301}", "b"]);
+        assert_eq!(parts(Some(10)), ["a", "->e\u{301}b"]);
+        assert_eq!(parts(Some(14)), ["a->e\u{301}", "b"]);
+        // Elsewhere on the row: the run whole.
+        assert_eq!(parts(Some(9)), ["a->e\u{301}b"]);
+        assert_eq!(parts(Some(15)), ["a->e\u{301}b"]);
+    }
+
+    #[test]
+    fn sections_are_kept_apart_and_only_with_ligatures() {
+        let r = run(0, &["-", ">", "x"]);
+        let format = TextFormat::default();
+        let on = shaped(&r, true, Some(1), format.clone());
+        assert_eq!(on.text, "->x");
+        assert_eq!(on.sections.len(), 3);
+        let off = shaped(&r, false, Some(1), format);
+        assert_eq!(off.sections.len(), 1);
+    }
 
     #[test]
     fn cell_rects_sit_on_whole_pixels_and_touch() {

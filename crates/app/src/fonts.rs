@@ -80,7 +80,12 @@ pub fn set_sizes(ctx: &egui::Context) {
 /// # Errors
 /// A message if the font was not found; egui's built-in monospace font is
 /// used then.
-pub fn install(ctx: &egui::Context, family: &str, panes: &[String]) -> Result<(), String> {
+pub fn install(
+    ctx: &egui::Context,
+    family: &str,
+    panes: &[String],
+    ligatures: bool,
+) -> Result<(), String> {
     let mut defs = egui::FontDefinitions::default();
     if let Some(ui) = ui_font() {
         defs.font_data.insert("ui".into(), ui);
@@ -89,7 +94,7 @@ pub fn install(ctx: &egui::Context, family: &str, panes: &[String]) -> Result<()
             .or_default()
             .insert(0, "ui".into());
     }
-    let result = load(family).map(|data| {
+    let result = load(family, ligatures).map(|data| {
         defs.font_data
             .insert("terminal".into(), std::sync::Arc::new(data));
         defs.families
@@ -106,7 +111,7 @@ pub fn install(ctx: &egui::Context, family: &str, panes: &[String]) -> Result<()
         .cloned()
         .unwrap_or_default();
     for name in panes {
-        if let Ok(data) = load(name) {
+        if let Ok(data) = load(name, ligatures) {
             let key = format!("{PANE_PREFIX}{name}");
             defs.font_data
                 .insert(key.clone(), std::sync::Arc::new(data));
@@ -245,7 +250,9 @@ pub fn installed(family: &str) -> bool {
         .contains(&family.trim().to_lowercase())
 }
 
-fn load(family: &str) -> Result<egui::FontData, String> {
+/// The system font `family`; without `ligatures`, with its ligature
+/// features taken out (see [`without_ligatures`]).
+fn load(family: &str, ligatures: bool) -> Result<egui::FontData, String> {
     let mut collection = fontique::Collection::new(fontique::CollectionOptions {
         shared: false,
         system_fonts: true,
@@ -254,14 +261,136 @@ fn load(family: &str) -> Result<egui::FontData, String> {
     let info = collection.family_by_name(family).ok_or_else(missing)?;
     let font = info.default_font().ok_or_else(missing)?;
     let blob = font.load(None).ok_or_else(missing)?;
-    let mut data = egui::FontData::from_owned(blob.data().to_vec());
+    let mut bytes = blob.data().to_vec();
+    if !ligatures {
+        without_ligatures(&mut bytes);
+    }
+    let mut data = egui::FontData::from_owned(bytes);
     data.index = font.index();
     Ok(data)
+}
+
+/// The features that join characters in programming fonts: contextual
+/// alternates (Fira Code's and JetBrains Mono's arrows), standard,
+/// discretionary and contextual ligatures. Required ligatures (`rlig`,
+/// for scripts that need them) stay.
+const LIGATURE_FEATURES: [&[u8; 4]; 4] = [b"calt", b"liga", b"dlig", b"clig"];
+
+/// Take a font's ligatures out, in place: egui's shaper (harfrust) applies
+/// a font's default features and has no way to turn one off, so the
+/// [`LIGATURE_FEATURES`] in its `GSUB` table get a tag no shaper asks for
+/// (the first letter upper case). Each font of a collection is done. A
+/// font that cannot be read as OpenType is left as it is; nothing outside
+/// the four tag bytes changes, so the font stays valid (table checksums
+/// are not checked by font readers).
+pub fn without_ligatures(font: &mut [u8]) -> usize {
+    let u16_at = |b: &[u8], at: usize| -> Option<usize> {
+        b.get(at..at + 2)
+            .map(|s| usize::from(u16::from_be_bytes([s[0], s[1]])))
+    };
+    let u32_at = |b: &[u8], at: usize| -> Option<usize> {
+        b.get(at..at + 4)
+            .and_then(|s| usize::try_from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])).ok())
+    };
+    // The offset tables: one, or one per font of a collection.
+    let faces: Vec<usize> = if font.get(..4) == Some(b"ttcf") {
+        let n = u32_at(font, 8).unwrap_or(0).min(256);
+        (0..n).filter_map(|i| u32_at(font, 12 + 4 * i)).collect()
+    } else {
+        vec![0]
+    };
+    let mut changed = 0;
+    let mut done = std::collections::HashSet::new();
+    for face in faces {
+        let Some(tables) = u16_at(font, face + 4) else {
+            continue;
+        };
+        let gsub = (0..tables)
+            .map(|i| face + 12 + 16 * i)
+            .find(|rec| font.get(*rec..rec + 4) == Some(b"GSUB"))
+            .and_then(|rec| u32_at(font, rec + 8));
+        // Fonts of a collection often share one GSUB table.
+        let Some(gsub) = gsub.filter(|g| done.insert(*g)) else {
+            continue;
+        };
+        let Some(list) = u16_at(font, gsub + 6).map(|o| gsub + o) else {
+            continue;
+        };
+        let count = u16_at(font, list).unwrap_or(0);
+        for i in 0..count {
+            let tag = list + 2 + 6 * i;
+            if let Some(t) = font.get_mut(tag..tag + 4)
+                && LIGATURE_FEATURES.iter().any(|f| t == f.as_slice())
+            {
+                t[0] = t[0].to_ascii_uppercase();
+                changed += 1;
+            }
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A font with only a table directory and a GSUB table whose feature
+    /// list has `tags`.
+    fn font_with(tags: &[&[u8; 4]]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&[0, 1, 0, 0]); // TrueType
+        f.extend_from_slice(&2u16.to_be_bytes()); // two tables
+        f.extend_from_slice(&[0; 6]);
+        let gsub = 12 + 32;
+        for (tag, offset) in [(b"cmap", 0u32), (b"GSUB", gsub)] {
+            f.extend_from_slice(tag);
+            f.extend_from_slice(&[0; 4]);
+            f.extend_from_slice(&offset.to_be_bytes());
+            f.extend_from_slice(&[0; 4]);
+        }
+        // GSUB 1.0: script list at 10, feature list at 10, lookups at 0.
+        f.extend_from_slice(&[0, 1, 0, 0, 0, 10, 0, 10, 0, 0]);
+        f.extend_from_slice(&u16::try_from(tags.len()).unwrap().to_be_bytes());
+        for t in tags {
+            f.extend_from_slice(*t);
+            f.extend_from_slice(&[0, 0]);
+        }
+        f
+    }
+
+    #[test]
+    fn ligature_features_get_a_tag_no_shaper_asks_for() {
+        let mut f = font_with(&[b"kern", b"calt", b"liga", b"rlig", b"ss01", b"dlig"]);
+        let before = f.clone();
+        assert_eq!(without_ligatures(&mut f), 3);
+        let text = String::from_utf8_lossy(&f);
+        for gone in ["calt", "liga", "dlig"] {
+            assert!(!text.contains(gone), "{gone}");
+        }
+        for kept in ["kern", "rlig", "ss01", "Calt", "Liga", "Dlig"] {
+            assert!(text.contains(kept), "{kept}");
+        }
+        assert_eq!(f.len(), before.len());
+        // Again: nothing left to change.
+        assert_eq!(without_ligatures(&mut f), 0);
+    }
+
+    #[test]
+    fn odd_fonts_are_left_alone() {
+        for mut f in [
+            Vec::new(),
+            vec![0; 3],
+            b"ttcf\0\0\0\0\xff\xff\xff\xff".to_vec(),
+        ] {
+            let was = f.clone();
+            assert_eq!(without_ligatures(&mut f), 0);
+            assert_eq!(f, was);
+        }
+        // A GSUB offset past the end.
+        let mut f = font_with(&[b"liga"]);
+        f[12 + 16 + 8..12 + 16 + 12].copy_from_slice(&9999u32.to_be_bytes());
+        assert_eq!(without_ligatures(&mut f), 0);
+    }
 
     #[test]
     fn every_free_font_has_an_https_page_and_windows_ones_none() {

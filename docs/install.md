@@ -330,6 +330,16 @@ are kept even where they are not installed, and the pane uses the default
 font). Workspaces keep each pane's font. *Save theme for this session* in
 the Theme menu also keeps the pane's font for its session.
 
+**Settings › Font ligatures** (off) joins programming ligatures (`->`,
+`!=`, `===`, `<=`) in fonts that have them, such as Cascadia Code, Fira
+Code and JetBrains Mono, in every terminal pane. Each character keeps its
+cell. The cursor, a selection and colour changes break a ligature into its
+characters, so the character under the cursor is always the one you see.
+Off, the terminal fonts are loaded without their ligature features
+(contextual alternates and standard, discretionary and contextual
+ligatures; required ligatures for scripts that need them stay), and every
+character is drawn on its own. Also in the command palette.
+
 ## Colour themes
 
 **Settings › Theme (this pane)** lists 44 themes in three columns: dark ones (GitHub Dark,

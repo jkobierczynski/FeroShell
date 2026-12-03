@@ -374,6 +374,7 @@ enum Modal {
 #[allow(clippy::struct_excessive_bools)]
 struct MenuTicks {
     copy_on_select: bool,
+    font_ligatures: bool,
     suggest: bool,
     right_click_paste: bool,
     full_screen_key: bool,
@@ -717,6 +718,8 @@ enum Action {
     SaveSelectionScript,
     /// Edit › Right-click pastes, from the palette.
     ToggleRightClickPaste,
+    /// Settings › Font ligatures.
+    ToggleLigatures,
     /// Edit › Clear scrollback.
     ClearScrollback,
     /// Edit › Clear command history: the active terminal's host (`false`)
@@ -912,6 +915,8 @@ pub struct App {
     /// Edit › Stop following at a match, while its bar is open.
     stop_bar: Option<stop_bar::StopBar>,
     font_family: String,
+    /// Whether the fonts egui has were loaded with their ligatures.
+    font_ligatures: bool,
     /// The pane fonts given to egui (with the terminal font), and those
     /// it has now (usable in text: see `fonts::active_pane_fonts`).
     pane_fonts: Vec<String>,
@@ -1131,9 +1136,10 @@ impl App {
         let (settings, settings_warning) = startup.settings;
         let (profiles, profiles_warning) = startup.profiles;
         let font_family = settings.settings.font_family().to_owned();
+        let font_ligatures = settings.settings.font_ligatures;
         let (keymap, key_problems) = Keymap::with_overrides(&settings.settings.key_bindings);
         fonts::set_sizes(egui_ctx);
-        if let Err(e) = fonts::install(egui_ctx, &font_family, &[]) {
+        if let Err(e) = fonts::install(egui_ctx, &font_family, &[], font_ligatures) {
             eprintln!("{e}");
         }
         let themes = crate::theme::Library::load(&startup.paths.config_dir.join("themes"));
@@ -1227,6 +1233,7 @@ impl App {
             sharing: tmux_share::Sharing::default(),
             stop_bar: None,
             font_family,
+            font_ligatures,
             pane_fonts: Vec::new(),
             pane_fonts_active: std::collections::BTreeSet::new(),
             open_links: crate::url_handlers::SCHEMES.map(crate::url_handlers::is_on),
@@ -1616,7 +1623,12 @@ impl App {
             self.pane_fonts.extend(wanted);
             self.pane_fonts.sort();
             self.pane_fonts.dedup();
-            if let Err(e) = fonts::install(ctx, &self.font_family, &self.pane_fonts) {
+            if let Err(e) = fonts::install(
+                ctx,
+                &self.font_family,
+                &self.pane_fonts,
+                self.font_ligatures,
+            ) {
                 self.toast(e);
             }
         }
@@ -3742,6 +3754,7 @@ impl App {
             }
             Command::SaveSelectionScript => Action::SaveSelectionScript,
             Command::RightClickPaste => Action::ToggleRightClickPaste,
+            Command::FontLigatures => Action::ToggleLigatures,
             Command::ClearScrollback => {
                 tab?;
                 Action::ClearScrollback
@@ -3983,6 +3996,7 @@ impl App {
         let st = &self.settings.settings;
         let mut ticks = MenuTicks {
             copy_on_select: st.copy_on_select,
+            font_ligatures: st.font_ligatures,
             suggest: st.command_suggestions,
             right_click_paste: st.right_click_paste,
             full_screen_key: st.full_screen_key,
@@ -4249,6 +4263,13 @@ impl App {
                         }
                     });
                 });
+                ui.checkbox(&mut ticks.font_ligatures, "Font ligatures")
+                    .on_hover_text(
+                        "Joins programming ligatures (->, !=, ===) in fonts that have them, \
+                         such as Cascadia Code, Fira Code and JetBrains Mono, in every \
+                         terminal pane. Each character keeps its cell; the cursor, a \
+                         selection and colour changes break a ligature into its characters.",
+                    );
                 ui.add_enabled_ui(has_tab, |ui| {
                     ui.menu_button("Theme (this pane)", |ui| {
                         theme_menu_open = true;
@@ -4958,6 +4979,7 @@ impl App {
         self.actions.append(&mut pushed);
         let st = &mut self.settings.settings;
         st.copy_on_select = ticks.copy_on_select;
+        st.font_ligatures = ticks.font_ligatures;
         st.command_suggestions = ticks.suggest;
         st.right_click_paste = ticks.right_click_paste;
         st.full_screen_key = ticks.full_screen_key;
@@ -5643,6 +5665,7 @@ impl App {
         let habits = crate::view::Habits {
             copy_on_select: self.settings.settings.copy_on_select,
             right_click_paste: self.settings.settings.right_click_paste,
+            ligatures: self.settings.settings.font_ligatures,
         };
         let histories = self
             .settings
@@ -6923,6 +6946,16 @@ impl App {
                         );
                     }
                 }
+                Action::ToggleLigatures => {
+                    let st = &mut self.settings.settings;
+                    st.font_ligatures = !st.font_ligatures;
+                    let on = st.font_ligatures;
+                    self.toast(if on {
+                        "Font ligatures on (in fonts that have them)"
+                    } else {
+                        "Font ligatures off: each character on its own"
+                    });
+                }
                 Action::ToggleRightClickPaste => {
                     let st = &mut self.settings.settings;
                     st.right_click_paste = !st.right_click_paste;
@@ -7659,11 +7692,18 @@ impl App {
                 self.quitting = true;
             }
         }
-        // Font family changed in the settings.
+        // Font family or ligatures changed in the settings.
         let family = self.settings.settings.font_family().to_owned();
-        if family != self.font_family {
+        let ligatures = self.settings.settings.font_ligatures;
+        if family != self.font_family || ligatures != self.font_ligatures {
             self.font_family = family;
-            if let Err(e) = fonts::install(ctx, &self.font_family, &self.pane_fonts) {
+            self.font_ligatures = ligatures;
+            if let Err(e) = fonts::install(
+                ctx,
+                &self.font_family,
+                &self.pane_fonts,
+                self.font_ligatures,
+            ) {
                 self.toast(e);
             }
         }
