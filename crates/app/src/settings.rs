@@ -124,6 +124,10 @@ pub struct Settings {
     /// a saved connection's or `~/.ssh/config` host's name, or a typed
     /// `[user@]host[:port]` (as FeroSSH keeps them).
     pub recent: Vec<String>,
+    /// Session › Coding agents › Start … in tmux: the agent commands
+    /// offered (FeroSSH's `AgentCommand` lines); empty: `claude`, `codex`
+    /// and `aider`.
+    pub agent_commands: Vec<String>,
     /// The find bar's regular expression option.
     pub find_regex: bool,
     /// The colour theme of terminals with no other theme.
@@ -238,6 +242,7 @@ impl Default for Settings {
             key_bindings: crate::keys::KeyOverrides::new(),
             palette_recent: Vec::new(),
             recent: Vec::new(),
+            agent_commands: Vec::new(),
             find_regex: false,
             theme: crate::theme::DEFAULT.into(),
             theme_rules: crate::theme::ThemeRule::defaults(),

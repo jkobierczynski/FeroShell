@@ -644,6 +644,8 @@ enum Action {
     CopyKey(u64),
     /// Session › tmux › Attach tmux, in this tab's shell.
     AttachTmux(u64),
+    /// Session › Coding agents › Start … in tmux, from this tab.
+    StartAgent(u64, String),
     /// Session › tmux › Switch tmux session: list them and pick.
     TmuxSessions(u64),
     /// Session › tmux › Share this session.
@@ -4752,6 +4754,21 @@ impl App {
                             t.session.tmux_joined(),
                         )
                     });
+                if let Some((tid, _, _, _, joined)) = tmux_tab {
+                    let commands =
+                        crate::coding_agents::commands(&self.settings.settings.agent_commands);
+                    ui.menu_button("Coding agents", |ui| {
+                        for c in commands {
+                            act(
+                                ui,
+                                &format!("Start {c} in tmux"),
+                                None,
+                                joined.is_none(),
+                                Action::StartAgent(tid, c),
+                            );
+                        }
+                    });
+                }
                 if let Some((tid, attached, focus, link, joined)) = tmux_tab {
                     ui.menu_button("tmux", |ui| {
                         act(ui, "Attach tmux", None, !attached, Action::AttachTmux(tid));
@@ -7117,6 +7134,7 @@ impl App {
                         }
                     }
                 }
+                Action::StartAgent(id, command) => self.start_agent(id, &command),
                 Action::AttachTmux(id) => {
                     if let Some(i) = self.tab_index(id) {
                         let t = &self.tabs[i];

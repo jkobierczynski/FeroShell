@@ -18,6 +18,7 @@ mod app;
 mod broadcast;
 mod cast;
 mod checksum;
+mod coding_agents;
 mod connections;
 mod connlog;
 mod connlog_ui;
