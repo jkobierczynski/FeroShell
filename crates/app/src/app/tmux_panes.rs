@@ -470,6 +470,17 @@ impl App {
     /// the same host, else session `agents`, which the shell attaches
     /// ([`crate::coding_agents`]).
     pub(super) fn start_agent(&mut self, from: u64, command: &str) {
+        self.start_agent_in(from, command, None);
+    }
+
+    /// [`App::start_agent`], in `worktree`'s folder and marked with it
+    /// when given.
+    pub(super) fn start_agent_in(
+        &mut self,
+        from: u64,
+        command: &str,
+        worktree: Option<crate::worktree::Worktree>,
+    ) {
         let Some(i) = self.tab_index(from) else {
             return;
         };
@@ -493,7 +504,7 @@ impl App {
                 .position(|g| g.profile.destination() == host && g.session.tmux_joined().is_none())
         };
         if !here && gateway.is_none() {
-            match t.session.start_agent_here(command) {
+            match t.session.start_agent_here(command, worktree.as_ref()) {
                 Ok(()) => self.toast(format!(
                     "Starting {name} in tmux session \"{}\"",
                     crate::coding_agents::SESSION
@@ -518,7 +529,10 @@ impl App {
             Some(g) => &self.tmux_gateways[g].session,
             None => &t.session,
         };
-        session.tmux_command(TmuxCmd::StartAgent(token, pane, guess, command.to_owned()));
+        session.tmux_command(match worktree {
+            Some(w) => TmuxCmd::StartAgentInWorktree(token, w, command.to_owned()),
+            None => TmuxCmd::StartAgent(token, pane, guess, command.to_owned()),
+        });
         self.next_tab_id += 1;
         self.tmux_splits.insert(
             token,

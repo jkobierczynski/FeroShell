@@ -340,6 +340,7 @@ mod tests {
                     name: format!("w{id}"),
                     named: false,
                     agent: None,
+                    worktree: None,
                     layout: Layout::parse(layout),
                     active_pane: Layout::parse(layout).and_then(|l| l.panes().first().copied()),
                 })

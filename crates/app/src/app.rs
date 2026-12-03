@@ -38,6 +38,7 @@ mod stop_bar;
 mod tmux_keys;
 mod tmux_panes;
 mod tmux_share;
+mod worktrees;
 use crate::view::TerminalView;
 use crate::view::{MenuItem, TermIo};
 use fero_core::tmux::{PaneId, Split, WindowId};
@@ -368,6 +369,11 @@ enum Modal {
     ConfirmDelete(String),
     ConfirmKillPane(u64, PaneId),
     ConfirmKillWindow(u64, WindowId),
+    /// Session › Coding agents › Start … in an existing worktree…: tab,
+    /// agent command, the worktrees.
+    PickWorktree(u64, String, Vec<crate::worktree::Worktree>),
+    /// Remove this agent's worktree…: tab, worktree, its window.
+    ConfirmRemoveWorktree(u64, crate::worktree::Worktree, WindowId),
     /// Session › tmux › Switch tmux session.
     TmuxSessions(u64),
     /// Session › tmux › Detach other clients.
@@ -657,6 +663,12 @@ enum Action {
     AttachTmux(u64),
     /// Session › Coding agents › Start … in tmux, from this tab.
     StartAgent(u64, String),
+    /// Start … in a new git worktree.
+    StartAgentWorktree(u64, String),
+    /// Start … in an existing worktree….
+    ListWorktrees(u64, String),
+    /// Remove this agent's worktree (confirmed).
+    RemoveWorktree(u64, crate::worktree::Worktree, WindowId),
     /// Session › tmux › Switch tmux session: list them and pick.
     TmuxSessions(u64),
     /// Session › tmux › Share this session.
@@ -975,6 +987,8 @@ pub struct App {
     /// terminal (and tmux pane) the paths are typed into, its host, and
     /// the upload's outcome when it comes.
     paste_jobs: Vec<PasteJob>,
+    /// Worktree scripts under way ([`worktrees`]).
+    worktree_jobs: Vec<worktrees::WorktreeJob>,
     /// The tabs a pane's context menu can move it into, this frame.
     pane_menu_targets: Vec<(u64, String)>,
     /// Where each tab's entry in the tab bar was drawn, by group.
@@ -1279,6 +1293,7 @@ impl App {
             drag_hover: None,
             pane_rects: Vec::new(),
             paste_jobs: Vec::new(),
+            worktree_jobs: Vec::new(),
             pane_menu_targets: Vec::new(),
             tab_rects: Vec::new(),
             tab_bar_rect: Rect::NOTHING,
@@ -3036,6 +3051,7 @@ impl App {
                         status,
                         since,
                         last: crate::coding_agents::last_line(&t.session.screen_lines()),
+                        branch: t.session.tmux_worktree().map(|(_, w)| w.branch),
                     }
                 }),
             }
@@ -4794,6 +4810,11 @@ impl App {
                 if let Some((tid, _, _, _, joined)) = tmux_tab {
                     let commands =
                         crate::coding_agents::commands(&self.settings.settings.agent_commands);
+                    let agent_worktree = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .and_then(|t| t.session.tmux_worktree());
                     let notify = self.settings.settings.desktop_notifications;
                     let mut watched = self
                         .tabs
@@ -4841,14 +4862,54 @@ impl App {
                             ui.close();
                         }
                         ui.separator();
-                        for c in commands {
+                        for c in &commands {
                             act(
                                 ui,
                                 &format!("Start {c} in tmux"),
                                 None,
                                 joined.is_none(),
-                                Action::StartAgent(tid, c),
+                                Action::StartAgent(tid, c.clone()),
                             );
+                        }
+                        ui.separator();
+                        for c in &commands {
+                            act(
+                                ui,
+                                &format!("Start {c} in a new git worktree"),
+                                None,
+                                joined.is_none(),
+                                Action::StartAgentWorktree(tid, c.clone()),
+                            );
+                        }
+                        for c in &commands {
+                            act(
+                                ui,
+                                &format!("Start {c} in an existing worktree…"),
+                                None,
+                                joined.is_none(),
+                                Action::ListWorktrees(tid, c.clone()),
+                            );
+                        }
+                        let remove = ui
+                            .add_enabled(
+                                agent_worktree.is_some(),
+                                egui::Button::new("Remove this agent's worktree…"),
+                            )
+                            .on_hover_text(
+                                "git worktree remove (which keeps one with changes not \
+                                 committed), then the agent's window closes; its branch is \
+                                 deleted only if merged",
+                            )
+                            .on_disabled_hover_text(
+                                "For the pane of an agent started in a git worktree",
+                            );
+                        if remove.clicked()
+                            && let Some((window, w)) = agent_worktree.clone()
+                        {
+                            pushed.push(Action::ShowModal(Modal::ConfirmRemoveWorktree(
+                                tid, w, window,
+                            )));
+                            ui.close();
                         }
                     });
                 }
@@ -6711,6 +6772,34 @@ impl App {
                     None => false,
                 }
             }
+            Modal::PickWorktree(tab, command, list) => {
+                let (tab, command, list) = (*tab, command.clone(), list.clone());
+                self.pick_worktree(ctx, tab, &command, &list)
+            }
+            Modal::ConfirmRemoveWorktree(tab, w, window) => {
+                let (tab, w, window) = (*tab, w.clone(), *window);
+                match dialogs::confirm(
+                    ctx,
+                    "remove-worktree",
+                    "Remove this agent's worktree?",
+                    &format!(
+                        "git removes the worktree {} unless it has changes not committed (then \
+                         nothing happens). Files git ignores (build output, node_modules, a \
+                         local .env) are deleted with the folder. The agent's window then \
+                         closes. Branch {} is deleted only if it is merged; otherwise it stays \
+                         with the agent's commits.",
+                        w.path, w.branch
+                    ),
+                    "Remove",
+                ) {
+                    Some(true) => {
+                        self.actions.push(Action::RemoveWorktree(tab, w, window));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
             Modal::ConfirmDetachOthers(tab) => {
                 let tab = *tab;
                 match dialogs::confirm(
@@ -7343,6 +7432,9 @@ impl App {
                     }
                 }
                 Action::StartAgent(id, command) => self.start_agent(id, &command),
+                Action::StartAgentWorktree(id, command) => self.worktree_add(id, &command),
+                Action::ListWorktrees(id, command) => self.worktree_list(id, &command),
+                Action::RemoveWorktree(id, w, window) => self.worktree_remove(id, w, window),
                 Action::AttachTmux(id) => {
                     if let Some(i) = self.tab_index(id) {
                         let t = &self.tabs[i];
@@ -8021,6 +8113,7 @@ impl App {
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
         self.paste_jobs_done(ctx);
+        self.worktree_jobs_done(ctx);
         // ~/.ssh/config edited elsewhere: list the hosts again.
         self.ssh_config.refresh();
         if self.side_pane_open && self.side_pane.page == Page::Sessions {

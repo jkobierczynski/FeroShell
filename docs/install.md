@@ -1426,6 +1426,43 @@ reconnect or from another computer. It needs an SSH tab with tmux on the
 server, not a serial console, Telnet or a file-transfer-only connection,
 and not someone else's shared tmux session.
 
+### An agent in a git worktree of its own
+
+Two agents in one folder edit the same files. **Session › Coding agents ›
+Start claude in a new git worktree** (and the same for each of your agent
+commands) gives each agent a git worktree and branch of its own, so
+several can work on one repository at once:
+
+1. From a pane in any folder of the repository (the folder tmux knows for
+   a tmux pane, else the one the prompt reports; see Shell integration),
+   FeroShell runs `git worktree add -b claude ../<repo>-claude` next to
+   the repository's main folder, from the commit the pane has checked
+   out. When the branch or folder is taken it uses `claude-2`, `claude-3`
+   and so on. Uncommitted changes in your own folder do not go along.
+2. The agent starts there in its own tmux window, as Start … in tmux
+   does, and the window remembers its branch and folder (the window
+   option `@ferossh-worktree`, FeroSSH's), from any PC. The agent
+   dashboard shows *branch claude-2* in the agent's details, and the
+   search after `is:agent` finds the branch.
+
+**Start claude in an existing worktree…** lists the repository's
+worktrees (not its main folder, nor one with no branch checked out) and
+starts the agent in the one you pick, marked as if FeroShell had made it:
+for a worktree whose window was closed, or one you made yourself.
+
+When you are done, merge or push the branch as usual, then **Remove this
+agent's worktree…** from the agent's pane asks and runs `git worktree
+remove`. git keeps a worktree with uncommitted or untracked changes, and
+FeroShell then says so and changes nothing. Files git ignores (build
+output, `node_modules`, a local `.env`) are deleted with the folder. Once
+it is gone the agent's tmux window closes, and the branch is deleted only
+if it is merged (`git branch -d`); an unmerged one stays with the agent's
+commits. The repository's main folder is never removed.
+
+The scripts run on a channel of their own on the pane's connection under
+`sh`, whatever your login shell, with the folder and names on their
+standard input, never in the command line. The server needs `git`.
+
 ### Pasting screenshots and files for an agent
 
 Agents on a server take images and files by path and cannot read your

@@ -581,7 +581,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "fero-core"
 version = "0.0.0"
-source = "git+https://github.com/jkobierczynski/fero-core?rev=5b8eb5252474289994fe4369c9f93186927a8646#5b8eb5252474289994fe4369c9f93186927a8646"
+source = "git+https://github.com/jkobierczynski/fero-core?rev=3bd86c3fecd82c53bf0e0335ca3fc5ddabab1299#3bd86c3fecd82c53bf0e0335ca3fc5ddabab1299"
 dependencies = [
  "alacritty_terminal",
  "data-encoding",
