@@ -132,7 +132,7 @@ pub fn add_command() -> Vec<u8> {
         // A tmux pane's folder as tmux knows it, when the third line names
         // one; `~` (the folder a prompt shows) is the home folder.
         "if [ -n \"$p\" ]; then x=$(tmux display -p -t \"$p\" \"#{pane_current_path}\" 2>/dev/null) && [ -n \"$x\" ] && d=$x; fi".to_owned(),
-        "case $d in \"~\") d=$HOME;; \"~/\"*) d=$HOME/${d#\"~/\"};; esac".to_owned(),
+        "case $d in (\"~\") d=$HOME;; (\"~/\"*) d=$HOME/${d#\"~/\"};; esac".to_owned(),
         format!("command -v git >/dev/null 2>&1 || {{ echo {MARK} nogit; exit 0; }}"),
         format!("cd -- \"$d\" 2>/dev/null || {{ echo {MARK} nodir; exit 0; }}"),
         format!(
@@ -151,14 +151,14 @@ pub fn add_command() -> Vec<u8> {
         "w=$p/$r-$b".to_owned(),
         // Only a folder the answer can carry back (see `valid_path`):
         // nothing is made for one that could not be read.
-        format!("case $w in /*) ;; *) echo {MARK} badpath; exit 0;; esac"),
+        format!("case $w in (/*) ;; (*) echo {MARK} badpath; exit 0;; esac"),
         // Byte by byte: the C0 controls and DEL, then the C1 controls
         // (U+0080 to U+009F, \302\200 to \302\237 in UTF-8), which
         // `char::is_control` refuses too.
         "LC_ALL=C; export LC_ALL".to_owned(),
-        format!("case $w in *[[:cntrl:]]*) echo {MARK} badpath; exit 0;; esac"),
+        format!("case $w in (*[[:cntrl:]]*) echo {MARK} badpath; exit 0;; esac"),
         "c=$(printf \"\\302[\\200-\\237]\")".to_owned(),
-        format!("case $w in *$c*) echo {MARK} badpath; exit 0;; esac"),
+        format!("case $w in (*$c*) echo {MARK} badpath; exit 0;; esac"),
         format!("[ ${{#w}} -le {MAX_PATH} ] || {{ echo {MARK} badpath; exit 0; }}"),
         // From the commit the asking pane has checked out.
         format!("git worktree add -b \"$b\" -- \"$w\" >&2 || {{ echo {MARK} failed; exit 0; }}"),
@@ -311,7 +311,7 @@ pub fn list_command() -> Vec<u8> {
         // A tmux pane's folder as tmux knows it, when the third line names
         // one; `~` (the folder a prompt shows) is the home folder.
         "if [ -n \"$p\" ]; then x=$(tmux display -p -t \"$p\" \"#{pane_current_path}\" 2>/dev/null) && [ -n \"$x\" ] && d=$x; fi".to_owned(),
-        "case $d in \"~\") d=$HOME;; \"~/\"*) d=$HOME/${d#\"~/\"};; esac".to_owned(),
+        "case $d in (\"~\") d=$HOME;; (\"~/\"*) d=$HOME/${d#\"~/\"};; esac".to_owned(),
         format!("command -v git >/dev/null 2>&1 || {{ echo {MARK} nogit; exit 0; }}"),
         format!("cd -- \"$d\" 2>/dev/null || {{ echo {MARK} nodir; exit 0; }}"),
         format!(
@@ -474,7 +474,7 @@ pub fn remove_command() -> Vec<u8> {
         // Only the worktree that has this branch checked out: a folder
         // reused for something else is left alone.
         "o=$(git worktree list --porcelain | while IFS= read -r l; do case $l in \
-         \"worktree \"*) t=${l#worktree };; \"branch refs/heads/$b\") printf \"%s\" \"$t\"; break;; \
+         (\"worktree \"*) t=${l#worktree };; (\"branch refs/heads/$b\") printf \"%s\" \"$t\"; break;; \
          esac; done)"
             .to_owned(),
         format!("[ \"$o\" = \"$c\" ] || {{ echo {MARK} other; exit 0; }}"),
@@ -802,6 +802,27 @@ mod tests {
         (out.stdout, out.stderr)
     }
 
+    /// Every `case` pattern is written `(pattern)`: bash 3.2, macOS's
+    /// `sh`, cannot read a bare `pattern)` inside `$( … )` (its `)` ends
+    /// the substitution), and the scripts may run there.
+    #[test]
+    fn case_patterns_open_with_a_parenthesis() {
+        for script in [add_command(), list_command(), remove_command()] {
+            let script = String::from_utf8(script).unwrap();
+            let mut checked = 0;
+            for case in script.split("case ").skip(1) {
+                let body = &case[case.find(" in ").unwrap() + 4..case.find("esac").unwrap()];
+                let mut rest = body.trim_start();
+                while !rest.is_empty() {
+                    assert!(rest.starts_with('('), "bare pattern: {rest}");
+                    checked += 1;
+                    rest = rest.split_once(";;").map_or("", |(_, r)| r).trim_start();
+                }
+            }
+            assert!(checked > 0 || !script.contains("case "));
+        }
+    }
+
     #[test]
     fn only_a_tmux_pane_id_goes_on_the_input() {
         assert_eq!(with_pane(b"/a\n".to_vec(), Some("%12")), b"/a\n%12\n");
@@ -877,7 +898,14 @@ mod tests {
             panic!("not listed");
         };
         assert_eq!(found.len(), 3, "{found:?}");
-        assert!(matches!(remove(&third), Removal::Removed { .. }));
+        let (out, err) = run(remove_command(), &remove_input(&third).unwrap());
+        let removed = parse_remove(&out, &err);
+        assert!(
+            matches!(removed, Removal::Removed { .. }),
+            "{removed:?} {third:?}\nout: {}\nerr: {}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
         // A folder name that could not come back: nothing is made.
         let tab = root.join("tab\there");
         std::fs::create_dir_all(&tab).unwrap();
