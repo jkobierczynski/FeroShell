@@ -99,6 +99,11 @@ pub struct ViewOutput {
     pub menu: Option<u32>,
     /// A link to open: Ctrl+click (Cmd+click on macOS) or the context menu.
     pub open_link: Option<crate::render::Link>,
+    /// Files on the clipboard to upload and type the paths of
+    /// ([`Habits::paste_files`]).
+    pub paste_files: Vec<std::path::PathBuf>,
+    /// An image on the clipboard to upload and type the path of.
+    pub paste_image: Option<std::sync::Arc<egui::ColorImage>>,
 }
 
 /// The PuTTY habits of Edit (Copy on select, Right-click pastes).
@@ -110,6 +115,19 @@ pub struct Habits {
     /// A right click pastes; Shift+right click (or a right click on a
     /// link) still brings up the menu.
     pub right_click_paste: bool,
+    /// Session › Coding agents › Paste and drop files: a paste of files or
+    /// an image comes back in [`ViewOutput`] to be uploaded.
+    pub paste_files: bool,
+}
+
+/// The files copied in a file manager, if the clipboard holds any.
+fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
+    arboard::Clipboard::new()
+        .ok()?
+        .get()
+        .file_list()
+        .ok()
+        .filter(|f| !f.is_empty())
 }
 
 /// An extra entry for a terminal's context menu, set by the window before
@@ -142,6 +160,10 @@ pub struct TerminalView {
     /// Button held while the application tracks the mouse.
     reported_button: Option<MouseButton>,
     last_cell: Option<(usize, usize)>,
+    /// [`Habits::paste_files`], as of the last draw.
+    paste_files: bool,
+    /// Files a paste asked for found on the clipboard, for [`ViewOutput`].
+    pending_files: Vec<std::path::PathBuf>,
     /// Ctrl+Shift+V was pressed; the next `Event::Paste` is a real paste.
     paste_requested: bool,
     clicks: Option<(Instant, GridPoint, u8)>,
@@ -292,6 +314,14 @@ impl TerminalView {
 
     /// Request a clipboard paste into this terminal (menu, Ctrl+Shift+V).
     pub fn request_paste(&mut self, ctx: &egui::Context) {
+        // Files copied in a file manager have no text for egui to paste.
+        if self.paste_files
+            && let Some(files) = clipboard_files()
+        {
+            self.pending_files = files;
+            ctx.request_repaint();
+            return;
+        }
         self.paste_requested = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
     }
@@ -385,6 +415,8 @@ impl TerminalView {
         let copy_on_select = habits.copy_on_select;
         let ctx = ui.ctx().clone();
         let mut out = ViewOutput::default();
+        self.paste_files = habits.paste_files;
+        out.paste_files = std::mem::take(&mut self.pending_files);
         let response = ui.allocate_rect(area, Sense::click_and_drag());
         // The terminal is a focusable widget that keeps Tab, the arrows and
         // Escape: otherwise egui would use them to move focus between
@@ -862,6 +894,10 @@ impl TerminalView {
                     self.track(session, t.as_bytes());
                     type_text(session, &mut bytes, &t);
                 }
+                Event::PasteImage(image) if self.paste_files => {
+                    out.paste_image = Some(image);
+                    self.paste_requested = false;
+                }
                 Event::Paste(t) => {
                     // egui turns plain Ctrl+V into Paste; the shell wants ^V
                     // (literal next). Ctrl+Shift+V, Shift+Insert and the
@@ -869,6 +905,11 @@ impl TerminalView {
                     if !mac && !self.paste_requested && mods.ctrl && !mods.shift {
                         self.track(session, &[0x16]);
                         type_byte(session, &mut bytes, 0x16);
+                    } else if self.paste_files
+                        && let Some(files) = clipboard_files()
+                    {
+                        // A file manager's copy with the paths as text too.
+                        out.paste_files = files;
                     } else {
                         // Followed as typed text (without the brackets).
                         let text = t.replace("\r\n", "\r").replace('\n', "\r");
