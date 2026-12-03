@@ -34,6 +34,8 @@ pub struct Fanout<'a> {
     pub primary: &'a dyn TermIo,
     /// Also typed into.
     pub others: &'a [Box<dyn TermIo>],
+    /// What Shift+Enter sends to the others (each in its own mode).
+    pub shift_enter: crate::input::ShiftEnter,
 }
 
 impl TermIo for Fanout<'_> {
@@ -64,7 +66,7 @@ impl TermIo for Fanout<'_> {
     fn send_key(&self, key: Key, mods: Mods, encoded: Vec<u8>) {
         for o in self.others {
             let mode = *o.terminal().term().mode();
-            if let Some(b) = encode_key(key, mods, mode) {
+            if let Some(b) = encode_key(key, mods, mode, self.shift_enter) {
                 o.send_key(key, mods, b);
             }
         }
@@ -144,9 +146,16 @@ mod tests {
         let f = Fanout {
             primary: &primary,
             others: &others,
+            shift_enter: crate::input::ShiftEnter::Enter,
         };
         f.send(b"ls\r".to_vec());
-        let up = encode_key(Key::Up, Mods::default(), *primary.terminal().term().mode()).unwrap();
+        let up = encode_key(
+            Key::Up,
+            Mods::default(),
+            *primary.terminal().term().mode(),
+            crate::input::ShiftEnter::Enter,
+        )
+        .unwrap();
         f.send_key(Key::Up, Mods::default(), up);
         f.send_mouse(b"\x1b[<0;1;1M".to_vec());
         assert_eq!(

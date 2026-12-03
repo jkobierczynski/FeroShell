@@ -191,7 +191,11 @@ impl TmuxTab {
             let Some(io) = session.tmux_pane(p) else {
                 continue;
             };
-            crate::view::TermIo::terminal(&io).set_wrap(!self.no_wrap);
+            {
+                let mut t = crate::view::TermIo::terminal(&io);
+                t.set_wrap(!self.no_wrap);
+                t.set_kitty_keyboard(habits.kitty_keyboard);
+            }
             let view = self.views.entry(p).or_default();
             view.theme.clone_from(&self.theme);
             let fanout = crate::broadcast::Fanout {
@@ -201,6 +205,7 @@ impl TmuxTab {
                 } else {
                     &[]
                 },
+                shift_enter: habits.shift_enter,
             };
             let o = view.show(
                 ui,

@@ -383,6 +383,14 @@ enum Modal {
     PickWorktree(u64, String, Vec<crate::worktree::Worktree>),
     /// Remove this agent's worktree…: tab, worktree, its window.
     ConfirmRemoveWorktree(u64, crate::worktree::Worktree, WindowId),
+    /// Starting an agent on a Production connection: how, tab, command,
+    /// the host's name.
+    ConfirmAgentOnProduction(AgentStart, u64, String, String),
+    /// Forward web servers they start: an agent's web server listens
+    /// here now. Agent tab title, its port there, the address here.
+    OpenAgentWebServer(String, u16, String),
+    /// Answer from the notification: tab, agent, host, the question.
+    AnswerAgent(u64, String, String, crate::coding_agents::Question),
     /// Session › tmux › Switch tmux session.
     TmuxSessions(u64),
     /// Session › tmux › Detach other clients.
@@ -652,6 +660,83 @@ enum ShellCmd {
     CopyLastOutput,
 }
 
+/// The ways Session › Coding agents starts an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentStart {
+    /// Start … in tmux.
+    Tmux,
+    /// Start … in a new git worktree.
+    NewWorktree,
+    /// Start … in an existing worktree….
+    ExistingWorktree,
+}
+
+/// Whether a connection counts as Production for Session › Coding agents
+/// › Ask before starting on Production: its theme is Production, or its
+/// tag (group), or a part of it between slashes, is `production`.
+fn is_production(theme: &str, tag: &str) -> bool {
+    theme.eq_ignore_ascii_case("production")
+        || tag
+            .split(['/', ',', ' '])
+            .any(|t| t.trim().eq_ignore_ascii_case("production"))
+}
+
+/// The options of Session › Coding agents that are on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentOption {
+    KittyKeyboard,
+    ConfirmProduction,
+    WebServers,
+    Log,
+    AnswerFromNotification,
+}
+
+impl AgentOption {
+    fn flag(self, s: &mut crate::settings::Settings) -> &mut bool {
+        match self {
+            Self::KittyKeyboard => &mut s.kitty_keyboard,
+            Self::ConfirmProduction => &mut s.agent_confirm_production,
+            Self::WebServers => &mut s.agent_web_servers,
+            Self::Log => &mut s.agent_log,
+            Self::AnswerFromNotification => &mut s.agent_answer_from_notification,
+        }
+    }
+
+    /// The menu entry and its hover text.
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::KittyKeyboard => (
+                "Kitty keyboard protocol",
+                "Programs may turn on the kitty keyboard protocol, so Shift+Enter, Ctrl+I and \
+                 Escape reach them as keys of their own (Claude Code, Codex and others use it). \
+                 Off: they get the keys xterm sends.",
+            ),
+            Self::ConfirmProduction => (
+                "Ask before starting on Production",
+                "Starting an agent on a connection with the Production theme or a production \
+                 tag asks first.",
+            ),
+            Self::WebServers => (
+                "Forward web servers they start",
+                "An address on the server's own machine (http://localhost:5173) printed in an \
+                 agent's pane is forwarded through the connection and offered to open here.",
+            ),
+            Self::Log => (
+                "Log agent panes",
+                "An agent's pane is logged from when it starts, as Session › Log this session, \
+                 to the log folder of Settings.",
+            ),
+            Self::AnswerFromNotification => (
+                "Answer from the notification",
+                "An agent out of sight that asks yes or no (Claude Code, Codex, aider) shows a \
+                 desktop notification of the question, and FeroShell asks it in a dialog, so it \
+                 is answered without switching to its tab. Needs Settings › Desktop \
+                 notifications.",
+            ),
+        }
+    }
+}
+
 enum Action {
     Shell(ShellCmd),
     /// Open the workspace of this name from the workspaces folder.
@@ -678,6 +763,8 @@ enum Action {
     StartAgentWorktree(u64, String),
     /// Start … in an existing worktree….
     ListWorktrees(u64, String),
+    /// One of the three above, asked about (on Production) and confirmed.
+    StartAgentConfirmed(AgentStart, u64, String),
     /// Remove this agent's worktree (confirmed).
     RemoveWorktree(u64, crate::worktree::Worktree, WindowId),
     /// Show what changed here (side-by-side git diff).
@@ -708,6 +795,10 @@ enum Action {
     ToggleQuietWatch(u64),
     /// Session › Coding agents › Paste and drop files.
     TogglePasteUploads,
+    /// Session › Coding agents: turn one of its options on or off.
+    ToggleAgentOption(AgentOption),
+    /// Session › Coding agents › Shift+Enter types a new line.
+    SetShiftEnter(crate::input::ShiftEnter),
     /// Upload these for terminal `.0` and type their paths there.
     PasteUpload(u64, Vec<crate::paste_upload::Item>),
     /// Name terminal `id` (`None`: back to what the server or profile says).
@@ -917,6 +1008,9 @@ pub struct App {
     editor: Option<Editor>,
     quick: Option<QuickConnect>,
     modal: Option<Modal>,
+    /// Agents' questions waiting for the modal to be free (Session ›
+    /// Coding agents › Answer from the notification).
+    questions: Vec<(u64, String, String, crate::coding_agents::Question)>,
     /// Terminals hidden from view (Session › Hide terminal), still running.
     hidden: Vec<Tab>,
     /// Tabs running tmux in control mode whose windows are shown as panes
@@ -1273,6 +1367,7 @@ impl App {
             editor: None,
             quick: None,
             modal: None,
+            questions: Vec::new(),
             hidden: Vec::new(),
             tmux_gateways: Vec::new(),
             tmux_splits: HashMap::new(),
@@ -1720,7 +1815,8 @@ impl App {
             terminal: TerminalSettings::default()
                 .with_scrollback_lines(s.scrollback_lines)
                 .with_clipboard_write(s.allow_clipboard_write)
-                .with_title_change(s.allow_title_change),
+                .with_title_change(s.allow_title_change)
+                .with_kitty_keyboard(s.kitty_keyboard),
             // Portable: only the vault on the stick can keep them.
             offer_keychain: s.offer_keychain && (!self.paths.portable || self.persist.is_vault()),
             reattach_tmux: None,
@@ -3424,6 +3520,155 @@ impl App {
         self.tabs.iter().position(|t| t.id == id)
     }
 
+    /// Session › Coding agents options at work on agent tabs: start the
+    /// logs of `to_log`, forward the web servers of `to_forward`, ask
+    /// `to_ask`'s questions; and offer to open forwarded web servers once
+    /// they listen here.
+    fn agent_options(
+        &mut self,
+        to_log: Vec<u64>,
+        to_forward: Vec<(u64, crate::coding_agents::LocalUrl)>,
+        to_ask: Vec<(u64, String, crate::coding_agents::Question)>,
+    ) {
+        for id in to_log {
+            let Some(i) = self.tab_index(id) else {
+                continue;
+            };
+            if self.tabs[i].session.file_path(LogSlot::Log).is_some() {
+                continue;
+            }
+            let name = self.tabs[i].title();
+            let msg = match self.open_sink(&name, self.log_kind()) {
+                Ok((sink, msg)) => {
+                    self.tabs[i].session.set_log(Some(sink));
+                    format!("Coding agent: {msg}")
+                }
+                Err(msg) => msg,
+            };
+            self.toast(msg);
+        }
+        for (id, u) in to_forward {
+            let Some(i) = self.tab_index(id) else {
+                continue;
+            };
+            self.tabs[i]
+                .session
+                .forward_command(crate::forwards::FwdCmd::Add(
+                    fero_core::forward::Forward::Local {
+                        bind_address: "127.0.0.1".to_owned(),
+                        bind_port: 0,
+                        host: u.host.clone(),
+                        port: u.port,
+                    },
+                ));
+        }
+        // A forward that listens now is offered, one at a time.
+        let mut failed = Vec::new();
+        if self.modal.is_none() {
+            'offer: for t in &mut self.tabs {
+                if t.attn.web.iter().all(|(_, offered)| *offered) {
+                    continue;
+                }
+                let title = t.title();
+                let forwards = t.session.forwards();
+                for (u, offered) in t.attn.web.iter_mut().filter(|(_, o)| !*o) {
+                    let state = forwards.iter().find_map(|f| match &f.forward {
+                        fero_core::forward::Forward::Local {
+                            host,
+                            port,
+                            bind_port: 0,
+                            ..
+                        } if *host == u.host && *port == u.port => Some(f.state.clone()),
+                        _ => None,
+                    });
+                    match state {
+                        Some(crate::forwards::FwdState::Listening(on)) => {
+                            *offered = true;
+                            let here = on.split(", ").next().unwrap_or(&on).to_owned();
+                            let scheme = if u.https { "https" } else { "http" };
+                            self.modal = Some(Modal::OpenAgentWebServer(
+                                title,
+                                u.port,
+                                format!("{scheme}://{here}/"),
+                            ));
+                            break 'offer;
+                        }
+                        Some(crate::forwards::FwdState::Failed(why)) => {
+                            *offered = true;
+                            failed.push(format!("Port {} not forwarded: {why}", u.port));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for f in failed {
+            self.toast(f);
+        }
+        for (id, agent, q) in to_ask {
+            let Some(i) = self.tab_index(id) else {
+                continue;
+            };
+            let host = self.tabs[i].profile.name.clone();
+            let _ = feroshell_platform::notify(
+                &format!("{agent} on {host} asks"),
+                &format!("{}\nAnswer yes or no in FeroShell.", q.text),
+            );
+            if self.modal.is_none() {
+                self.modal = Some(Modal::AnswerAgent(id, agent, host, q));
+            } else {
+                self.questions.push((id, agent, host, q));
+            }
+        }
+        if self.modal.is_none()
+            && let Some((id, agent, host, q)) = self.questions.pop()
+        {
+            self.modal = Some(Modal::AnswerAgent(id, agent, host, q));
+        }
+    }
+
+    /// Answers agent tab `id`'s question `asked`, if it still shows it.
+    fn answer_agent(&mut self, id: u64, asked: &crate::coding_agents::Question, yes: bool) {
+        let Some(i) = self.tab_index(id) else { return };
+        let now = crate::coding_agents::question(&self.tabs[i].session.terminal().screen_lines());
+        if now.as_ref() != Some(asked) {
+            self.toast(format!(
+                "The agent no longer asks \"{}\", so nothing was typed.",
+                asked.text
+            ));
+            return;
+        }
+        let keys = if yes { &asked.yes } else { &asked.no };
+        self.tabs[i].session.send(keys.clone());
+        self.tabs[i].attn.wants_you = None;
+    }
+
+    /// Starts an agent from tab `id` as `how` says, first asking when the
+    /// tab is connected to Production and that is to be asked about.
+    fn start_agent_asking(&mut self, how: AgentStart, id: u64, command: String, asked: bool) {
+        if !asked
+            && self.settings.settings.agent_confirm_production
+            && let Some(i) = self.tab_index(id)
+        {
+            let theme = self.theme_of(i);
+            let p = &self.tabs[i].profile;
+            if is_production(&theme.name, &p.group) {
+                let host = if p.name.is_empty() {
+                    p.host.clone()
+                } else {
+                    p.name.clone()
+                };
+                self.modal = Some(Modal::ConfirmAgentOnProduction(how, id, command, host));
+                return;
+            }
+        }
+        match how {
+            AgentStart::Tmux => self.start_agent(id, &command),
+            AgentStart::NewWorktree => self.worktree_add(id, &command),
+            AgentStart::ExistingWorktree => self.worktree_list(id, &command),
+        }
+    }
+
     /// Where the active terminal is connected, for the scripts that apply
     /// there.
     fn script_place(&self) -> Option<feroshell_script::steps::Place> {
@@ -4864,6 +5109,7 @@ impl App {
                         ui.close();
                     }
                     let mut uploads = self.settings.settings.paste_uploads;
+                    let mut agent_flags = self.settings.settings.clone();
                     ui.menu_button("Coding agents", |ui| {
                         act(
                             ui,
@@ -4894,6 +5140,51 @@ impl App {
                             pushed.push(Action::TogglePasteUploads);
                             ui.close();
                         }
+                        for o in [
+                            AgentOption::ConfirmProduction,
+                            AgentOption::WebServers,
+                            AgentOption::Log,
+                            AgentOption::AnswerFromNotification,
+                            AgentOption::KittyKeyboard,
+                        ] {
+                            let (label, hover) = o.label();
+                            let mut on = *o.flag(&mut agent_flags);
+                            if ui.checkbox(&mut on, label).on_hover_text(hover).clicked() {
+                                pushed.push(Action::ToggleAgentOption(o));
+                                ui.close();
+                            }
+                        }
+                        ui.menu_button("Shift+Enter types a new line", |ui| {
+                            use crate::input::ShiftEnter as S;
+                            for (v, label, hover) in [
+                                (S::Enter, "Off (Shift+Enter is Enter)", "As xterm"),
+                                (
+                                    S::EscEnter,
+                                    "As Alt+Enter (ESC CR)",
+                                    "Claude Code, Codex and others read it as a new line; it \
+                                     passes through tmux",
+                                ),
+                                (
+                                    S::CsiU,
+                                    "As the kitty protocol (CSI 13;2u)",
+                                    "For programs that read it without turning the protocol on",
+                                ),
+                            ] {
+                                if ui
+                                    .radio(agent_flags.shift_enter == v, label)
+                                    .on_hover_text(hover)
+                                    .clicked()
+                                {
+                                    pushed.push(Action::SetShiftEnter(v));
+                                    ui.close();
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "While the program has not turned on the kitty keyboard protocol \
+                             (with it, Shift+Enter is always its own key)",
+                        );
                         ui.separator();
                         for c in &commands {
                             act(
@@ -5893,6 +6184,8 @@ impl App {
             right_click_paste: self.settings.settings.right_click_paste,
             paste_files: self.settings.settings.paste_uploads,
             ligatures: self.settings.settings.font_ligatures,
+            shift_enter: self.settings.settings.shift_enter,
+            kitty_keyboard: self.settings.settings.kitty_keyboard,
         };
         let histories = self
             .settings
@@ -5911,7 +6204,12 @@ impl App {
         tab.tmux.theme.clone_from(&theme);
         tab.view.theme = theme;
         // Word wrap as set for this pane (its tmux panes too).
-        tab.session.terminal().set_wrap(!tab.no_wrap);
+        // The kitty keyboard protocol as set now (Coding agents menu).
+        {
+            let mut t = tab.session.terminal();
+            t.set_wrap(!tab.no_wrap);
+            t.set_kitty_keyboard(habits.kitty_keyboard);
+        }
         tab.tmux.no_wrap = tab.no_wrap;
         let status = tab.session.status();
         let tmux = tab.session.tmux();
@@ -6001,6 +6299,7 @@ impl App {
                 &Fanout {
                     primary: &tab.session,
                     others: broadcast_to,
+                    shift_enter: habits.shift_enter,
                 },
                 &font,
                 keyboard && !status.is_finished(),
@@ -6271,12 +6570,56 @@ impl App {
             })
         });
         let mut working = false;
+        // Session › Coding agents options at work on agent tabs.
+        let st = &self.settings.settings;
+        let (agent_log, agent_web, agent_answer) = (
+            st.agent_log,
+            st.agent_web_servers,
+            st.agent_answer_from_notification && desktop,
+        );
+        let mut to_log = Vec::new();
+        let mut to_forward = Vec::new();
+        let mut to_ask = Vec::new();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let in_view = focused && Some(tab.group) == shown_group;
             if in_view {
                 tab.attn.wants_you = None;
             }
             let agent = tab.session.tmux_agent();
+            if let Some(name) = &agent {
+                if agent_log && !tab.attn.logged {
+                    tab.attn.logged = true;
+                    to_log.push(tab.id);
+                }
+                // Read its screen when it changed and an option looks; for
+                // a question, also when it went out of view showing one.
+                let last = tab.session.last_output();
+                let changed = last != tab.attn.seen;
+                let ask = agent_answer && !in_view && last != tab.attn.question_seen;
+                if (changed && agent_web) || ask {
+                    let lines = tab.session.terminal().screen_lines();
+                    if agent_web {
+                        for u in crate::coding_agents::local_urls(&lines.join("\n")) {
+                            if tab.attn.web.len() < crate::coding_agents::MAX_WEB_SERVERS
+                                && !tab.attn.web.iter().any(|(w, _)| w.port == u.port)
+                            {
+                                tab.attn.web.push((u.clone(), false));
+                                to_forward.push((tab.id, u));
+                            }
+                        }
+                    }
+                    if ask {
+                        tab.attn.question_seen = last;
+                        let q = crate::coding_agents::question(&lines);
+                        if q.is_some() && q != tab.attn.question {
+                            tab.attn.question.clone_from(&q);
+                            if let Some(q) = q {
+                                to_ask.push((tab.id, name.clone(), q));
+                            }
+                        }
+                    }
+                }
+            }
             if agent.is_some() || tab.attn.asked {
                 if typing && in_view && i == self.active {
                     tab.attn.watch.typed();
@@ -6363,6 +6706,7 @@ impl App {
                 }
             }
         }
+        self.agent_options(to_log, to_forward, to_ask);
         // A stretch of work is told when it goes quiet: frames come to look.
         if working {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -6871,6 +7215,93 @@ impl App {
                 let (tab, command, list) = (*tab, command.clone(), list.clone());
                 self.pick_worktree(ctx, tab, &command, &list)
             }
+            Modal::OpenAgentWebServer(title, port, url) => {
+                let url = url.clone();
+                match dialogs::confirm(
+                    ctx,
+                    "agent-web-server",
+                    "Open the agent's web server?",
+                    &format!(
+                        "{title} started a web server on port {port} of its server. It is \
+                         forwarded through the connection to {url} (Tools › Port forwards \
+                         lists it)."
+                    ),
+                    "Open in the browser",
+                ) {
+                    Some(true) => {
+                        self.actions.push(Action::FollowLink(url));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
+            Modal::AnswerAgent(id, agent, host, q) => {
+                #[derive(Clone, Copy)]
+                enum Pick {
+                    Answer(bool),
+                    Show,
+                    Later,
+                }
+                let (id, q) = (*id, q.clone());
+                let mut pick = None;
+                let modal =
+                    egui::Modal::new(egui::Id::unique(("answer-agent", id))).show(ctx, |ui| {
+                        ui.set_width(420.0);
+                        ui.heading(format!("{agent} on {host} asks"));
+                        ui.label(&q.text);
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            for (label, p) in [
+                                ("Yes", Pick::Answer(true)),
+                                ("No", Pick::Answer(false)),
+                                ("Show the agent", Pick::Show),
+                                ("Later", Pick::Later),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    pick = Some(p);
+                                }
+                            }
+                        });
+                    });
+                if pick.is_none() && modal.should_close() {
+                    pick = Some(Pick::Later);
+                }
+                match pick {
+                    Some(Pick::Answer(yes)) => {
+                        self.answer_agent(id, &q, yes);
+                        true
+                    }
+                    Some(Pick::Show) => {
+                        self.focus(id);
+                        true
+                    }
+                    Some(Pick::Later) => true,
+                    None => false,
+                }
+            }
+            Modal::ConfirmAgentOnProduction(how, tab, command, host) => {
+                let (how, tab, command) = (*how, *tab, command.clone());
+                match dialogs::confirm(
+                    ctx,
+                    "agent-on-production",
+                    "Start a coding agent on Production?",
+                    &format!(
+                        "{host} has the Production theme or tag. A coding agent runs \
+                         commands and changes files there on its own (Session › Coding \
+                         agents › Ask before starting on Production)."
+                    ),
+                    "Start",
+                ) {
+                    Some(true) => {
+                        self.actions
+                            .push(Action::StartAgentConfirmed(how, tab, command));
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
             Modal::ConfirmRemoveWorktree(tab, w, window) => {
                 let (tab, w, window) = (*tab, w.clone(), *window);
                 match dialogs::confirm(
@@ -7176,6 +7607,14 @@ impl App {
                         "Pasting an image does nothing; files dropped on a pane go to the shell's folder"
                     });
                 }
+                Action::ToggleAgentOption(o) => {
+                    let flag = o.flag(&mut self.settings.settings);
+                    *flag = !*flag;
+                    let on = *flag;
+                    let (label, _) = o.label();
+                    self.toast(format!("{label}: {}", if on { "on" } else { "off" }));
+                }
+                Action::SetShiftEnter(v) => self.settings.settings.shift_enter = v,
                 Action::PasteUpload(id, items) => self.paste_upload(id, items),
                 Action::ToggleQuietWatch(id) => {
                     if let Some(t) = self.any_tab_mut(id) {
@@ -7539,9 +7978,18 @@ impl App {
                         }
                     }
                 }
-                Action::StartAgent(id, command) => self.start_agent(id, &command),
-                Action::StartAgentWorktree(id, command) => self.worktree_add(id, &command),
-                Action::ListWorktrees(id, command) => self.worktree_list(id, &command),
+                Action::StartAgent(id, command) => {
+                    self.start_agent_asking(AgentStart::Tmux, id, command, false);
+                }
+                Action::StartAgentWorktree(id, command) => {
+                    self.start_agent_asking(AgentStart::NewWorktree, id, command, false);
+                }
+                Action::ListWorktrees(id, command) => {
+                    self.start_agent_asking(AgentStart::ExistingWorktree, id, command, false);
+                }
+                Action::StartAgentConfirmed(how, id, command) => {
+                    self.start_agent_asking(how, id, command, true);
+                }
                 Action::RemoveWorktree(id, w, window) => self.worktree_remove(id, w, window),
                 Action::ShowChanges(id) => self.show_changes(ctx, id),
                 Action::AttachTmux(id) => {
@@ -8955,6 +9403,16 @@ fn font_menu(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn production_is_theme_or_tag() {
+        use super::is_production;
+        assert!(is_production("Production", ""));
+        assert!(is_production("Default", "eu/production"));
+        assert!(is_production("Default", "PRODUCTION"));
+        assert!(!is_production("Default", "preproduction"));
+        assert!(!is_production("Staging", "web"));
+    }
+
     use std::sync::Arc;
 
     use fero_core::config::Kind;

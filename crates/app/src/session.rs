@@ -112,6 +112,10 @@ pub struct Logs {
     pub log: Option<LogSink>,
     /// The asciicast recording.
     pub recording: Option<LogSink>,
+    /// The logs of tmux panes (Session › Log of a tmux window tab, or
+    /// Session › Coding agents › Log agent panes): the session log does
+    /// not hold tmux windows.
+    pub panes: HashMap<PaneId, LogSink>,
     /// The session that writes notes (the newest one after a reconnect,
     /// so the one it replaced does not note its end after the new start).
     owner: u64,
@@ -1037,12 +1041,21 @@ impl SessionHandle {
         self.file_path(LogSlot::Log)
     }
 
-    /// Where the terminal's log or recording goes, if one runs.
+    /// Where the terminal's log or recording goes, if one runs. A tmux
+    /// window tab's log is its pane's.
     pub fn file_path(&self, which: LogSlot) -> Option<PathBuf> {
-        lock(&self.shared.log)
-            .slot(which)
-            .as_ref()
-            .map(|l| l.path().to_owned())
+        let mut logs = lock(&self.shared.log);
+        match self.pane_log(which) {
+            Some(p) => logs.panes.get(&p),
+            None => logs.slot(which).as_ref(),
+        }
+        .map(|l| l.path().to_owned())
+    }
+
+    /// The pane whose own log [`LogSlot::Log`] means for this terminal: a
+    /// tmux window tab's pane.
+    fn pane_log(&self, which: LogSlot) -> Option<PaneId> {
+        (which == LogSlot::Log).then_some(self.link?.1)
     }
 
     /// Start writing the log `sink`; a log already running is closed
@@ -1054,15 +1067,31 @@ impl SessionHandle {
     /// Start or stop the log or recording; returns the path of the one
     /// closed.
     pub fn set_file(&self, which: LogSlot, sink: Option<LogSink>) -> Option<PathBuf> {
-        let old = std::mem::replace(lock(&self.shared.log).slot(which), sink);
+        let mut logs = lock(&self.shared.log);
+        let old = match self.pane_log(which) {
+            Some(p) => match sink {
+                Some(s) => logs.panes.insert(p, s),
+                None => logs.panes.remove(&p),
+            },
+            None => std::mem::replace(logs.slot(which), sink),
+        };
+        drop(logs);
         old.map(LogSink::close)
     }
 
     /// A write error of a running log or recording (it has stopped then).
     pub fn log_error(&self) -> Option<(LogSlot, String)> {
+        let pane = self.pane_log(LogSlot::Log);
         let mut logs = lock(&self.shared.log);
+        if let Some(e) = pane
+            .and_then(|p| logs.panes.get(&p))
+            .and_then(LogSink::error)
+        {
+            return Some((LogSlot::Log, e));
+        }
         [LogSlot::Log, LogSlot::Recording]
             .into_iter()
+            .filter(|w| pane.is_none() || *w != LogSlot::Log)
             .find_map(|w| {
                 logs.slot(w)
                     .as_ref()
@@ -3106,6 +3135,8 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
                 .collect();
             lock(&shared.panes).retain(|p, _| live.contains(p));
             lock(&shared.pane_titles).retain(|p, _| live.contains(p));
+            // The log of a pane that closed ends with it.
+            lock(&shared.log).panes.retain(|p, _| live.contains(p));
         }
         E::Layout { window, layout } => {
             {
@@ -3172,6 +3203,9 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
             let t = lock(&shared.panes).get(&pane).cloned();
             if let Some(t) = t {
                 let responses = feed_terminal(&t, shared, &data, Some(pane));
+                if let Some(log) = lock(&shared.log).panes.get_mut(&pane) {
+                    log.write(&data);
+                }
                 if !responses.is_empty() {
                     c.send_keys(pane, &responses);
                 }
