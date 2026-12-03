@@ -724,6 +724,13 @@ can rewrite a log, its chain and the index together. Copy
   shown in the tab instead of the title the server sets; clear it to get
   that back. Names are not kept after
   the terminal closes (workspaces, coming next, will keep them).
+  A tmux window's name goes to tmux (`rename-window`), as in FeroSSH, so
+  other clients see it too; clearing it gives the window back to tmux's
+  automatic name. A name given to the window elsewhere (`tmux
+  rename-window`, prefix `,` in another client) names its tab here too.
+  A window without a given name shows the title its program set, else
+  tmux's automatic name (the program running). In someone else's shared
+  session the name stays in FeroShell.
 - **Window › Hide pane** (Ctrl+Shift+H, ⇧⌘H on macOS; *Hide* in the
   right-click menus) takes a terminal out of view; it keeps running,
   output and all. In a split, the other panes take its room; hiding a
