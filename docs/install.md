@@ -57,6 +57,23 @@ Accepting it adds the key to `~/.ssh/known_hosts`, the same file OpenSSH uses.
 If a server's key later changes, the connection is blocked with a warning;
 there is no way to connect anyway.
 
+## Updates
+
+**Help › Check for updates…** asks GitHub whether a newer release exists
+and offers to open its page; **Help › Check for updates weekly** (off) does
+the same once a week, quietly unless there is one. FeroShell never
+downloads or installs anything itself, and without either it contacts
+nothing but your servers.
+
+A check fetches two small files from the latest release, `update.txt` and
+its Ed25519 signature, with the system's `curl` (part of Windows 10 and
+later, macOS and nearly every Linux desktop): HTTPS only, at most 4 KiB
+each, with no identifier but `User-Agent: FeroShell/<version>`. FeroShell
+checks the signature against the key built into it before it reads
+anything in the file, and the file can only point to a page on the
+project's Releases. A build without the key (see
+[releasing](releasing.md)) greys the items out.
+
 ## One process per connection
 
 Each SSH connection runs in a separate `feroshell-worker` process, one per

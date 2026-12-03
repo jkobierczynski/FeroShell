@@ -124,6 +124,10 @@ pub struct Settings {
     /// a saved connection's or `~/.ssh/config` host's name, or a typed
     /// `[user@]host[:port]` (as FeroSSH keeps them).
     pub recent: Vec<String>,
+    /// Help › Check for updates weekly (FeroSSH's `UpdateCheck weekly`).
+    pub update_check_weekly: bool,
+    /// When an update check last ran (seconds since 1970; 0: never).
+    pub last_update_check: u64,
     /// Session › Coding agents › Start … in tmux: the agent commands
     /// offered (FeroSSH's `AgentCommand` lines); empty: `claude`, `codex`
     /// and `aider`.
@@ -247,6 +251,8 @@ impl Default for Settings {
             key_bindings: crate::keys::KeyOverrides::new(),
             palette_recent: Vec::new(),
             recent: Vec::new(),
+            update_check_weekly: false,
+            last_update_check: 0,
             agent_commands: Vec::new(),
             paste_uploads: false,
             find_regex: false,
