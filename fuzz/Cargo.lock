@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "feroshell-fido"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "cbc",
@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "feroshell-ipc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tokio",
  "zeroize",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "feroshell-script"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "fero-core",
  "zeroize",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "feroshell-sealed"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64ct",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "feroshell-zmodem"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "ff"

@@ -6,7 +6,7 @@
 #   windows-x86_64  zip with feroshell.exe and feroshell-worker.exe
 # Runs on every push to main (artifacts only), by hand, and on v* tags. A
 # tag also publishes a GitHub Release with the packages and SHA256SUMS; the
-# tag must match the version in Cargo.toml (v0.2.0 for 0.2.0).
+# tag must match the version in Cargo.toml (v0.3.0 for 0.3.0).
 name: Release builds
 
 on:
