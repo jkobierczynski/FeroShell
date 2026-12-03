@@ -421,6 +421,8 @@ pub struct TmuxWindow {
     pub named: bool,
     /// The coding agent it was started for (`@ferossh-agent`).
     pub agent: Option<String>,
+    /// The git worktree its agent works in (`@ferossh-worktree`).
+    pub worktree: Option<crate::worktree::Worktree>,
     /// Layout, once known.
     pub layout: Option<Layout>,
     /// Active pane.
@@ -517,6 +519,9 @@ pub enum TmuxCmd {
     /// as tmux knows it (else the folder given); its window comes back
     /// with the token, as for [`TmuxCmd::NewWindowFor`].
     StartAgent(u64, Option<PaneId>, Option<String>, String),
+    /// [`TmuxCmd::StartAgent`] in a git worktree's folder, its window
+    /// marked with it.
+    StartAgentInWorktree(u64, crate::worktree::Worktree, String),
     /// Name a window; an empty name gives it back to tmux's automatic
     /// name.
     RenameWindow(WindowId, String),
@@ -1068,6 +1073,19 @@ impl SessionHandle {
         lock(&self.shared.tmux).as_ref()?.window(w)?.agent.clone()
     }
 
+    /// The git worktree of the agent this tmux window pane runs, and the
+    /// window, if it has one (`@ferossh-worktree`).
+    #[must_use]
+    pub fn tmux_worktree(&self) -> Option<(WindowId, crate::worktree::Worktree)> {
+        let (w, _) = self.link?;
+        let v = lock(&self.shared.tmux)
+            .as_ref()?
+            .window(w)?
+            .worktree
+            .clone()?;
+        Some((w, v))
+    }
+
     /// When this terminal (a tmux window pane: its pane) last printed
     /// something.
     #[must_use]
@@ -1313,7 +1331,11 @@ impl SessionHandle {
     /// tmux: the agent starts in tmux session `agents` (made if missing),
     /// which this shell then attaches in control mode
     /// ([`crate::coding_agents::start_line`]).
-    pub fn start_agent_here(&self, command: &str) -> Result<(), &'static str> {
+    pub fn start_agent_here(
+        &self,
+        command: &str,
+        worktree: Option<&crate::worktree::Worktree>,
+    ) -> Result<(), &'static str> {
         if self.tmux().is_some() || self.link.is_some() {
             return Err("This tab is already attached to tmux");
         }
@@ -1323,7 +1345,7 @@ impl SessionHandle {
         if self.full_screen() {
             return Err("A full-screen program is running; leave it first, then start the agent");
         }
-        self.type_at_prompt(&crate::coding_agents::start_line(command));
+        self.type_at_prompt(&crate::coding_agents::start_line(command, worktree));
         Ok(())
     }
 
@@ -2904,6 +2926,9 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
         }
         TmuxCmd::SetOption(name, value) => c.set_option(&name, &value),
         TmuxCmd::ClearHistory(p) => c.clear_history(p),
+        TmuxCmd::StartAgentInWorktree(token, w, command) => {
+            c.start_agent_in_worktree(token, &w.path, &crate::worktree::option_value(&w), &command);
+        }
         TmuxCmd::StartAgent(token, pane, dir, command) => {
             c.start_agent(token, pane, dir.as_deref(), &command);
         }
@@ -2927,6 +2952,10 @@ fn publish(c: &Controller, shared: &Shared) {
             name: w.name.clone(),
             named: w.named,
             agent: w.agent.clone(),
+            worktree: w
+                .worktree
+                .as_deref()
+                .and_then(crate::worktree::parse_option),
             layout: w.layout.clone(),
             active_pane: w.active_pane,
         })
@@ -3795,6 +3824,7 @@ mod tests {
             name: name.into(),
             named,
             agent: None,
+            worktree: None,
             layout: None,
             active_pane: None,
         };

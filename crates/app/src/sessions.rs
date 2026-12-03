@@ -67,6 +67,8 @@ pub struct Agent {
     pub since: Option<std::time::Duration>,
     /// What it last showed ([`crate::coding_agents::last_line`]).
     pub last: Option<String>,
+    /// The branch of the git worktree it works in, if it has one.
+    pub branch: Option<String>,
 }
 
 impl Agent {
@@ -125,6 +127,7 @@ impl Row {
                 a.name.clone(),
                 a.status.to_owned(),
                 a.last.clone().unwrap_or_default(),
+                a.branch.clone().unwrap_or_default(),
             ]
         });
         q.is_empty()
@@ -349,6 +352,9 @@ impl Manager {
             if let Some(l) = &a.last {
                 details.insert(0, l.clone());
             }
+            if let Some(b) = &a.branch {
+                details.insert(0, format!("branch {b}"));
+            }
         }
         let mut title = RichText::new(&r.title);
         if r.active {
@@ -495,6 +501,7 @@ mod tests {
                 status,
                 since: Some(Duration::from_secs(s)),
                 last: Some(format!("said {id}")),
+                branch: (id == 5).then(|| "claude-2".to_owned()),
             }),
         };
         let rows = vec![
@@ -508,6 +515,7 @@ mod tests {
         assert_eq!(ids("is:agent"), [4, 3, 2, 5]);
         assert_eq!(ids("IS:AGENT  "), [4, 3, 2, 5]);
         assert_eq!(ids("is:agent said 5"), [5]);
+        assert_eq!(ids("is:agent claude-2"), [5]);
         assert_eq!(ids("is:agent web1"), [4, 3, 2, 5]);
         assert_eq!(ids("is:agents"), Vec::<u64>::new());
         assert_eq!(ids(""), [1, 2, 3, 4, 5]);

@@ -54,16 +54,18 @@ pub fn commands(configured: &[String]) -> Vec<String> {
 /// marks it as an agent's and types the command there; then it attaches
 /// [`SESSION`] in control mode, so its windows show as tabs. Starts with
 /// a space, so shells that keep such lines out of their history do.
-pub fn start_line(command: &str) -> String {
+/// With `worktree`, the window opens in its folder instead and is marked
+/// with it too ([`crate::worktree::OPTION`]).
+pub fn start_line(command: &str, worktree: Option<&crate::worktree::Worktree>) -> String {
     format!(
         " sh -c {}; tmux -CC attach -t {}",
-        sh_quote(&start_script(command)),
+        sh_quote(&start_script(command, worktree)),
         sh_quote(&format!("={SESSION}"))
     )
 }
 
 /// The `sh` script of [`start_line`] (FeroSSH's).
-fn start_script(command: &str) -> String {
+fn start_script(command: &str, worktree: Option<&crate::worktree::Worktree>) -> String {
     let name = sh_quote(&agent_name(command));
     let session = sh_quote(SESSION);
     let target = sh_quote(&format!("={SESSION}:"));
@@ -78,12 +80,23 @@ fn start_script(command: &str) -> String {
     // client made the session meanwhile, new-session fails and the window
     // goes into that one. The new pane is named by its id, so the keys
     // reach it whichever pane another client selects.
+    let (folder, mark) = match worktree {
+        Some(w) => (
+            sh_quote(&w.path),
+            format!(
+                " && tmux set-option -w -t \"$p\" {} {}",
+                crate::worktree::OPTION,
+                sh_quote(&crate::worktree::option_value(w))
+            ),
+        ),
+        None => ("\"$PWD\"".to_owned(), String::new()),
+    };
     format!(
-        "d=$(printf %s_ \"$PWD\" | sed \"s/#/##/g\"); d=${{d%_}}; p=; \
+        "d=$(printf %s_ {folder} | sed \"s/#/##/g\"); d=${{d%_}}; p=; \
          tmux has-session -t {exact} 2>/dev/null || \
          p=$(tmux new-session -d -s {session} -c \"$d\" -n {name} -P -F '#{{pane_id}}' 2>/dev/null); \
          [ -n \"$p\" ] || p=$(tmux new-window -d -t {target} -c \"$d\" -n {name} -P -F '#{{pane_id}}'); \
-         [ -n \"$p\" ] && tmux set-option -w -t \"$p\" {AGENT_OPTION} {name} \
+         [ -n \"$p\" ] && tmux set-option -w -t \"$p\" {AGENT_OPTION} {name}{mark} \
          && tmux send-keys -t \"$p\" -H{keys}"
     )
 }
@@ -183,7 +196,7 @@ mod tests {
 
     #[test]
     fn the_start_line_makes_marks_types_and_attaches() {
-        let line = start_line("claude --model 'x'");
+        let line = start_line("claude --model 'x'", None);
         assert!(line.starts_with(" sh -c '"), "{line}");
         assert!(line.ends_with("; tmux -CC attach -t '=agents'"), "{line}");
         // The quote in the command never reaches the shell as one: the
@@ -224,22 +237,31 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        for _ in 0..2 {
-            let out = run(&start_script("cat"));
+        // The second in a worktree's folder (as Start … in a new git
+        // worktree does), marked with it.
+        let wt_dir = dir.join("it's wt");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let wt = crate::worktree::Worktree {
+            branch: "cat-2".into(),
+            path: wt_dir.to_string_lossy().into_owned(),
+        };
+        for worktree in [None, Some(&wt)] {
+            let out = run(&start_script("cat", worktree));
             assert!(out.status.success(), "{out:?}");
         }
         // The typed command runs once the window's shell has started and
         // read it: wait for both (a loaded CI runner takes a while).
         let list = || {
             let out = run(
-                "tmux list-windows -t '=agents' -F '#{window_name}|#{@ferossh-agent}|#{pane_current_path}|#{pane_current_command}'",
+                "tmux list-windows -t '=agents' -F '#{window_name}|#{@ferossh-agent}|#{pane_current_path}|#{pane_current_command}|#{@ferossh-worktree}'",
             );
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
         let started = std::time::Instant::now();
         let mut text = list();
         while started.elapsed() < std::time::Duration::from_secs(20)
-            && !(text.lines().count() == 2 && text.lines().all(|l| l.ends_with("|cat")))
+            && !(text.lines().count() == 2
+                && text.lines().all(|l| l.split('|').nth(3) == Some("cat")))
         {
             std::thread::sleep(std::time::Duration::from_millis(100));
             text = list();
@@ -247,11 +269,21 @@ mod tests {
         let _ = run("tmux kill-server");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "{text}");
-        for l in lines {
+        for (i, l) in lines.into_iter().enumerate() {
             let f: Vec<&str> = l.split('|').collect();
             assert_eq!(&f[..2], ["cat", "cat"], "{l}");
-            assert!(f[2].ends_with("my #1 dir"), "{l}");
             assert_eq!(f[3], "cat", "{l}");
+            if i == 0 {
+                assert!(f[2].ends_with("my #1 dir"), "{l}");
+                assert_eq!(f[4], "", "{l}");
+            } else {
+                assert!(f[2].ends_with("it's wt"), "{l}");
+                assert_eq!(
+                    crate::worktree::parse_option(f[4]).as_ref(),
+                    Some(&wt),
+                    "{l}"
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -81,6 +81,7 @@ mod vault;
 mod vault_ui;
 mod view;
 mod workspace;
+mod worktree;
 mod x11;
 mod zmodem;
 
