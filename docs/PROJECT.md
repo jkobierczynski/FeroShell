@@ -550,7 +550,7 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 **Phase 22: extras**
 - Server status bar (CPU, memory, disk, network) on its own channel. M
 - Coding-agent helpers: start an agent in tmux, an agent dashboard, paste images/files to the host. L
-- Signed update check (opt-in, never downloads). S
+- **22d done (branch `hermes/phase22d-update-check`):** Help › Check for updates… and Check for updates weekly (`update_check_weekly`, off), as FeroSSH: `update.txt` and its Ed25519 signature from the latest release (crate `feroshell-update`, ed25519-dalek, key in `crates/update/update-key.pub`), fetched with the system `curl` (HTTPS only, 4 KiB at most); a newer release only opens its page. The release workflow signs the file with `openssl` when the `UPDATE_SIGNING_KEY` secret is set and checks it before publishing (docs/releasing.md). Greyed out until the project has a key.
 - Remote apps through FeroStream. L (depends on FeroStream for Linux/macOS)
 
 ### 11.4 Not planned (and why)

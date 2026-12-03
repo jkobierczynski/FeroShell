@@ -1519,6 +1519,7 @@ dependencies = [
  "feroshell-sealed",
  "feroshell-serial",
  "feroshell-telnet",
+ "feroshell-update",
  "feroshell-worker",
  "feroshell-zmodem",
  "fontique",
@@ -1631,6 +1632,14 @@ dependencies = [
 [[package]]
 name = "feroshell-telnet"
 version = "0.3.0"
+
+[[package]]
+name = "feroshell-update"
+version = "0.3.0"
+dependencies = [
+ "base64ct",
+ "ed25519-dalek",
+]
 
 [[package]]
 name = "feroshell-worker"

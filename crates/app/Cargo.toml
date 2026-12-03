@@ -21,6 +21,7 @@ name = "feroshell-worker"
 path = "src/bin/worker.rs"
 
 [dependencies]
+feroshell-update = { path = "../update" }
 feroshell-zmodem.workspace = true
 feroshell-serial.workspace = true
 feroshell-telnet.workspace = true
