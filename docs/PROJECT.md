@@ -551,8 +551,8 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 - Server status bar (CPU, memory, disk, network) on its own channel: done earlier (Look L6, `hermes/look-status-font`).
 - Coding-agent helpers, split as FeroSSH's Session › Coding agents:
   - **22a done (branch `hermes/phase22a-agents`, stacked on `hermes/tmux-tab-names`; fero-core `hermes/tmux-agents`):** Start … in tmux (`agent_commands`, default claude, codex, aider): a tmux window of its own in the pane's folder, named and marked `@ferossh-agent` (FeroSSH's option), the command typed at its shell. Into the tmux session the pane shows, else one shown on the same host, else session `agents`, attached by the shell (FeroSSH's start script). fero-core `Controller::start_agent`, `Window::agent`, `agent_name`.
-  - 22b: Agent dashboard (the session manager's `is:agent` view: working, needs you, quiet, idle; last line) and the quiet watch on agent panes. M
-  - 22c: Paste and drop files: upload to `~/.cache/ferossh/paste/` and type the paths. M
+  - **22b done (branch `hermes/phase22b-agent-dashboard`, stacked on 22a; merged):** Session › Coding agents › Agent dashboard (the session manager's `is:agent` view: working, needs you, quiet, idle, for how long, last line; waiting longest first) and the quiet watch (`attention.rs`) on agent panes and on panes ticked with Session › Notify when this pane goes quiet.
+  - **22c done (branch `hermes/phase22c-paste-files`, stacked on 22b):** Paste and drop files (`paste_uploads`, off): a pasted image (egui's `PasteImage`, encoded as PNG with `miniz_oxide`), files on the clipboard (arboard's file list) or files dropped on a pane go to `~/.cache/ferossh/paste/` (0700, names numbered) over the pane's SFTP, and their paths are typed as one bracketed paste once all are up (`paste_upload.rs`). Unlike FeroSSH these uploads do not show in File transfer's queue.
 - Signed update check (opt-in, never downloads). S
 - Remote apps through FeroStream. L (depends on FeroStream for Linux/macOS)
 

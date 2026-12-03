@@ -1426,6 +1426,33 @@ reconnect or from another computer. It needs an SSH tab with tmux on the
 server, not a serial console, Telnet or a file-transfer-only connection,
 and not someone else's shared tmux session.
 
+### Pasting screenshots and files for an agent
+
+Agents on a server take images and files by path and cannot read your
+computer's clipboard. Tick **Session › Coding agents › Paste and drop
+files: upload and type the path** (`paste_uploads`, off), and then:
+- **Paste** (Ctrl+Shift+V, Shift+Insert, Edit › Paste, or a right click
+  with right-click paste on) with an image on the clipboard saves it as a
+  PNG named after the time (`image-20261118-171530.png`), uploads it and
+  types its path at the cursor;
+- **Paste** with files copied in a file manager uploads those files and
+  types their paths;
+- **dropping** files on a terminal pane (from the file manager, or File
+  transfer's Local list) does the same, instead of uploading to the
+  shell's folder.
+
+Files go to `~/.cache/ferossh/paste/` on the pane's host (FeroSSH's
+folder), made when needed and readable only by you; a name already there
+is kept and the new file numbered, `image (2).png`. The paths are typed
+once every file of the paste or drop is up, quoted for the shell where
+needed and with a space after each, as one bracketed paste; nothing is
+pressed after them. Text on the clipboard pastes as text, as before. Only
+files go this way (use File transfer for folders); a file that fails is
+named in a message with the host and the reason, and its path is not
+typed. FeroShell does not clean the folder on the server. It works on
+panes logged in over SSH, tmux panes included. Off, dropping uploads to
+the shell's folder and pasting an image does nothing.
+
 ## Screenshots
 
 | | |
