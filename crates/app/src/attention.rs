@@ -147,14 +147,42 @@ pub struct Attention {
     /// Session › Coding agents › Log agent panes has started its log
     /// (once: a log the user stops stays stopped).
     pub logged: bool,
-    /// Its web servers forwarded (Forward web servers they start), and
-    /// whether opening each was offered yet.
-    pub web: Vec<(crate::coding_agents::LocalUrl, bool)>,
+    /// The web servers it printed (Settings › Offer to forward web
+    /// servers, or an agent's Forward web servers they start), each port
+    /// once.
+    pub web: Vec<WebServer>,
+    /// The output its screen was last read at for web servers, and when.
+    pub web_seen: Option<Instant>,
+    pub web_scanned: Option<Instant>,
     /// The yes-or-no question last asked about (Answer from the
     /// notification), so each is asked once.
     pub question: Option<crate::coding_agents::Question>,
     /// The output its screen was last read at for a question.
     pub question_seen: Option<std::time::Instant>,
+}
+
+/// A web server a pane printed the address of.
+#[derive(Debug, Clone)]
+pub struct WebServer {
+    pub url: crate::coding_agents::LocalUrl,
+    pub state: WebState,
+}
+
+/// Where offering a web server is at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebState {
+    /// To be offered in a popup (Forward and open).
+    Ask,
+    /// Its forward was added from port `bind_port` here (0: any) at
+    /// `since`; once it listens the browser opens (`open_now`) or is
+    /// offered.
+    Forwarding {
+        bind_port: u16,
+        since: Instant,
+        open_now: bool,
+    },
+    /// Opened, turned down, failed, or already forwarded.
+    Done,
 }
 
 #[cfg(test)]

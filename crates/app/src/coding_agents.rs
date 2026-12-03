@@ -302,6 +302,8 @@ pub struct LocalUrl {
     /// `127.0.0.1` reaches them).
     pub host: String,
     pub port: u16,
+    /// The address as printed, without the scheme (`0.0.0.0:8080`).
+    pub shown: String,
 }
 
 /// The most web servers forwarded for one agent.
@@ -353,10 +355,14 @@ pub fn local_urls(text: &str) -> Vec<LocalUrl> {
             continue;
         };
         if !out.iter().any(|u| u.port == port) {
+            let seen = text
+                .get(at + 3..at + 3 + (rest.len() - after.len()))
+                .unwrap_or(host);
             out.push(LocalUrl {
                 https,
                 host: host.to_owned(),
                 port,
+                shown: format!("{seen}:{port}"),
             });
         }
     }
@@ -614,6 +620,16 @@ mod tests {
                 (true, "127.0.0.1", 8443),
                 (false, "127.0.0.1", 3000),
                 (false, "::1", 9229),
+            ]
+        );
+        let shown: Vec<&str> = urls.iter().map(|u| u.shown.as_str()).collect();
+        assert_eq!(
+            shown,
+            [
+                "localhost:5173",
+                "127.0.0.1:8443",
+                "0.0.0.0:3000",
+                "[::1]:9229"
             ]
         );
     }
