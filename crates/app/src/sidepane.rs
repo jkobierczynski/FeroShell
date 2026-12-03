@@ -36,6 +36,8 @@ pub enum Page {
     Logs,
     /// The command palette (drawn by the app).
     Palette,
+    /// The theme manager: themes and fonts (drawn by the app).
+    Themes,
 }
 
 /// Something the user asked for in the side pane.
@@ -144,6 +146,7 @@ impl SidePane {
                     Page::Scripts => "Scripts",
                     Page::Logs => "Logs and recordings",
                     Page::Palette => "Command palette",
+                    Page::Themes => "Theme manager",
                 },
                 count,
             );
@@ -158,6 +161,7 @@ impl SidePane {
                 ui.selectable_value(&mut self.page, Page::Scripts, "Scripts");
                 ui.selectable_value(&mut self.page, Page::ConnectionLog, "Connection log");
                 ui.selectable_value(&mut self.page, Page::Logs, "Logs");
+                ui.selectable_value(&mut self.page, Page::Themes, "Themes");
             });
             ui.separator();
         }
@@ -169,6 +173,7 @@ impl SidePane {
             | Page::KnownHosts
             | Page::Scripts
             | Page::ConnectionLog
+            | Page::Themes
             | Page::Palette => None,
             Page::Logs => self.logs_page(ui, files.log_folder),
             Page::Settings => {
@@ -661,7 +666,8 @@ fn theme_settings(ui: &mut egui::Ui, s: &mut Settings, custom: &[String]) {
     });
     ui.collapsing("Themes by host or tag", |ui| {
         ui.weak(
-            "The first rule that matches a session sets its theme. Hosts are \
+            "The first rule that matches a session and sets a theme, font or tint \
+             gives it that. Hosts are \
              patterns like *.prod.example.com, !sandbox (space-separated); a tag is \
              a saved session's group or an ssh_config host's folder.",
         );
@@ -696,6 +702,16 @@ fn theme_settings(ui: &mut egui::Ui, s: &mut Settings, custom: &[String]) {
                         ui.selectable_value(&mut r.tint, Tint::None, "no tint");
                         ui.selectable_value(&mut r.tint, Tint::Red, "red tint");
                         ui.selectable_value(&mut r.tint, Tint::Amber, "amber tint");
+                    });
+                egui::ComboBox::from_id_salt(("rule-font", i))
+                    .selected_text(r.font.as_deref().unwrap_or("(keep font)"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut r.font, None, "(keep font)");
+                        for family in crate::fonts::CHOICES {
+                            if crate::fonts::installed(family) {
+                                ui.selectable_value(&mut r.font, Some(family.to_owned()), family);
+                            }
+                        }
                     });
             });
             ui.horizontal(|ui| {

@@ -28,7 +28,7 @@ pub enum RailItem {
 
 /// The tools, top to bottom; the command palette sits at the bottom, above
 /// the pin (FeroSSH's order). Settings is a menu, as in FeroSSH.
-const TOP: [Page; 8] = [
+const TOP: [Page; 9] = [
     Page::Sessions,
     Page::Live,
     Page::Files,
@@ -37,6 +37,7 @@ const TOP: [Page; 8] = [
     Page::Scripts,
     Page::ConnectionLog,
     Page::Logs,
+    Page::Themes,
 ];
 
 impl RailItem {
@@ -54,6 +55,7 @@ impl RailItem {
             RailItem::Tool(Page::KnownHosts) => "Known hosts",
             RailItem::Tool(Page::Scripts) => "Scripts",
             RailItem::Tool(Page::Logs) => "Logs and recordings",
+            RailItem::Tool(Page::Themes) => "Theme manager",
             RailItem::Pin if pinned => "Tools stay open (click: a click in a terminal closes them)",
             RailItem::Pin => "Tools close after use (click: keep them open)",
         }
@@ -267,6 +269,17 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
                 p.line_segment([at(0.3, y), at(1.0, y)], s);
             }
         }
+        // A painter's palette (FeroSSH's Color glyph): a round board with
+        // a thumb hole and four dots of paint.
+        RailItem::Tool(Page::Themes) => {
+            let centre = at(0.5, 0.5);
+            let radius = w.min(h) * 0.48;
+            p.circle_stroke(centre, radius, s);
+            p.circle_filled(at(0.68, 0.72), w * 0.09, s.color);
+            for (x, y) in [(0.3, 0.38), (0.5, 0.24), (0.72, 0.36), (0.3, 0.64)] {
+                p.circle_filled(at(x, y), w * 0.075, s.color);
+            }
+        }
         // A gear: a ring with eight teeth.
         RailItem::Tool(Page::Settings) => {
             let centre = r.center();
@@ -322,13 +335,14 @@ mod tests {
                 RailItem::Tool(Page::Scripts),
                 RailItem::Tool(Page::ConnectionLog),
                 RailItem::Tool(Page::Logs),
+                RailItem::Tool(Page::Themes),
                 RailItem::Pin,
                 RailItem::Tool(Page::Palette),
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
-        assert_eq!(l[8].1.max.y, 596.0, "the pin is lowest");
-        assert!(l[9].1.max.y < l[8].1.min.y);
+        assert_eq!(l[9].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[10].1.max.y < l[9].1.min.y);
     }
 
     #[test]
