@@ -1339,7 +1339,7 @@ If the connection drops, Reconnect attaches to the same session again, with
 its windows, panes and screen contents. Closing a tmux window or pane ends
 the programs in it, so FeroShell asks first.
 
-![tmux windows as tabs, panes as splits](screenshots/tmux-splits.png)
+![tmux windows as native panes, each with its own theme](screenshots/tmux-panes.png)
 
 ### Shared tmux sessions
 
@@ -1387,6 +1387,8 @@ share and join each other's sessions.
 
 | | |
 |---|---|
-| ![Tabs and session manager](screenshots/tabs-sidepane.png) | ![Session editor](screenshots/session-editor.png) |
+| ![Connection manager, tabs and split panes](screenshots/main-window.png) | ![tmux windows as native panes](screenshots/tmux-panes.png) |
+| ![Theme manager](screenshots/theme-manager.png) | ![File transfer](screenshots/file-transfer.png) |
+| ![Edit colours](screenshots/edit-colours.png) | ![Session editor](screenshots/session-editor.png) |
 | ![Unknown host key](screenshots/hostkey-unknown.png) | ![Changed host key: blocked](screenshots/hostkey-changed.png) |
-| ![Settings](screenshots/settings.png) | ![tmux: windows as tabs, panes as splits](screenshots/tmux-splits.png) |
+| ![Settings](screenshots/settings.png) | |
