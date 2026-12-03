@@ -68,6 +68,7 @@ mod stats;
 mod suggest;
 mod testpattern;
 mod theme;
+mod theme_ui;
 mod tmux_keys;
 mod tmux_ui;
 mod toolpane;

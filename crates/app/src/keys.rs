@@ -78,6 +78,7 @@ pub enum Command {
     ShowForwards,
     ShowKnownHosts,
     ShowScripts,
+    ShowThemes,
     ShowSettings,
     ZoomIn,
     ZoomOut,
@@ -151,6 +152,7 @@ impl Command {
         Command::ShowKnownHosts,
         Command::ShowScripts,
         Command::ShowLogs,
+        Command::ShowThemes,
         Command::Palette,
         Command::ToggleSidePane,
         // Window
@@ -243,6 +245,7 @@ impl Command {
             Command::ShowKnownHosts => ("show-known-hosts", "Known hosts", "Tools"),
             Command::ShowScripts => ("show-scripts", "Scripts", "Tools"),
             Command::ShowLogs => ("show-logs", "Logs and recordings", "Tools"),
+            Command::ShowThemes => ("show-theme-manager", "Theme manager", "Tools"),
             Command::Palette => ("command-palette", "Command palette", "Tools"),
             Command::ToggleSidePane => ("side-pane", "Show or hide the tools", "Tools"),
             Command::DuplicateTab => ("duplicate-tab", "New tab", "Window"),

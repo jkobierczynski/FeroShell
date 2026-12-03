@@ -235,6 +235,10 @@ pub struct ThemeRule {
     pub theme: String,
     /// A tint over it.
     pub tint: Tint,
+    /// The font family; none keeps the pane's font (FeroSSH's rules set
+    /// one too).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 impl ThemeRule {
@@ -281,9 +285,33 @@ impl ThemeRule {
                 .any(|t| !t.is_empty() && match_pattern(tag, t));
         by_host || by_tag
     }
+
+    /// What it matches, as FeroSSH's lists say it: `tags production
+    /// prod; hosts *.example.com`.
+    #[must_use]
+    pub fn describe_match(&self) -> String {
+        let words = |list: &[String]| {
+            list.iter()
+                .map(|w| w.trim())
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut parts = Vec::new();
+        let tags = words(&self.tags);
+        if !tags.is_empty() {
+            parts.push(format!("tags {tags}"));
+        }
+        let hosts = words(&self.hosts);
+        if !hosts.is_empty() {
+            parts.push(format!("hosts {hosts}"));
+        }
+        parts.join("; ")
+    }
 }
 
 /// The first rule for this session, if any.
+#[cfg(test)]
 #[must_use]
 pub fn rule_for<'a>(
     rules: &'a [ThemeRule],
@@ -1389,6 +1417,7 @@ mod tests {
             tags: vec!["prod*".into()],
             theme: "Production".into(),
             tint: Tint::None,
+            font: None,
         };
         assert!(r.matches("db", "db.prod.example.com", ""));
         assert!(r.matches("DB.PROD.EXAMPLE.COM", "10.0.0.1", ""));
