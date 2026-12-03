@@ -394,6 +394,8 @@ enum Modal {
     /// The tmux keybindings (prefix `?`): the help text, one key per line
     /// with a tab before what it does.
     TmuxKeys(String),
+    /// Help › Check for updates found a newer release.
+    UpdateAvailable(feroshell_update::Update),
 }
 
 /// The settings ticked in the menus.
@@ -696,6 +698,10 @@ enum Action {
     OpenDownloadFolder,
     /// Ask for a new name for terminal `id`.
     Rename(u64),
+    /// Help › Check for updates (`true`: the quiet weekly one).
+    CheckUpdates(bool),
+    /// Help › Check for updates weekly.
+    ToggleWeeklyUpdateCheck,
     /// Session › Coding agents › Agent dashboard.
     AgentDashboard,
     /// Session › Notify when this pane goes quiet.
@@ -994,6 +1000,12 @@ pub struct App {
     drag_hover: Option<(u64, f64)>,
     /// Where the panes of the shown tab were drawn (drop targets).
     pane_rects: Vec<(u64, Rect)>,
+    /// An update check under way: whether it is the quiet weekly one, and
+    /// its outcome when it comes.
+    update_check: Option<(
+        bool,
+        std::sync::mpsc::Receiver<crate::update_check::Outcome>,
+    )>,
     /// Pastes and drops being uploaded for Paste and drop files: the
     /// terminal (and tmux pane) the paths are typed into, its host, and
     /// the upload's outcome when it comes.
@@ -1303,6 +1315,7 @@ impl App {
             pane_press: None,
             drag_hover: None,
             pane_rects: Vec::new(),
+            update_check: None,
             paste_jobs: Vec::new(),
             worktree_jobs: Vec::new(),
             pane_menu_targets: Vec::new(),
@@ -5068,6 +5081,38 @@ impl App {
                     true,
                     Action::ShowModal(Modal::Shortcuts),
                 );
+                ui.separator();
+                let can = crate::update_check::available();
+                let no_key = "This build of FeroShell has no update key, so it cannot check";
+                if ui
+                    .add_enabled(
+                        can && self.update_check.is_none(),
+                        egui::Button::new("Check for updates…"),
+                    )
+                    .on_hover_text(
+                        "Asks GitHub whether a newer release exists, checks the answer's \
+                         signature, and offers to open its page",
+                    )
+                    .on_disabled_hover_text(if can { "Checking…" } else { no_key })
+                    .clicked()
+                {
+                    pushed.push(Action::CheckUpdates(false));
+                    ui.close();
+                }
+                let mut weekly = self.settings.settings.update_check_weekly;
+                if ui
+                    .add_enabled(
+                        can,
+                        egui::Checkbox::new(&mut weekly, "Check for updates weekly"),
+                    )
+                    .on_hover_text("The same once a week, quietly unless there is a new release")
+                    .on_disabled_hover_text(no_key)
+                    .clicked()
+                {
+                    pushed.push(Action::ToggleWeeklyUpdateCheck);
+                    ui.close();
+                }
+                ui.separator();
                 act(
                     ui,
                     "About FeroShell",
@@ -6775,6 +6820,36 @@ impl App {
                     None => false,
                 }
             }
+            Modal::UpdateAvailable(update) => {
+                let url = update.url.clone();
+                let released = if update.released.is_empty() {
+                    String::new()
+                } else {
+                    format!(", released {}", update.released)
+                };
+                match dialogs::confirm(
+                    ctx,
+                    "update",
+                    &format!("FeroShell {} is available", update.version),
+                    &format!(
+                        "You have {}. FeroShell {}{released} is on GitHub; its page has the \
+                         downloads and what changed. FeroShell does not download or install \
+                         anything itself.",
+                        env!("CARGO_PKG_VERSION"),
+                        update.version
+                    ),
+                    "Open its page",
+                ) {
+                    Some(true) => {
+                        if let Err(e) = feroshell_platform::open_url(&url) {
+                            self.toast(format!("Could not open the browser: {e}"));
+                        }
+                        true
+                    }
+                    Some(false) => true,
+                    None => false,
+                }
+            }
             Modal::ConfirmClearHistory => {
                 match dialogs::confirm(
                     ctx,
@@ -7074,6 +7149,17 @@ impl App {
                     if self.detach(id).is_none() {
                         self.hidden.retain(|t| t.id != id);
                     }
+                }
+                Action::CheckUpdates(quiet) => self.check_updates(quiet),
+                Action::ToggleWeeklyUpdateCheck => {
+                    let st = &mut self.settings.settings;
+                    st.update_check_weekly = !st.update_check_weekly;
+                    let on = st.update_check_weekly;
+                    self.toast(if on {
+                        "FeroShell looks for a new release once a week (it says so only when there is one)"
+                    } else {
+                        "No more weekly update checks"
+                    });
                 }
                 Action::AgentDashboard => {
                     self.session_mgr.show_agents();
@@ -8044,6 +8130,67 @@ impl App {
         self.side_pane.page = Page::Files;
     }
 
+    /// Start an update check off the UI thread; `quiet` (the weekly one)
+    /// says nothing unless there is a new release.
+    fn check_updates(&mut self, quiet: bool) {
+        if self.update_check.is_some() || !crate::update_check::available() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::update_check::check());
+        });
+        self.update_check = Some((quiet, rx));
+        if !quiet {
+            self.toast("Checking for updates…");
+        }
+    }
+
+    /// The weekly check when it is due, and what a check found.
+    fn update_check_tick(&mut self, ctx: &egui::Context) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let st = &self.settings.settings;
+        if self.update_check.is_none()
+            && st.update_check_weekly
+            && ctx.cumulative_frame_nr() > 0
+            && feroshell_update::due(Some(st.last_update_check).filter(|t| *t > 0), now)
+        {
+            self.check_updates(true);
+        }
+        let Some((quiet, rx)) = &self.update_check else {
+            return;
+        };
+        let quiet = *quiet;
+        let outcome = match rx.try_recv() {
+            Ok(o) => o,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(250));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                crate::update_check::Outcome::Failed("the check stopped".into())
+            }
+        };
+        self.update_check = None;
+        self.settings.settings.last_update_check = now;
+        match outcome {
+            crate::update_check::Outcome::Newer(u) => {
+                self.modal = Some(Modal::UpdateAvailable(u));
+            }
+            crate::update_check::Outcome::Current(u) if !quiet => self.toast(format!(
+                "FeroShell {} is up to date (the latest release is {})",
+                env!("CARGO_PKG_VERSION"),
+                u.version
+            )),
+            crate::update_check::Outcome::Failed(e) if !quiet => {
+                self.toast(format!("Update check: {e}"));
+            }
+            _ => {}
+        }
+    }
+
     /// Paste and drop files: upload `items` to the paste folder on
     /// terminal `id`'s host; their paths are typed there once all are up
     /// ([`App::paste_jobs_done`]).
@@ -8135,6 +8282,7 @@ impl App {
     }
 
     fn housekeeping(&mut self, ctx: &egui::Context) {
+        self.update_check_tick(ctx);
         self.paste_jobs_done(ctx);
         self.diff_tabs_tick(ctx);
         self.worktree_jobs_done(ctx);

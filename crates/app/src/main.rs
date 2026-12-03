@@ -77,6 +77,7 @@ mod tmux_keys;
 mod tmux_ui;
 mod toolpane;
 mod ui_colours;
+mod update_check;
 mod url_handlers;
 mod vault;
 mod vault_ui;

@@ -172,12 +172,36 @@ jobs:
           path: artifacts
           pattern: feroshell-*
           merge-multiple: true
+      # Help › Check for updates: update.txt and its Ed25519 signature,
+      # made only when the signing key is set (docs/releasing.md), and
+      # checked with the public key in the tree before it is published.
+      - name: sign the update file
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::notice::no UPDATE_SIGNING_KEY secret: the release has no update file"
+            exit 0
+          fi
+          V="${GITHUB_REF_NAME#v}"
+          printf 'FeroShell update 1\nversion %s\nreleased %s\nurl https://github.com/jkobierczynski/FeroShell/releases/tag/%s\n' \
+            "$V" "$(date -u +%F)" "$GITHUB_REF_NAME" > artifacts/update.txt
+          umask 077
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/update-key.pem"
+          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/update-key.pem" -in artifacts/update.txt \
+            | base64 -w0 > artifacts/update.txt.sig
+          rm -f "$RUNNER_TEMP/update-key.pem"
+          cat artifacts/update.txt
+          cargo run --locked -q -p feroshell-update --example verify -- \
+            artifacts/update.txt artifacts/update.txt.sig
       - name: create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd artifacts
           ls -l
+          UPDATE=""
+          if [ -f update.txt.sig ]; then UPDATE="update.txt update.txt.sig"; fi
           sha256sum feroshell-*.tar.gz feroshell-*.zip > SHA256SUMS
           cat SHA256SUMS
           cat > notes.md <<EOF
@@ -193,4 +217,4 @@ jobs:
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --title "FeroShell $GITHUB_REF_NAME" --notes-file notes.md --verify-tag \
-            feroshell-*.tar.gz feroshell-*.zip SHA256SUMS
+            feroshell-*.tar.gz feroshell-*.zip SHA256SUMS $UPDATE
