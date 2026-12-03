@@ -360,26 +360,58 @@ Staging (*Default rules* brings them back). A pane's theme is, in order:
 your pick in Settings › Theme (this pane), the session's saved theme, the first matching
 rule's theme, the default; a rule's tint applies over any of them.
 
-**Your own themes** are text files ending in `.theme` in the `themes`
-folder of the config folder (Settings › Theme (this pane) › Open themes folder, which also
-writes an `example.theme.txt`). The format is FeroSSH's, so its theme files
-work as they are (their font and window colour lines are left out):
+**Custom themes** (Settings › Custom themes (font and colours)) are your own
+themes: text files ending in `.theme` in the `themes` folder of the config
+folder. The format is FeroSSH's, so a theme file works in both. Each file
+holds a terminal palette, and can also set a font, a text size and window
+colours:
 
 ```text
 Name       Sandstorm
 Base       Nord            # start from a built-in theme (optional)
+Font       Cascadia Mono   # optional
+FontSize   11              # optional
 Foreground #D8DEE9
 Background #2E3440
 Cursor     #88C0D0
 CursorText #2E3440
 Color1     #BF616A         # Color0 to Color15: the ANSI colours
+Window     sand            # a grey or tinted look (optional), or
+WindowBackground #ECE5D8   # the window's own three colours
+WindowText       #2A241C
+WindowAccent     #8C5A1E
 ```
 
-They are listed under *Your themes*; the folder is read again when the
-menu opens. A file that cannot be used (a bad colour, a built-in theme's
-name, text below 3:1 contrast on its background) is named in the menu
-with the reason. Colours a program sets for itself (OSC 4, 10, 11) still
-win over the theme.
+Only a name is needed; the file name serves when there is no `Name` line.
+Without `Base` a file starts from Nord.
+
+How the menu works:
+- It lists the themes, with each one's font and size at the right.
+  Resting the pointer on a theme shows its colours on the focused pane.
+- Picking a theme gives the focused pane its colours, its font (when it
+  is installed) and its size.
+- A theme's `Window` look replaces Settings › Window colours. Its own
+  `WindowBackground` colours set Window colours to Follow the terminal
+  theme, and show while that pane has the focus.
+- The folder is read again whenever the menu is open, so edits show at
+  once.
+- A file that cannot be used (a bad colour, a built-in theme's name) is
+  listed greyed with the reason.
+- A theme with a smaller mistake (an unknown line, a size outside 6 to 72,
+  text that reads poorly, window colours that do not read) stays usable
+  and reads *(see file)*; rest the pointer on it for what is wrong.
+
+**Save this look as a theme…** (also in the command palette) writes the
+focused pane's colours, font and size to a new file, named after the
+theme. The window colours go in too when they are a grey or tinted look,
+or a custom theme's own. The pane then uses the new theme, unless it has
+Production or Staging, which it keeps so their warnings stay. A theme of
+the same name is replaced, after the dialog says so. **Open themes
+folder** opens the folder, and writes an `example.theme.txt` there.
+
+Host rules, a session's saved theme and Settings › Theme can name a custom
+theme like a built-in one; they give its colours only. Colours a program
+sets for itself (OSC 4, 10, 11) still win over the theme.
 
 ### Window colours
 

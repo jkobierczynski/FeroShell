@@ -544,7 +544,7 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 - Command history: suggest commands as you type; clear command history for this host; for all hosts. M
 - **Done (branch `hermes/phase23-fonts`, on `hermes/phase23-history`):** Settings › Font (this pane): FeroSSH's 18 fonts (`fonts::CHOICES`, the 5 Windows ones greyed when missing, the free ones "(download)" opening `fonts::page`), per pane (`Tab::font`, egui family `pane:NAME` with the terminal font's fallbacks behind it, used only once egui has it: `fonts::active_pane_fonts`); kept by splits, workspaces (`Font`), the tmux layout (`saved::Look::font`, which FeroShell had only passed through) and Save theme for this session (`session_fonts`).
 - Font ligatures. M (egui does no text shaping: needs a shaper such as harfrust and drawing glyph runs ourselves.)
-- Custom themes (font and theme). S
+- **Done (branch `hermes/phase23-custom-themes`, on `hermes/phase23-fonts`):** Settings › Custom themes (font and colours) as FeroSSH's: `theme::Custom` (palette, `Font`, `FontSize`, `Window` look or `WindowBackground`/`WindowText`/`WindowAccent`, checked with FeroSSH's `all_readable`), smaller mistakes as warnings ("(see file)") and bad files greyed with the reason; picking sets the pane's theme, font (if installed), size and window colours; *Save this look as a theme…* (`theme::write`, `theme::file_name`, palette `save-theme`); a theme's own window colours show under Follow the terminal theme. The custom themes left View › Theme (this pane) for this menu, as in FeroSSH.
 - F11 full screen as an option in a submenu. S
 - Open links (menu option). S
 - Tools submenu: add Connection log. S

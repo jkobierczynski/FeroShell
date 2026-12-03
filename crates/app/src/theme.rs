@@ -298,7 +298,7 @@ pub fn rule_for<'a>(
 /// read as a theme until renamed).
 pub const EXAMPLE: &str = "\
 # A FeroShell theme (FeroSSH's format). Copy this file to a name ending
-# in .theme, edit it, and pick it under View > Theme.
+# in .theme, edit it, and pick it under Settings > Custom themes.
 Name       My theme
 Base       Nord            # start from a built-in theme (optional)
 Foreground #D8DEE9
@@ -318,11 +318,32 @@ const MAX_FILE: u64 = 16 * 1024;
 /// The longest theme name, in characters.
 const MAX_NAME: usize = 40;
 
+/// The window colours a custom theme brings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSpec {
+    /// One of Settings › Window colours' fixed looks.
+    Look(crate::ui_colours::WindowColours),
+    /// Its own background, text and accent.
+    Colours(Rgb, Rgb, Rgb),
+}
+
+/// One theme file, read (Settings › Custom themes): a palette and, if it
+/// says so, a font, a text size and window colours.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Custom {
+    pub theme: Theme,
+    pub font: Option<String>,
+    pub size: Option<f32>,
+    pub window: Option<WindowSpec>,
+    /// What was wrong but left out, for the menu to show ("(see file)").
+    pub warnings: Vec<String>,
+}
+
 /// The built-in themes and the user's theme files.
 #[derive(Debug, Default)]
 pub struct Library {
     /// Themes read from the themes folder, sorted by name.
-    pub custom: Vec<Theme>,
+    pub custom: Vec<Custom>,
     /// Files that could not be used: file name and why.
     pub problems: Vec<(String, String)>,
 }
@@ -363,16 +384,23 @@ impl Library {
                 Ok(_) => std::fs::read_to_string(&path).map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
-            match text.and_then(|t| parse(&t, &stem)) {
-                Ok(t) if lib.custom.iter().any(|c| same_name(&c.name, &t.name)) => {
-                    lib.problems
-                        .push((file, format!("another file is also called {}", t.name)));
+            match text.and_then(|t| parse_custom(&t, &stem)) {
+                Ok(t)
+                    if lib
+                        .custom
+                        .iter()
+                        .any(|c| same_name(&c.theme.name, &t.theme.name)) =>
+                {
+                    lib.problems.push((
+                        file,
+                        format!("another file is also called {}", t.theme.name),
+                    ));
                 }
                 Ok(t) => lib.custom.push(t),
                 Err(e) => lib.problems.push((file, e)),
             }
         }
-        lib.custom.sort_by_key(|t| t.name.to_lowercase());
+        lib.custom.sort_by_key(|t| t.theme.name.to_lowercase());
         lib
     }
 
@@ -380,33 +408,61 @@ impl Library {
     /// wins.
     #[must_use]
     pub fn find(&self, name: &str) -> Option<Theme> {
-        Theme::builtin_named(name).cloned().or_else(|| {
-            self.custom
-                .iter()
-                .find(|t| same_name(&t.name, name))
-                .cloned()
-        })
+        Theme::builtin_named(name)
+            .cloned()
+            .or_else(|| self.custom_named(name).map(|c| c.theme.clone()))
+    }
+
+    /// A custom theme by name, ignoring case.
+    #[must_use]
+    pub fn custom_named(&self, name: &str) -> Option<&Custom> {
+        if Theme::builtin_named(name).is_some() {
+            return None;
+        }
+        self.custom.iter().find(|c| same_name(&c.theme.name, name))
     }
 }
 
-/// Read a theme file (FeroSSH's format; its font and window colour
-/// lines are left out). `fallback` names it when it has no `Name` line.
+/// Read a theme file's palette; see [`parse_custom`].
+///
+/// # Errors
+/// What makes it unusable.
+pub fn parse(text: &str, fallback: &str) -> Result<Theme, String> {
+    parse_custom(text, fallback).map(|c| c.theme)
+}
+
+/// Read a theme file (FeroSSH's format). `fallback` names it when it has
+/// no `Name` line (its file name). Mistakes that leave a usable theme
+/// (an unknown line, a font size out of range, unreadable window colours)
+/// are `warnings`; a bad colour or name makes it unusable, as in FeroSSH.
 ///
 /// ```text
 /// Name       Sandstorm
-/// Base       Nord          # start from a built-in theme (optional)
+/// Base       Nord            # start from a built-in theme (optional)
+/// Font       Cascadia Mono   # optional
+/// FontSize   11              # optional
 /// Foreground #D8DEE9
 /// Background #2E3440
 /// Cursor     #88C0D0
 /// CursorText #2E3440
-/// Color0     #3B4252       # Color0 to Color15: the ANSI colours
+/// Color0     #3B4252         # Color0 to Color15: the ANSI colours
+/// Window     sand            # a Window colours look (optional), or
+/// WindowBackground #ECE5D8   # the window's own three colours
+/// WindowText       #2A241C
+/// WindowAccent     #8C5A1E
 /// ```
 ///
 /// # Errors
-/// What is wrong with it.
-pub fn parse(text: &str, fallback: &str) -> Result<Theme, String> {
+/// What makes it unusable.
+pub fn parse_custom(text: &str, fallback: &str) -> Result<Custom, String> {
+    use crate::ui_colours::WindowColours;
     let mut theme = Theme::nord();
     let mut name = None;
+    let mut font = None;
+    let mut size = None;
+    let mut look = None;
+    let mut window = [None; 3];
+    let mut warnings = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = strip_comment(line).trim();
         if line.is_empty() {
@@ -422,36 +478,190 @@ pub fn parse(text: &str, fallback: &str) -> Result<Theme, String> {
         let key = key.to_ascii_lowercase();
         match key.as_str() {
             "name" => name = Some(value.to_owned()),
-            "base" => {
-                let Some(b) = Theme::builtin_named(value) else {
-                    return Err(format!("line {}: no built-in theme {value}", n + 1));
-                };
-                let keep = theme.name.clone();
-                theme = b.clone();
-                theme.name = keep;
-            }
+            "base" => match Theme::builtin_named(value) {
+                Some(b) => {
+                    if theme_lines_over(text, n) {
+                        warnings.push(format!(
+                            "line {}: Base after colour lines undoes them; put it first",
+                            n + 1
+                        ));
+                    }
+                    theme = b.clone();
+                }
+                None => warnings.push(format!("no built-in theme named {value}; Nord used")),
+            },
             "foreground" => theme.foreground = colour()?,
             "background" => theme.background = colour()?,
             "cursor" => theme.cursor = colour()?,
             "cursortext" => theme.cursor_text = colour()?,
-            // FeroSSH's font and window colour lines: not used here.
-            "font" | "fontsize" | "window" | "windowbackground" | "windowtext" | "windowaccent" => {
-            }
-            k => match k
-                .strip_prefix("color")
-                .and_then(|i| i.parse::<usize>().ok())
-            {
-                Some(i) if i < 16 => theme.ansi[i] = colour()?,
-                _ => return Err(format!("line {}: unknown setting {key}", n + 1)),
+            "font" if !value.is_empty() => font = Some(value.to_owned()),
+            "fontsize" => match value.parse::<f32>() {
+                Ok(s) if (6.0..=72.0).contains(&s) => size = Some(s),
+                _ => warnings.push(format!("line {}: font size 6 to 72", n + 1)),
             },
+            "window" => match WindowColours::parse(value).filter(|c| c.is_fixed()) {
+                Some(c) => look = Some(c),
+                None => warnings.push(format!("line {}: no window colours named {value}", n + 1)),
+            },
+            "windowbackground" => window[0] = Some(colour()?),
+            "windowtext" => window[1] = Some(colour()?),
+            "windowaccent" => window[2] = Some(colour()?),
+            k if k.starts_with("color") => {
+                let i = k
+                    .strip_prefix("color")
+                    .and_then(|i| i.parse::<usize>().ok())
+                    .filter(|i| *i < 16)
+                    .ok_or_else(|| format!("line {}: Color0 to Color15", n + 1))?;
+                theme.ansi[i] = colour()?;
+            }
+            _ => warnings.push(format!("line {}: unknown {key}", n + 1)),
         }
     }
     let name = clean_name(name.as_deref().unwrap_or(fallback))?;
     theme.name = Cow::Owned(name);
-    if contrast(theme.foreground, theme.background) < 3.0 {
-        return Err("its text is hard to read on its background (contrast below 3:1)".into());
+    if contrast(theme.foreground, theme.background) < 4.5 {
+        warnings.push("its text is hard to read on its background".into());
     }
-    Ok(theme)
+    let window = match (look, window) {
+        (_, [Some(bg), Some(text), accent]) => {
+            // The selected tab's line is a graphic: 3:1 on the window.
+            let accent = match accent {
+                Some(a) if crate::ui_colours::contrast(a, bg) < 3.0 => {
+                    warnings
+                        .push("window accent below 3:1 on its background; text colour used".into());
+                    text
+                }
+                a => a.unwrap_or(text),
+            };
+            if crate::ui_colours::all_readable(&crate::ui_colours::custom(bg, text, accent)) {
+                Some(WindowSpec::Colours(bg, text, accent))
+            } else {
+                warnings.push(
+                    "window text below 4.5:1 on the window, bar or tabs; window colours left out"
+                        .into(),
+                );
+                None
+            }
+        }
+        (look, [None, None, None]) => look.map(WindowSpec::Look),
+        (look, _) => {
+            warnings.push("WindowBackground needs WindowText too".into());
+            look.map(WindowSpec::Look)
+        }
+    };
+    Ok(Custom {
+        theme,
+        font,
+        size,
+        window,
+        warnings,
+    })
+}
+
+/// Whether a colour line comes before line `n` of `text` (a `Base` there
+/// replaces it).
+fn theme_lines_over(text: &str, n: usize) -> bool {
+    text.lines().take(n).any(|l| {
+        let k = strip_comment(l)
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        matches!(
+            k.as_str(),
+            "foreground" | "background" | "cursor" | "cursortext"
+        ) || k.starts_with("color")
+    })
+}
+
+fn hex(c: Rgb) -> String {
+    format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2)
+}
+
+/// A theme file's text (FeroSSH's format): theme `name` with `theme`'s
+/// colours, and a font, size and window colours if given.
+#[must_use]
+pub fn write(
+    name: &str,
+    theme: &Theme,
+    font: Option<&str>,
+    size: Option<f32>,
+    window: Option<WindowSpec>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "# FeroShell theme (FeroSSH's format). Change any line; Settings › Custom\n\
+         # themes reads it again when it opens. Colours are #RRGGBB. Font,\n\
+         # FontSize and the Window lines are optional.\n",
+    );
+    let _ = writeln!(out, "Name       {name}");
+    if let Some(family) = font {
+        let _ = writeln!(out, "Font       {family}");
+    }
+    if let Some(size) = size {
+        let _ = writeln!(out, "FontSize   {size}");
+    }
+    let _ = writeln!(out, "Foreground {}", hex(theme.foreground));
+    let _ = writeln!(out, "Background {}", hex(theme.background));
+    let _ = writeln!(out, "Cursor     {}", hex(theme.cursor));
+    let _ = writeln!(out, "CursorText {}", hex(theme.cursor_text));
+    for (i, c) in theme.ansi.iter().enumerate() {
+        let _ = writeln!(out, "Color{i:<5} {}", hex(*c));
+    }
+    match window {
+        Some(WindowSpec::Look(c)) => {
+            let _ = writeln!(out, "Window     {}", c.name());
+        }
+        Some(WindowSpec::Colours(bg, text, accent)) => {
+            let _ = writeln!(out, "WindowBackground {}", hex(bg));
+            let _ = writeln!(out, "WindowText       {}", hex(text));
+            let _ = writeln!(out, "WindowAccent     {}", hex(accent));
+        }
+        None => {}
+    }
+    out
+}
+
+/// A file name for theme `name` (FeroSSH's rule): characters Windows
+/// refuses become `_`, and its device names get a `_` in front.
+#[must_use]
+pub fn file_name(name: &str) -> String {
+    let stem: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = stem.trim_end_matches(['.', ' ']);
+    let device = stem.split('.').next().is_some_and(|base| {
+        let base = base.trim_end().to_ascii_uppercase();
+        matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((base.starts_with("COM") || base.starts_with("LPT"))
+                && base.len() == 4
+                && base.ends_with(|c: char| ('1'..='9').contains(&c)))
+    });
+    let stem = if device {
+        format!("_{stem}")
+    } else {
+        stem.to_owned()
+    };
+    format!(
+        "{}.{EXTENSION}",
+        if stem.is_empty() { "theme" } else { &stem }
+    )
+}
+
+/// A name a theme may be saved under.
+///
+/// # Errors
+/// Why not.
+pub fn check_name(name: &str) -> Result<String, String> {
+    clean_name(name)
 }
 
 fn clean_name(name: &str) -> Result<String, String> {
@@ -1087,7 +1297,86 @@ mod tests {
         assert!(parse("Name Nord", "x").is_err(), "a built-in name");
         assert!(parse("Color16 #000000", "x").is_err());
         assert!(parse("Background red", "x").is_err());
-        assert!(parse("Foreground #2E3440", "x").is_err(), "unreadable");
+    }
+
+    #[test]
+    fn a_custom_theme_brings_its_font_size_and_window() {
+        use crate::ui_colours::WindowColours;
+        let c = parse_custom(
+            "Name Sandstorm\nFont Noto Sans Mono\nFontSize 11\nWindow sand\n",
+            "x",
+        )
+        .unwrap();
+        assert_eq!(c.font.as_deref(), Some("Noto Sans Mono"));
+        assert_eq!(c.size, Some(11.0));
+        assert_eq!(c.window, Some(WindowSpec::Look(WindowColours::Sand)));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        // FeroShell's own word for a look reads too.
+        let c = parse_custom("Window soft-grey\n", "x").unwrap();
+        assert_eq!(c.window, Some(WindowSpec::Look(WindowColours::SoftGrey)));
+    }
+
+    #[test]
+    fn smaller_mistakes_are_warnings() {
+        let c = parse_custom(
+            "FontSize 200\nWindow light\nWhatever 1\nBase Nope\nForeground #2E3440\n\
+             WindowBackground #FFFFFF\n",
+            "x",
+        )
+        .unwrap();
+        assert_eq!(c.warnings.len(), 6, "{:?}", c.warnings);
+        assert_eq!((c.size, c.window), (None, None));
+    }
+
+    #[test]
+    fn own_window_colours_need_to_read() {
+        let ok = parse_custom(
+            "WindowBackground #ECE5D8\nWindowText #2A241C\nWindowAccent #8C5A1E\n",
+            "x",
+        )
+        .unwrap();
+        assert!(
+            matches!(ok.window, Some(WindowSpec::Colours(..))),
+            "{:?}",
+            ok.warnings
+        );
+        let bad = parse_custom("WindowBackground #808080\nWindowText #888888\n", "x").unwrap();
+        assert_eq!(bad.window, None);
+        assert_eq!(bad.warnings.len(), 1, "{:?}", bad.warnings);
+    }
+
+    #[test]
+    fn a_written_theme_reads_back_the_same() {
+        use crate::ui_colours::WindowColours;
+        let t = Theme::builtin_named("Dracula").unwrap();
+        let text = write(
+            "Mine",
+            t,
+            Some("Noto Sans Mono"),
+            Some(12.5),
+            Some(WindowSpec::Look(WindowColours::Heather)),
+        );
+        let back = parse_custom(&text, "x").unwrap();
+        assert!(back.warnings.is_empty(), "{:?}", back.warnings);
+        assert_eq!(back.theme.name, "Mine");
+        assert_eq!(
+            (
+                back.theme.foreground,
+                back.theme.background,
+                back.theme.ansi
+            ),
+            (t.foreground, t.background, t.ansi)
+        );
+        assert_eq!(back.font.as_deref(), Some("Noto Sans Mono"));
+        assert_eq!(back.size, Some(12.5));
+        assert_eq!(back.window, Some(WindowSpec::Look(WindowColours::Heather)));
+    }
+
+    #[test]
+    fn file_names_are_safe() {
+        assert_eq!(file_name("My: theme?"), "My_ theme_.theme");
+        assert_eq!(file_name("con"), "_con.theme");
+        assert_eq!(file_name(" .. "), "theme.theme");
     }
 
     #[test]

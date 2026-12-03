@@ -413,8 +413,6 @@ fn theme_menu(
     ui: &mut egui::Ui,
     current: Option<&str>,
     picked: bool,
-    custom: &[String],
-    problems: &[(String, String)],
     preview: &mut Option<String>,
     action: &mut Option<Action>,
 ) {
@@ -462,13 +460,6 @@ fn theme_menu(
                 if !col.contains(&Group::Classic) {
                     return;
                 }
-                if !custom.is_empty() {
-                    ui.label(RichText::new("Your themes").weak().small());
-                    for n in custom {
-                        entry(ui, n);
-                    }
-                    ui.add_space(6.0);
-                }
                 // The commands, here rather than under the columns: the
                 // dark column is as tall as a small window.
                 ui.separator();
@@ -493,16 +484,66 @@ fn theme_menu(
                     );
                 }
                 item(ui, "Open themes folder", true, Action::OpenThemesFolder);
-                for (file, why) in problems {
-                    ui.label(RichText::new(format!("{file}: {why}")).small().color(
-                        crate::ui_colours::on(ui, Color32::from_rgb(0xe0, 0x90, 0x60)),
-                    ));
-                }
             });
         }
     });
     if let Some(a) = chosen.into_inner() {
         *action = Some(a);
+    }
+}
+
+/// A custom theme as Settings › Custom themes lists it.
+struct CustomRow {
+    name: String,
+    /// Its font and size, when it sets them.
+    detail: String,
+    warnings: Vec<String>,
+}
+
+/// Settings › Custom themes (font and colours), as FeroSSH's: the theme
+/// files, ticked when the focused pane uses one, previewed on hover; the
+/// files that cannot be used, greyed with why.
+fn custom_theme_menu(
+    ui: &mut egui::Ui,
+    current: Option<&str>,
+    rows: &[CustomRow],
+    problems: &[(String, String)],
+    preview: &mut Option<String>,
+    action: &mut Option<Action>,
+) {
+    if rows.is_empty() && problems.is_empty() {
+        ui.add_enabled(false, egui::Button::new("(none yet)"));
+    }
+    for row in rows {
+        let on = current.is_some_and(|c| c.eq_ignore_ascii_case(&row.name));
+        let mut label = row.name.clone();
+        if !row.warnings.is_empty() {
+            label.push_str(" (see file)");
+        }
+        let mut r = ui
+            .add(egui::Button::selectable(on, label).right_text(RichText::new(&row.detail).weak()));
+        if !row.warnings.is_empty() {
+            r = r.on_hover_text(row.warnings.join("\n"));
+        }
+        if r.hovered() {
+            *preview = Some(row.name.clone());
+        }
+        if r.clicked() {
+            *action = Some(Action::UseCustomTheme(row.name.clone()));
+            ui.close();
+        }
+    }
+    for (file, why) in problems {
+        ui.add_enabled(false, egui::Button::new(format!("{file}: {why}")));
+    }
+    ui.separator();
+    if ui.button("Save this look as a theme…").clicked() {
+        *action = Some(Action::SaveTheme);
+        ui.close();
+    }
+    if ui.button("Open themes folder").clicked() {
+        *action = Some(Action::OpenThemesFolder);
+        ui.close();
     }
 }
 
@@ -645,6 +686,11 @@ enum Action {
     /// Make this theme the default.
     SetDefaultTheme(String),
     OpenThemesFolder,
+    /// Settings › Custom themes: give the focused pane a custom theme's
+    /// colours, font, size and window colours.
+    UseCustomTheme(String),
+    /// Settings › Custom themes › Save this look as a theme….
+    SaveTheme,
     QuickConnect,
     NewProfile,
     EditProfile(String),
@@ -836,6 +882,8 @@ pub struct App {
     /// Save layout as workspace: the name typed, and whether that name's
     /// file is there (then the button replaces it).
     save_workspace: Option<(String, bool)>,
+    /// Save this look as a theme…: the name typed.
+    save_theme: Option<String>,
     /// A workspace to open on the next frame (the last layout, at start).
     pending_workspace: Option<crate::workspace::Workspace>,
     /// The side pane's page and whether it was open before the command
@@ -1152,6 +1200,7 @@ impl App {
             zoomed: HashMap::new(),
             session_mgr: crate::sessions::Manager::default(),
             save_workspace: None,
+            save_theme: None,
             pending_workspace: None,
             startup_actions: Vec::new(),
             palette_return: None,
@@ -1737,6 +1786,112 @@ impl App {
         Ok(said)
     }
 
+    /// Settings › Custom themes: the focused pane gets the theme's colours,
+    /// its font (when installed) and size; its window colours replace
+    /// Settings › Window colours.
+    fn use_custom_theme(&mut self, name: &str) {
+        use crate::theme::WindowSpec;
+        use crate::ui_colours::WindowColours;
+        let Some(c) = self.themes.custom_named(name).cloned() else {
+            self.toast(format!("No theme {name} in the themes folder"));
+            return;
+        };
+        let Some(t) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        t.theme = Some(c.theme.name.to_string());
+        if let Some(size) = c.size {
+            t.font_size = Some(size.clamp(6.0, 72.0));
+        }
+        let mut missing = None;
+        if let Some(f) = c.font {
+            if fonts::installed(&f) {
+                t.font = Some(f);
+            } else {
+                missing = Some(f);
+            }
+        }
+        match c.window {
+            Some(WindowSpec::Look(look)) => self.settings.settings.window_colours = look,
+            Some(WindowSpec::Colours(..)) => {
+                self.settings.settings.window_colours = WindowColours::Theme;
+            }
+            None => {}
+        }
+        if let Some(f) = missing {
+            self.toast(format!(
+                "{name}: the font {f} is not installed here; the pane keeps its font"
+            ));
+        }
+    }
+
+    /// Write the focused pane's look (colours, font, size, and the window
+    /// colours when they are a fixed look or a custom theme's own) as
+    /// theme `name`, and give the pane that theme.
+    fn save_theme_file(&mut self, name: &str) -> Result<String, String> {
+        use crate::theme::WindowSpec;
+        use crate::ui_colours::WindowColours;
+        let name = crate::theme::check_name(name)?;
+        let t = self.tabs.get(self.active).ok_or("no pane")?;
+        let theme = self.theme_of(self.active);
+        let s = &self.settings.settings;
+        let font = self
+            .pane_font(t)
+            .unwrap_or_else(|| s.font_family().to_owned());
+        let size = t.font_size.unwrap_or(s.font_size);
+        let window = match s.window_colours {
+            m if m.is_fixed() => Some(WindowSpec::Look(m)),
+            WindowColours::Theme => self
+                .themes
+                .custom_named(&theme.name)
+                .and_then(|c| c.window)
+                .filter(|w| matches!(w, WindowSpec::Colours(..))),
+            _ => None,
+        };
+        let text = crate::theme::write(&name, &theme, Some(&font), Some(size), window);
+        let dir = self.paths.config_dir.join("themes");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // A theme of this name in another file is replaced there.
+        let path = self
+            .theme_file_of(&name)
+            .unwrap_or_else(|| dir.join(crate::theme::file_name(&name)));
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.themes = crate::theme::Library::load(&dir);
+        self.themes_read = std::time::Instant::now();
+        // A warning theme stays on the pane, so its warnings stay.
+        let warning = matches!(
+            crate::theme::Theme::builtin_named(&theme.name).map(crate::theme::Theme::group),
+            Some(crate::theme::Group::Warning)
+        );
+        if !warning && let Some(t) = self.tabs.get_mut(self.active) {
+            t.theme = Some(name.clone());
+        }
+        Ok(name)
+    }
+
+    /// The file holding custom theme `name`, if one does.
+    fn theme_file_of(&self, name: &str) -> Option<std::path::PathBuf> {
+        let dir = self.paths.config_dir.join("themes");
+        std::fs::read_dir(&dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(crate::theme::EXTENSION))
+            })
+            .find(|p| {
+                let stem = p
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                std::fs::read_to_string(p)
+                    .ok()
+                    .and_then(|text| crate::theme::parse_custom(&text, &stem).ok())
+                    .is_some_and(|c| c.theme.name.eq_ignore_ascii_case(name.trim()))
+            })
+    }
+
     /// Read the theme files again, at most every few seconds (the theme
     /// menu calls this when it opens, so a new or edited file shows up).
     fn reload_themes(&mut self) {
@@ -1889,8 +2044,17 @@ impl App {
     /// focused pane's theme.
     fn window_colours(&self, ctx: &egui::Context) -> crate::ui_colours::UiColours {
         let theme = self.theme_of(self.active);
+        let mode = self.settings.settings.window_colours;
+        // A custom theme's own window colours show while the window
+        // follows the terminal theme (as in FeroSSH).
+        if mode == crate::ui_colours::WindowColours::Theme
+            && let Some(crate::theme::WindowSpec::Colours(bg, text, accent)) =
+                self.themes.custom_named(&theme.name).and_then(|c| c.window)
+        {
+            return crate::ui_colours::custom(bg, text, accent);
+        }
         let system_dark = ctx.system_theme() == Some(egui::Theme::Dark);
-        crate::ui_colours::resolve(self.settings.settings.window_colours, &theme, system_dark)
+        crate::ui_colours::resolve(mode, &theme, system_dark)
     }
 
     /// What the server status bar shows for the focused terminal, keeping
@@ -3482,6 +3646,10 @@ impl App {
                 Action::SaveWorkspace
             }
             Command::WorkspacesFolder => Action::OpenWorkspacesFolder,
+            Command::SaveTheme => {
+                tab?;
+                Action::SaveTheme
+            }
             Command::MovePaneToTab => {
                 if !split {
                     return None;
@@ -3545,11 +3713,20 @@ impl App {
             .tabs
             .get(self.active)
             .is_some_and(|t| t.theme.is_some());
-        let custom: Vec<String> = self
+        let custom: Vec<CustomRow> = self
             .themes
             .custom
             .iter()
-            .map(|t| t.name.to_string())
+            .map(|c| CustomRow {
+                name: c.theme.name.to_string(),
+                detail: match (&c.font, c.size) {
+                    (Some(f), Some(s)) => format!("{f} {s}"),
+                    (Some(f), None) => f.clone(),
+                    (None, Some(s)) => format!("{s} pt"),
+                    (None, None) => String::new(),
+                },
+                warnings: c.warnings.clone(),
+            })
             .collect();
         let problems = self.themes.problems.clone();
         let mut theme_menu_open = false;
@@ -3832,6 +4009,17 @@ impl App {
                             ui,
                             current_theme.as_deref(),
                             picked,
+                            &mut preview,
+                            &mut theme_action,
+                        );
+                    });
+                });
+                ui.add_enabled_ui(has_tab, |ui| {
+                    ui.menu_button("Custom themes (font and colours)", |ui| {
+                        theme_menu_open = true;
+                        custom_theme_menu(
+                            ui,
+                            current_theme.as_deref(),
                             &custom,
                             &problems,
                             &mut preview,
@@ -5572,6 +5760,67 @@ impl App {
         {
             self.open_workspace(ctx, &ws);
         }
+        if let Some(name) = &mut self.save_theme {
+            let exists = !name.trim().is_empty() && self.themes.custom_named(name.trim()).is_some();
+            let problem = (!name.trim().is_empty())
+                .then(|| crate::theme::check_name(name).err())
+                .flatten();
+            let mut done = None;
+            let modal = egui::Modal::new(egui::Id::unique("save-theme")).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.heading("Save this look as a theme");
+                ui.weak(
+                    "The focused pane's colours, font and text size, and the window \
+                     colours when they are a grey or a tinted look. Settings › Custom \
+                     themes lists it.",
+                );
+                let r = ui.add(
+                    egui::TextEdit::singleline(name)
+                        .hint_text("Name")
+                        .desired_width(f32::INFINITY),
+                );
+                if !r.has_focus() && name.is_empty() {
+                    r.request_focus();
+                }
+                if let Some(p) = &problem {
+                    ui.colored_label(crate::ui_colours::on(ui, LOST), format!("Not usable: {p}."));
+                } else if exists {
+                    ui.colored_label(
+                        crate::ui_colours::on(ui, LOST),
+                        "A theme with this name is there: saving replaces it.",
+                    );
+                }
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let ok = !name.trim().is_empty() && problem.is_none();
+                    let label = if exists { "Replace" } else { "Save" };
+                    if ui.add_enabled(ok, egui::Button::new(label)).clicked() || (ok && enter) {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+            if modal.should_close() && done.is_none() {
+                done = Some(false);
+            }
+            match done {
+                Some(true) => {
+                    let name = name.trim().to_owned();
+                    self.save_theme = None;
+                    match self.save_theme_file(&name) {
+                        Ok(n) => self.toast(format!(
+                            "Saved the theme {n}. Settings › Custom themes gives it to any pane."
+                        )),
+                        Err(e) => self.toast(format!("The theme was not saved: {e}")),
+                    }
+                }
+                Some(false) => self.save_theme = None,
+                None => {}
+            }
+        }
         if let Some((name, exists)) = &mut self.save_workspace {
             let dir = self.paths.config_dir.join("workspaces");
             let mut done = None;
@@ -6851,6 +7100,12 @@ impl App {
                         t.font = name;
                     }
                 }
+                Action::UseCustomTheme(name) => self.use_custom_theme(&name),
+                Action::SaveTheme => {
+                    if self.tabs.get(self.active).is_some() {
+                        self.save_theme = Some(String::new());
+                    }
+                }
                 Action::SetDefaultTheme(name) => {
                     self.toast(format!("{name} is now the default theme"));
                     self.settings.settings.theme = name;
@@ -7231,7 +7486,7 @@ impl eframe::App for App {
                 .themes
                 .custom
                 .iter()
-                .map(|t| t.name.to_string())
+                .map(|t| t.theme.name.to_string())
                 .collect();
             let files = FileInfo {
                 config_dir: &paths.config_dir,
