@@ -27,7 +27,9 @@ use crate::logging::{LogSink, SinkKind};
 use crate::palette::{EditorOutcome, Entry as PaletteEntry, KeyEditor, PaletteState, Target};
 use crate::profiles::ProfileStore;
 use crate::reconnect::{Retry, Seen, Step};
-use crate::session::{Failure, LogSlot, SessionConfig, SessionHandle, SessionLog, Status, TmuxCmd};
+use crate::session::{
+    Answer, Failure, LogSlot, Prompt, SessionConfig, SessionHandle, SessionLog, Status, TmuxCmd,
+};
 use crate::settings::{FONT_SIZE_RANGE, SettingsFile, TabBar};
 use crate::sidepane::{FileInfo, Page, PaneAction, SidePane};
 use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview, drop_side};
@@ -386,6 +388,8 @@ enum Modal {
     /// Starting an agent on a Production connection: how, tab, command,
     /// the host's name.
     ConfirmAgentOnProduction(AgentStart, u64, String, String),
+    /// Run on hosts…: these hosts have the Production theme or tag.
+    ConfirmRunOnProduction(Vec<String>),
     /// Forward web servers they start: an agent's web server listens
     /// here now. Agent tab title, its port there, the address here.
     OpenAgentWebServer(String, u16, String),
@@ -669,6 +673,23 @@ enum AgentStart {
     NewWorktree,
     /// Start … in an existing worktree….
     ExistingWorktree,
+}
+
+/// What a login prompt asks for, in words for a run's report.
+fn prompt_what(p: &Prompt) -> &'static str {
+    match p {
+        Prompt::HostKey(..) => "an unknown host key to be accepted",
+        Prompt::Passphrase { .. } => "a key passphrase",
+        Prompt::Password { retry: true, .. } => "the password again (the one given was refused)",
+        Prompt::Password { .. } => "a password",
+        Prompt::KeyboardInteractive(_) => "a code or answer (keyboard-interactive)",
+        Prompt::ProxyCommand { .. } => "allowing its ProxyCommand",
+        Prompt::PasswordCommand { .. } => "allowing its password command",
+        Prompt::SecurityKeyPin { .. } => "a security key PIN",
+        Prompt::SecurityKeyTouch { .. } => "a touch of the security key",
+        Prompt::ProxyPassword { .. } => "the proxy's password",
+        Prompt::AgentSign(_) | Prompt::Zmodem(_) => "an answer",
+    }
 }
 
 /// Whether a connection counts as Production for Session › Coding agents
@@ -970,6 +991,11 @@ pub struct App {
     scripts_page: crate::scripts_ui::Page,
     /// The scripts running in terminals, one per terminal at most.
     script_runs: Vec<crate::script_run::Run>,
+    /// Run on hosts…: the hosts being picked, the run waiting for the
+    /// Production question, and the run with its report.
+    run_picker: Option<crate::batch::Picker>,
+    run_pending: Option<(Vec<String>, crate::batch::Run)>,
+    run_report: Option<crate::batch::Report>,
     /// The active terminal and the one before it, for a script's
     /// `@pane last`.
     focus_trail: (Option<u64>, Option<u64>),
@@ -1343,6 +1369,9 @@ impl App {
             known_hosts_page: crate::known_hosts_ui::Page::default(),
             scripts_page: crate::scripts_ui::Page::default(),
             script_runs: Vec::new(),
+            run_picker: None,
+            run_pending: None,
+            run_report: None,
             focus_trail: (None, None),
             paths: startup.paths,
             keychain,
@@ -3747,6 +3776,9 @@ impl App {
                 Some(crate::scripts_ui::Pick::Run { snippet, values }) => {
                     self.run_script(&snippet, &values);
                 }
+                Some(crate::scripts_ui::Pick::RunOnHosts { snippet, values }) => {
+                    self.pick_run_hosts(snippet, values);
+                }
                 // Its arguments are asked in the Scripts page.
                 None if self.scripts_page.asking() => {
                     self.side_pane_open = true;
@@ -3812,6 +3844,589 @@ impl App {
         });
     }
 
+    /// Run on hosts…: the picker of the saved sessions to run `snippet`
+    /// on, with argument `values`. Those the script is kept to are picked.
+    fn pick_run_hosts(&mut self, snippet: feroshell_script::Snippet, values: Vec<(u8, String)>) {
+        if self.run_picker.is_some() || self.run_report.as_ref().is_some_and(|r| !r.over()) {
+            self.toast("A script run on hosts is still going: stop it or let it finish first");
+            return;
+        }
+        let hosts: Vec<crate::batch::PickHost> = self
+            .profiles
+            .list
+            .profiles
+            .iter()
+            .filter(|p| p.kind == fero_core::config::Kind::Terminal && !p.host.is_empty())
+            .map(|p| {
+                let place = feroshell_script::steps::Place {
+                    session: p.name.clone(),
+                    host: p.host.clone(),
+                    folder: (!p.group.is_empty()).then(|| p.group.clone()),
+                };
+                crate::batch::PickHost {
+                    profile: p.id.clone(),
+                    name: if p.name.is_empty() {
+                        p.host.clone()
+                    } else {
+                        p.name.clone()
+                    },
+                    folder: p.group.clone(),
+                    detail: if p.user.is_empty() {
+                        p.host.clone()
+                    } else {
+                        format!("{}@{}", p.user, p.host)
+                    },
+                    picked: !snippet.everywhere() && snippet.applies(Some(&place)),
+                }
+            })
+            .collect();
+        if hosts.is_empty() {
+            self.toast("No saved sessions to run it on: save the hosts as sessions first");
+            return;
+        }
+        let parallel = self.settings.settings.run_parallel;
+        self.run_picker = Some(crate::batch::Picker::new(snippet, values, hosts, parallel));
+    }
+
+    /// The picker of Run on hosts…, while open.
+    fn run_picker_ui(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.run_picker.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        let mut start = false;
+        let mut cancel = false;
+        egui::Window::new(format!("Run {} on hosts", p.snippet.name))
+            .id(egui::Id::unique("run-on-hosts"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([440.0, 460.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        "Each host connects in a terminal no tab shows; the report says how \
+                         each went and what @capture steps kept.",
+                    )
+                    .weak(),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.filter)
+                        .hint_text("Filter")
+                        .desired_width(f32::INFINITY),
+                );
+                let folders = p.folders();
+                egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - 110.0).max(80.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if folders.is_empty() {
+                            ui.label(egui::RichText::new("No session matches.").weak());
+                        }
+                        for (folder, members) in &folders {
+                            if !folder.is_empty() || folders.len() > 1 {
+                                let all = members.iter().all(|&i| p.hosts[i].picked);
+                                let mut tick = all;
+                                let title = if folder.is_empty() {
+                                    "No folder"
+                                } else {
+                                    folder.as_str()
+                                };
+                                if ui
+                                    .checkbox(&mut tick, egui::RichText::new(title).strong())
+                                    .clicked()
+                                {
+                                    p.toggle_all(members);
+                                }
+                            }
+                            for &i in members {
+                                let h = &mut p.hosts[i];
+                                ui.horizontal(|ui| {
+                                    ui.add_space(16.0);
+                                    if ui.checkbox(&mut h.picked, &h.name).changed() {
+                                        p.error = None;
+                                    }
+                                    ui.label(egui::RichText::new(&h.detail).weak());
+                                });
+                            }
+                        }
+                    });
+                ui.separator();
+                egui::Grid::new("run-on-hosts-grid")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("At once");
+                        ui.add(egui::TextEdit::singleline(&mut p.parallel).desired_width(40.0));
+                        ui.end_row();
+                        ui.label("Password");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *p.password.0)
+                                .password(true)
+                                .hint_text("for hosts that ask; kept for this run only")
+                                .desired_width(240.0),
+                        );
+                        ui.end_row();
+                    });
+                if let Some(e) = &p.error {
+                    ui.colored_label(ui.visuals().warn_fg_color, e);
+                }
+                ui.horizontal(|ui| {
+                    let n = p.picked();
+                    start = ui
+                        .add_enabled(
+                            n > 0,
+                            egui::Button::new(format!(
+                                "Run on {n} host{}",
+                                if n == 1 { "" } else { "s" }
+                            )),
+                        )
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if !open || cancel {
+            self.run_picker = None;
+            return;
+        }
+        if !start {
+            return;
+        }
+        let Some((ids, parallel)) = p.start() else {
+            return;
+        };
+        let Some(p) = self.run_picker.take() else {
+            return;
+        };
+        let password = (!p.password.0.is_empty()).then(|| p.password.clone());
+        let run = crate::batch::Run {
+            snippet: p.snippet,
+            args: p.args,
+            parallel,
+            password,
+        };
+        if run.snippet.lines.iter().any(|l| {
+            let l = l.trim_start();
+            l.starts_with("@pane") || l.starts_with("@tab")
+        }) {
+            self.toast(format!(
+                "{} moves to another pane or tab (@pane, @tab), so it cannot run on hosts \
+                 without tabs",
+                run.snippet.name
+            ));
+            return;
+        }
+        self.settings.settings.run_parallel = parallel;
+        let production: Vec<String> = ids
+            .iter()
+            .filter_map(|id| self.profiles.list.get(id))
+            .filter(|p| is_production(&self.profile_theme_name(p), &p.group))
+            .map(|p| {
+                if p.name.is_empty() {
+                    p.host.clone()
+                } else {
+                    p.name.clone()
+                }
+            })
+            .collect();
+        if !production.is_empty() {
+            self.run_pending = Some((ids, run));
+            self.modal = Some(Modal::ConfirmRunOnProduction(production));
+            return;
+        }
+        self.start_run(ctx, &ids, run);
+    }
+
+    /// The name of the theme saved session `p` gets, without a tab.
+    fn profile_theme_name(&self, p: &Profile) -> String {
+        let s = &self.settings.settings;
+        s.session_themes
+            .get(&self.session_key(p))
+            .cloned()
+            .or_else(|| {
+                s.theme_rules
+                    .iter()
+                    .filter(|r| r.matches(&p.name, &p.host, &p.group))
+                    .find(|r| !r.theme.is_empty())
+                    .map(|r| r.theme.clone())
+            })
+            .unwrap_or_else(|| s.theme.clone())
+    }
+
+    /// Starts `run` on saved sessions `ids`: its report opens and the
+    /// first hosts connect.
+    fn start_run(&mut self, ctx: &egui::Context, ids: &[String], run: crate::batch::Run) {
+        let rows = ids
+            .iter()
+            .filter_map(|id| self.profiles.list.get(id))
+            .map(|p| {
+                let label = if p.name.is_empty() { &p.host } else { &p.name };
+                crate::batch::ReportRow::new(&p.id, label)
+            })
+            .collect();
+        // The terminals of an earlier run that are still hidden go.
+        self.close_run_terminals();
+        let name = run.snippet.name.clone();
+        self.run_report = Some(crate::batch::Report::new(&name, rows, run));
+        self.pump_run(ctx);
+    }
+
+    /// Starts the queued hosts of the run there is room for, each in a
+    /// terminal no tab shows.
+    fn pump_run(&mut self, ctx: &egui::Context) {
+        let starts: Vec<(usize, String)> = match self.run_report.as_mut() {
+            Some(r) => r
+                .starting(Instant::now())
+                .into_iter()
+                .filter_map(|i| r.rows.get(i).map(|row| (i, row.profile.clone())))
+                .collect(),
+            None => return,
+        };
+        for (i, id) in starts {
+            let Some(profile) = self.profiles.list.get(&id).cloned() else {
+                if let Some(row) = self.run_report.as_mut().and_then(|r| r.rows.get_mut(i)) {
+                    row.state =
+                        crate::batch::RowState::Failed("the session is no longer saved".into());
+                }
+                continue;
+            };
+            let tab = self.new_terminal(ctx, profile, None, None);
+            if let Some(row) = self.run_report.as_mut().and_then(|r| r.rows.get_mut(i)) {
+                row.tab = Some(tab.id);
+            }
+            self.hidden.push(tab);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Follows the run's hosts: logged in, they get the script; a login
+    /// that asks for anything or ends fails its row; slow ones time out.
+    fn tick_run(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.run_report.as_ref() else {
+            return;
+        };
+        if report.over() {
+            return;
+        }
+        let now = Instant::now();
+        let mut begin = Vec::new();
+        let mut fail = Vec::new();
+        let mut answer = Vec::new();
+        let password = report.run.password.clone();
+        for row in &report.rows {
+            let Some(id) = row.tab else { continue };
+            let Some(t) = self.any_tab(id) else {
+                if !row.state.over() && row.state != crate::batch::RowState::Queued {
+                    fail.push((id, "its terminal was closed".to_owned()));
+                }
+                continue;
+            };
+            match row.state {
+                crate::batch::RowState::Connecting => {}
+                crate::batch::RowState::Running => {
+                    // The connection ended before the script did.
+                    if !matches!(t.session.status(), Status::Connected(_)) {
+                        fail.push((
+                            id,
+                            "the connection closed before the script finished".into(),
+                        ));
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+            match t.session.status() {
+                Status::Connected(_) => begin.push(id),
+                Status::Failed(f) => fail.push((id, f.summary())),
+                Status::Closed(why) | Status::Lost(why) => fail.push((
+                    id,
+                    if why.is_empty() {
+                        "the connection closed".to_owned()
+                    } else {
+                        why
+                    },
+                )),
+                Status::Connecting | Status::Authenticating => {
+                    if let Some((pid, prompt)) = t.session.prompt() {
+                        match prompt {
+                            Prompt::Password { .. }
+                                if password.is_some() && !row.password_given =>
+                            {
+                                answer.push((id, pid));
+                            }
+                            p => fail.push((id, format!("asked for {}", prompt_what(&p)))),
+                        }
+                    }
+                }
+            }
+        }
+        for (id, pid) in answer {
+            if let (Some(t), Some(pw)) = (self.any_tab(id), password.as_ref()) {
+                t.session.answer(
+                    pid,
+                    Answer::Secret {
+                        value: pw.0.clone(),
+                        remember: false,
+                    },
+                );
+            }
+            if let Some(row) = self.run_report.as_mut().and_then(|r| r.row_mut(id)) {
+                row.password_given = true;
+            }
+        }
+        let mut changed = !fail.is_empty();
+        for (id, why) in fail {
+            self.stop_run_script(id);
+            if let Some(row) = self.run_report.as_mut().and_then(|r| r.row_mut(id))
+                && !row.state.over()
+            {
+                row.state = crate::batch::RowState::Failed(why);
+            }
+        }
+        for id in begin {
+            changed = true;
+            self.begin_run_script(id);
+        }
+        let timed_out = self
+            .run_report
+            .as_mut()
+            .map(|r| r.timed_out(now))
+            .unwrap_or_default();
+        for id in timed_out {
+            changed = true;
+            self.stop_run_script(id);
+        }
+        if changed {
+            self.pump_run(ctx);
+        }
+        // Soon again while hosts log in; at the latest by the next timeout.
+        let next = self
+            .run_report
+            .as_ref()
+            .and_then(crate::batch::Report::deadline)
+            .map_or(Duration::from_millis(200), |d| {
+                d.saturating_duration_since(now)
+                    .min(Duration::from_millis(200))
+            });
+        ctx.request_repaint_after(next);
+    }
+
+    /// A run's host logged in: the script starts there, its arguments and
+    /// that host's variables filled in.
+    fn begin_run_script(&mut self, id: u64) {
+        let Some((name, snippet, args)) = self
+            .run_report
+            .as_ref()
+            .map(|r| (r.name.clone(), r.run.snippet.clone(), r.run.args.clone()))
+        else {
+            return;
+        };
+        let Some(t) = self.any_tab(id) else { return };
+        let clipboard = feroshell_script::steps::uses_var(&snippet.lines, "clipboard");
+        let vars = self.script_vars(t, clipboard);
+        let steps = crate::script_run::steps_of(&snippet, &args, &vars);
+        if let Some(row) = self.run_report.as_mut().and_then(|r| r.row_mut(id)) {
+            row.state = crate::batch::RowState::Running;
+        }
+        let state = match self.run_steps(&name, steps, id) {
+            Err(why) => Some(crate::batch::RowState::Failed(why)),
+            // Typed at once: nothing to wait for.
+            Ok(()) if !self.script_runs.iter().any(|r| r.tab == id) => {
+                Some(crate::batch::RowState::Done)
+            }
+            Ok(()) => None,
+        };
+        if let Some(state) = state
+            && let Some(row) = self.run_report.as_mut().and_then(|r| r.row_mut(id))
+            && row.state == crate::batch::RowState::Running
+        {
+            row.state = state;
+        }
+    }
+
+    /// Stops the script running in terminal `id`, if one does.
+    fn stop_run_script(&mut self, id: u64) {
+        if let Some(k) = self.script_runs.iter().position(|r| r.tab == id) {
+            self.script_runs.remove(k);
+            if let Some(t) = self.any_tab(id) {
+                t.session.set_tap(false);
+            }
+        }
+    }
+
+    /// Closes the run's terminals that are still hidden (the ones shown
+    /// in a tab stay).
+    fn close_run_terminals(&mut self) {
+        let Some(r) = self.run_report.as_ref() else {
+            return;
+        };
+        let ids: Vec<u64> = r
+            .rows
+            .iter()
+            .filter_map(|row| row.tab)
+            .filter(|id| self.hidden.iter().any(|t| t.id == *id))
+            .collect();
+        for id in ids {
+            self.stop_run_script(id);
+            self.actions.push(Action::ForceCloseTab(id));
+        }
+    }
+
+    /// The report of the run on hosts, while open.
+    fn run_report_ui(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.run_report.as_mut() else {
+            return;
+        };
+        #[derive(PartialEq)]
+        enum Do {
+            Show(u64),
+            Copy,
+            Csv,
+            Retry,
+            Stop,
+            Close,
+        }
+        let mut todo = None;
+        let mut open = true;
+        let over = r.over();
+        egui::Window::new(format!("Script run: {}", r.name))
+            .id(egui::Id::unique("script-run-report"))
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(true)
+            .default_size([520.0, 320.0])
+            .show(ctx, |ui| {
+                let (done, bad) = r.counts();
+                let n = r.rows.len();
+                ui.label(if over {
+                    format!("Over: {done} of {n} done, {bad} failed or stopped.")
+                } else {
+                    format!(
+                        "{done} of {n} done, {bad} failed, {} running, {} queued.",
+                        r.active(),
+                        n - done - bad - r.active()
+                    )
+                });
+                egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - 40.0).max(80.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Grid::new("script-run-rows")
+                            .num_columns(3)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.label(egui::RichText::new("Host").strong());
+                                ui.label(egui::RichText::new("Status").strong());
+                                ui.label(egui::RichText::new("Captured").strong());
+                                ui.end_row();
+                                for (i, row) in r.rows.iter().enumerate() {
+                                    let sel = r.selected == Some(i);
+                                    let resp = ui.selectable_label(sel, &row.label);
+                                    if resp.clicked() {
+                                        r.selected = Some(i);
+                                    }
+                                    if resp.double_clicked()
+                                        && let Some(id) = row.tab
+                                    {
+                                        todo = Some(Do::Show(id));
+                                    }
+                                    let colour = match row.state {
+                                        crate::batch::RowState::Done => ui.visuals().text_color(),
+                                        crate::batch::RowState::Failed(_)
+                                        | crate::batch::RowState::Stopped => {
+                                            ui.visuals().warn_fg_color
+                                        }
+                                        _ => ui.visuals().weak_text_color(),
+                                    };
+                                    ui.colored_label(colour, row.state.label());
+                                    ui.label(row.values.join(", "));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.horizontal(|ui| {
+                    let shown = r
+                        .selected
+                        .and_then(|i| r.rows.get(i))
+                        .and_then(|row| row.tab);
+                    if ui
+                        .add_enabled(shown.is_some(), egui::Button::new("Show"))
+                        .on_hover_text("Its terminal in a tab, to see or answer it")
+                        .clicked()
+                        && let Some(id) = shown
+                    {
+                        todo = Some(Do::Show(id));
+                    }
+                    if ui
+                        .button("Copy")
+                        .on_hover_text("As a table, for a spreadsheet")
+                        .clicked()
+                    {
+                        todo = Some(Do::Copy);
+                    }
+                    if ui.button("Save CSV").clicked() {
+                        todo = Some(Do::Csv);
+                    }
+                    if ui
+                        .add_enabled(over && bad > 0, egui::Button::new("Retry failed"))
+                        .clicked()
+                    {
+                        todo = Some(Do::Retry);
+                    }
+                    if over {
+                        if ui.button("Close").clicked() {
+                            todo = Some(Do::Close);
+                        }
+                    } else if ui.button("Stop run").clicked() {
+                        todo = Some(Do::Stop);
+                    }
+                });
+            });
+        if !open {
+            todo = Some(if over { Do::Close } else { Do::Stop });
+        }
+        match todo {
+            None => {}
+            Some(Do::Show(id)) => self.actions.push(Action::Show(id)),
+            Some(Do::Copy) => {
+                let text = r.table();
+                ctx.copy_text(text);
+                self.toast("Copied the report as a table");
+            }
+            Some(Do::Csv) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let (_, _, stamp) = crate::scripts_ui::time_vars(now);
+                let dir = self.settings.settings.download_dir();
+                let path = dir.join(r.csv_name(&stamp));
+                let text = r.csv();
+                match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
+                    Ok(()) => self.toast(format!("Saved the report as {}", path.display())),
+                    Err(e) => self.toast(format!("Cannot save {}: {e}", path.display())),
+                }
+            }
+            Some(Do::Retry) => {
+                let old = r.retry();
+                for id in old {
+                    self.stop_run_script(id);
+                    if self.hidden.iter().any(|t| t.id == id) {
+                        self.actions.push(Action::ForceCloseTab(id));
+                    }
+                }
+                self.pump_run(ctx);
+            }
+            Some(Do::Stop) => {
+                for id in r.cancel() {
+                    self.stop_run_script(id);
+                }
+            }
+            Some(Do::Close) => {
+                self.close_run_terminals();
+                self.run_report = None;
+            }
+        }
+    }
+
     /// Types `steps` into terminal `id`: at once when none waits, else
     /// as a run fed the host's output.
     fn run_steps(
@@ -3820,7 +4435,7 @@ impl App {
         steps: Vec<feroshell_script::Step>,
         id: u64,
     ) -> Result<(), String> {
-        let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+        let Some(t) = self.any_tab(id) else {
             return Err(format!("{name}: the terminal is gone"));
         };
         let label = t.title();
@@ -3945,7 +4560,7 @@ impl App {
     fn script_actions(&mut self, id: u64, actions: Vec<feroshell_script::runner::Action>) {
         use feroshell_script::runner::Action as A;
         for action in actions {
-            let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+            let Some(t) = self.any_tab(id) else {
                 return;
             };
             match action {
@@ -3968,6 +4583,9 @@ impl App {
                 }
                 A::Save(..) => {}
                 A::Captured(value) => {
+                    if let Some(row) = self.run_report.as_mut().and_then(|r| r.row_mut(id)) {
+                        row.values.push(value.clone());
+                    }
                     if let Some(r) = self.script_runs.iter_mut().find(|r| r.tab == id) {
                         r.captured.push(value);
                     }
@@ -3978,6 +4596,19 @@ impl App {
                         continue;
                     };
                     let run = self.script_runs.remove(k);
+                    if let Some(row) = self.run_report.as_mut().and_then(|r| r.row_mut(id))
+                        && row.state == crate::batch::RowState::Running
+                    {
+                        use feroshell_script::runner::Outcome;
+                        row.state = match run.runner.outcome() {
+                            Some(Outcome::Failed(why)) => {
+                                crate::batch::RowState::Failed(why.clone())
+                            }
+                            Some(Outcome::Stopped) => crate::batch::RowState::Stopped,
+                            _ => crate::batch::RowState::Done,
+                        };
+                        continue;
+                    }
                     self.scripts_page.status = Some(run.ended());
                     if run.finished() && !run.after.is_empty() {
                         let rest = crate::script_run::carry(&run.runner, run.after);
@@ -3997,6 +4628,9 @@ impl App {
             self.focus_trail = (active, self.focus_trail.0);
         }
         self.scripts_page.windows(ctx, &self.paths.scripts());
+        self.run_picker_ui(ctx);
+        self.tick_run(ctx);
+        self.run_report_ui(ctx);
         if self.script_runs.is_empty() {
             return;
         }
@@ -4006,7 +4640,7 @@ impl App {
             let Some(k) = self.script_runs.iter().position(|r| r.tab == id) else {
                 continue;
             };
-            let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+            let Some(t) = self.any_tab(id) else {
                 // The terminal closed.
                 self.script_runs.remove(k);
                 continue;
@@ -7302,6 +7936,37 @@ impl App {
                     None => false,
                 }
             }
+            Modal::ConfirmRunOnProduction(hosts) => {
+                let list = hosts.join(", ");
+                let name = self
+                    .run_pending
+                    .as_ref()
+                    .map(|(_, r)| r.snippet.name.clone())
+                    .unwrap_or_default();
+                match dialogs::confirm(
+                    ctx,
+                    "run-on-production",
+                    "Run on Production?",
+                    &format!(
+                        "{list} {} the Production theme or tag. {name} will be typed there \
+                         without anyone watching.",
+                        if hosts.len() == 1 { "has" } else { "have" }
+                    ),
+                    "Run",
+                ) {
+                    Some(true) => {
+                        if let Some((ids, run)) = self.run_pending.take() {
+                            self.start_run(ctx, &ids, run);
+                        }
+                        true
+                    }
+                    Some(false) => {
+                        self.run_pending = None;
+                        true
+                    }
+                    None => false,
+                }
+            }
             Modal::ConfirmRemoveWorktree(tab, w, window) => {
                 let (tab, w, window) = (*tab, w.clone(), *window);
                 match dialogs::confirm(
@@ -9123,8 +9788,14 @@ impl eframe::App for App {
             if let Some(p) = theme_pick.take() {
                 self.theme_pick(p);
             }
-            if let Some(crate::scripts_ui::Pick::Run { snippet, values }) = script_pick.take() {
-                self.run_script(&snippet, &values);
+            match script_pick.take() {
+                Some(crate::scripts_ui::Pick::Run { snippet, values }) => {
+                    self.run_script(&snippet, &values);
+                }
+                Some(crate::scripts_ui::Pick::RunOnHosts { snippet, values }) => {
+                    self.pick_run_hosts(snippet, values);
+                }
+                None => {}
             }
             match r.inner {
                 Some(PaneAction::Connect(id)) => {
