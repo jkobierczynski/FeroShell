@@ -41,6 +41,10 @@ pub struct Settings {
     pub command_suggestions: bool,
     /// Edit › Right-click pastes, as in PuTTY.
     pub right_click_paste: bool,
+    /// Settings › Font ligatures: join programming ligatures (`->`, `!=`,
+    /// `===`) in fonts that have them, in every terminal pane. Off, each
+    /// character is drawn on its own, as FeroSSH does by default.
+    pub font_ligatures: bool,
     /// Settings › F11 switches full screen. Off, the key goes to the
     /// terminal (for programs that use it); Full screen stays in the menu
     /// and the command palette.
@@ -124,6 +128,10 @@ pub struct Settings {
     pub update_check_weekly: bool,
     /// When an update check last ran (seconds since 1970; 0: never).
     pub last_update_check: u64,
+    /// Session › Coding agents › Start … in tmux: the agent commands
+    /// offered (FeroSSH's `AgentCommand` lines); empty: `claude`, `codex`
+    /// and `aider`.
+    pub agent_commands: Vec<String>,
     /// The find bar's regular expression option.
     pub find_regex: bool,
     /// The colour theme of terminals with no other theme.
@@ -206,6 +214,7 @@ impl Default for Settings {
             copy_on_select: false,
             command_suggestions: false,
             right_click_paste: false,
+            font_ligatures: false,
             full_screen_key: true,
             auto_reconnect: true,
             allow_title_change: true,
@@ -239,6 +248,7 @@ impl Default for Settings {
             recent: Vec::new(),
             update_check_weekly: false,
             last_update_check: 0,
+            agent_commands: Vec::new(),
             find_regex: false,
             theme: crate::theme::DEFAULT.into(),
             theme_rules: crate::theme::ThemeRule::defaults(),

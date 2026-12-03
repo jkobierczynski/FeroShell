@@ -144,6 +144,9 @@ struct Tab {
     notice: Option<String>,
     /// When the last desktop notification for this tab went out.
     notified_at: Option<Instant>,
+    /// The quiet watch and whether it waits for the user (coding agents,
+    /// Session › Notify when this pane goes quiet).
+    attn: crate::attention::Attention,
     tmux: TmuxTab,
     /// Bumped whenever the session is replaced (a reconnect).
     generation: u64,
@@ -376,6 +379,7 @@ enum Modal {
 #[allow(clippy::struct_excessive_bools)]
 struct MenuTicks {
     copy_on_select: bool,
+    font_ligatures: bool,
     suggest: bool,
     right_click_paste: bool,
     full_screen_key: bool,
@@ -645,6 +649,8 @@ enum Action {
     CopyKey(u64),
     /// Session › tmux › Attach tmux, in this tab's shell.
     AttachTmux(u64),
+    /// Session › Coding agents › Start … in tmux, from this tab.
+    StartAgent(u64, String),
     /// Session › tmux › Switch tmux session: list them and pick.
     TmuxSessions(u64),
     /// Session › tmux › Share this session.
@@ -665,6 +671,10 @@ enum Action {
     CheckUpdates(bool),
     /// Help › Check for updates weekly.
     ToggleWeeklyUpdateCheck,
+    /// Session › Coding agents › Agent dashboard.
+    AgentDashboard,
+    /// Session › Notify when this pane goes quiet.
+    ToggleQuietWatch(u64),
     /// Name terminal `id` (`None`: back to what the server or profile says).
     SetName(u64, Option<String>),
     /// Take terminal `id` out of view; it keeps running.
@@ -723,6 +733,8 @@ enum Action {
     SaveSelectionScript,
     /// Edit › Right-click pastes, from the palette.
     ToggleRightClickPaste,
+    /// Settings › Font ligatures.
+    ToggleLigatures,
     /// Edit › Clear scrollback.
     ClearScrollback,
     /// Edit › Clear command history: the active terminal's host (`false`)
@@ -918,6 +930,8 @@ pub struct App {
     /// Edit › Stop following at a match, while its bar is open.
     stop_bar: Option<stop_bar::StopBar>,
     font_family: String,
+    /// Whether the fonts egui has were loaded with their ligatures.
+    font_ligatures: bool,
     /// The pane fonts given to egui (with the terminal font), and those
     /// it has now (usable in text: see `fonts::active_pane_fonts`).
     pane_fonts: Vec<String>,
@@ -1143,9 +1157,10 @@ impl App {
         let (settings, settings_warning) = startup.settings;
         let (profiles, profiles_warning) = startup.profiles;
         let font_family = settings.settings.font_family().to_owned();
+        let font_ligatures = settings.settings.font_ligatures;
         let (keymap, key_problems) = Keymap::with_overrides(&settings.settings.key_bindings);
         fonts::set_sizes(egui_ctx);
-        if let Err(e) = fonts::install(egui_ctx, &font_family, &[]) {
+        if let Err(e) = fonts::install(egui_ctx, &font_family, &[], font_ligatures) {
             eprintln!("{e}");
         }
         let themes = crate::theme::Library::load(&startup.paths.config_dir.join("themes"));
@@ -1239,6 +1254,7 @@ impl App {
             sharing: tmux_share::Sharing::default(),
             stop_bar: None,
             font_family,
+            font_ligatures,
             pane_fonts: Vec::new(),
             pane_fonts_active: std::collections::BTreeSet::new(),
             open_links: crate::url_handlers::SCHEMES.map(crate::url_handlers::is_on),
@@ -1443,6 +1459,7 @@ impl App {
             activity: false,
             notice: None,
             notified_at: None,
+            attn: crate::attention::Attention::default(),
             tmux: TmuxTab::default(),
             generation: 0,
             retry: None,
@@ -1629,7 +1646,12 @@ impl App {
             self.pane_fonts.extend(wanted);
             self.pane_fonts.sort();
             self.pane_fonts.dedup();
-            if let Err(e) = fonts::install(ctx, &self.font_family, &self.pane_fonts) {
+            if let Err(e) = fonts::install(
+                ctx,
+                &self.font_family,
+                &self.pane_fonts,
+                self.font_ligatures,
+            ) {
                 self.toast(e);
             }
         }
@@ -2178,6 +2200,7 @@ impl App {
             activity: false,
             notice: None,
             notified_at: None,
+            attn: crate::attention::Attention::default(),
             tmux: TmuxTab::default(),
             generation: 0,
             retry: None,
@@ -2942,6 +2965,7 @@ impl App {
             }
         }
         let active = self.tabs.get(self.active).map(|t| t.id);
+        let now = Instant::now();
         let row = |t: &Tab, place: Place| {
             let (state, health) = if t.playback.is_some() {
                 ("Recording".to_owned(), Health::Off)
@@ -3000,6 +3024,16 @@ impl App {
                 health,
                 notes,
                 active: Some(t.id) == active,
+                agent: t.session.tmux_agent().map(|name| {
+                    let (status, since) =
+                        crate::attention::status(t.attn.wants_you, t.attn.watch.state(now), now);
+                    crate::sessions::Agent {
+                        name,
+                        status,
+                        since,
+                        last: crate::coding_agents::last_line(&t.session.screen_lines()),
+                    }
+                }),
             }
         };
         let mut rows = Vec::new();
@@ -3755,6 +3789,7 @@ impl App {
             }
             Command::SaveSelectionScript => Action::SaveSelectionScript,
             Command::RightClickPaste => Action::ToggleRightClickPaste,
+            Command::FontLigatures => Action::ToggleLigatures,
             Command::ClearScrollback => {
                 tab?;
                 Action::ClearScrollback
@@ -3996,6 +4031,7 @@ impl App {
         let st = &self.settings.settings;
         let mut ticks = MenuTicks {
             copy_on_select: st.copy_on_select,
+            font_ligatures: st.font_ligatures,
             suggest: st.command_suggestions,
             right_click_paste: st.right_click_paste,
             full_screen_key: st.full_screen_key,
@@ -4262,6 +4298,13 @@ impl App {
                         }
                     });
                 });
+                ui.checkbox(&mut ticks.font_ligatures, "Font ligatures")
+                    .on_hover_text(
+                        "Joins programming ligatures (->, !=, ===) in fonts that have them, \
+                         such as Cascadia Code, Fira Code and JetBrains Mono, in every \
+                         terminal pane. Each character keeps its cell; the cursor, a \
+                         selection and colour changes break a ligature into its characters.",
+                    );
                 ui.add_enabled_ui(has_tab, |ui| {
                     ui.menu_button("Theme (this pane)", |ui| {
                         theme_menu_open = true;
@@ -4744,6 +4787,51 @@ impl App {
                             t.session.tmux_joined(),
                         )
                     });
+                if let Some((tid, _, _, _, joined)) = tmux_tab {
+                    let commands =
+                        crate::coding_agents::commands(&self.settings.settings.agent_commands);
+                    let notify = self.settings.settings.desktop_notifications;
+                    let mut watched = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .is_some_and(|t| t.attn.asked);
+                    if ui
+                        .add_enabled(
+                            notify,
+                            egui::Checkbox::new(&mut watched, "Notify when this pane goes quiet"),
+                        )
+                        .on_hover_text(
+                            "When its output stops for 5 seconds after at least 8 seconds of \
+                             output, you are told. For coding agents (always watched) and long \
+                             jobs that send no notification of their own.",
+                        )
+                        .on_disabled_hover_text("Settings › Desktop notifications is off")
+                        .clicked()
+                    {
+                        pushed.push(Action::ToggleQuietWatch(tid));
+                        ui.close();
+                    }
+                    ui.menu_button("Coding agents", |ui| {
+                        act(
+                            ui,
+                            "Agent dashboard (who waits for you)",
+                            None,
+                            true,
+                            Action::AgentDashboard,
+                        );
+                        ui.separator();
+                        for c in commands {
+                            act(
+                                ui,
+                                &format!("Start {c} in tmux"),
+                                None,
+                                joined.is_none(),
+                                Action::StartAgent(tid, c),
+                            );
+                        }
+                    });
+                }
                 if let Some((tid, attached, focus, link, joined)) = tmux_tab {
                     ui.menu_button("tmux", |ui| {
                         act(ui, "Attach tmux", None, !attached, Action::AttachTmux(tid));
@@ -5003,6 +5091,7 @@ impl App {
         self.actions.append(&mut pushed);
         let st = &mut self.settings.settings;
         st.copy_on_select = ticks.copy_on_select;
+        st.font_ligatures = ticks.font_ligatures;
         st.command_suggestions = ticks.suggest;
         st.right_click_paste = ticks.right_click_paste;
         st.full_screen_key = ticks.full_screen_key;
@@ -5688,6 +5777,7 @@ impl App {
         let habits = crate::view::Habits {
             copy_on_select: self.settings.settings.copy_on_select,
             right_click_paste: self.settings.settings.right_click_paste,
+            ligatures: self.settings.settings.font_ligatures,
         };
         let histories = self
             .settings
@@ -6019,9 +6109,64 @@ impl App {
         let mut attention = false;
         // The tab's group (all its panes) is in view when it is active.
         let shown_group = self.tabs.get(self.active).map(|t| t.group);
+        let now = Instant::now();
+        // Typing answers what a pane printed: its stretch of work is over.
+        let typing = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
+        });
+        let mut working = false;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let in_view = focused && Some(tab.group) == shown_group;
+            if in_view {
+                tab.attn.wants_you = None;
+            }
+            let agent = tab.session.tmux_agent();
+            if agent.is_some() || tab.attn.asked {
+                if typing && in_view && i == self.active {
+                    tab.attn.watch.typed();
+                }
+                if let Some(t) = tab.session.last_output()
+                    && tab.attn.seen != Some(t)
+                {
+                    tab.attn.seen = Some(t);
+                    tab.attn.watch.output(t);
+                }
+                if let Some(worked) = tab.attn.watch.tick(now)
+                    && !in_view
+                {
+                    let what = agent.as_deref().unwrap_or("Its output");
+                    let text = format!(
+                        "{what} went quiet after {} of work",
+                        crate::attention::spoken(worked)
+                    );
+                    toasts.push(format!("{}: {text}", tab.title()));
+                    if Some(tab.group) != shown_group {
+                        tab.activity = true;
+                        tab.notice = Some(text.clone());
+                    }
+                    if !focused {
+                        attention = true;
+                    }
+                    if desktop && notify_allowed(&mut tab.notified_at) {
+                        let _ = feroshell_platform::notify(&tab.title(), &text);
+                    }
+                }
+                working |= matches!(
+                    tab.attn.watch.state(now),
+                    crate::attention::State::Working(_)
+                );
+            }
             for n in tab.session.take_notes() {
+                if agent.is_some() && !in_view {
+                    tab.attn.wants_you.get_or_insert(now);
+                }
                 let text = match &n.title {
                     Some(t) if !n.body.is_empty() => format!("{t}: {}", n.body),
                     Some(t) => t.clone(),
@@ -6055,6 +6200,9 @@ impl App {
                 toasts.push(format!("{} wrote to the clipboard", tab.profile.name));
             }
             if tab.session.take_bell() {
+                if agent.is_some() && !in_view {
+                    tab.attn.wants_you.get_or_insert(now);
+                }
                 if i != self.active {
                     tab.activity = true;
                 }
@@ -6065,6 +6213,10 @@ impl App {
                     let _ = feroshell_platform::notify(&tab.profile.name, "Bell");
                 }
             }
+        }
+        // A stretch of work is told when it goes quiet: frames come to look.
+        if working {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if attention {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -6832,6 +6984,23 @@ impl App {
                         "No more weekly update checks"
                     });
                 }
+                Action::AgentDashboard => {
+                    self.session_mgr.show_agents();
+                    self.side_pane.page = Page::Live;
+                    self.side_pane_open = true;
+                }
+                Action::ToggleQuietWatch(id) => {
+                    if let Some(t) = self.any_tab_mut(id) {
+                        t.attn.asked = !t.attn.asked;
+                        t.attn.watch = crate::attention::Watch::default();
+                        let on = t.attn.asked;
+                        self.toast(if on {
+                            "This pane is watched: you are told when its output stops after a while of work"
+                        } else {
+                            "This pane is not watched any more"
+                        });
+                    }
+                }
                 Action::Rename(id) => {
                     if let Some(t) = self.any_tab(id) {
                         let now = t.name.clone().unwrap_or_else(|| t.title());
@@ -7009,6 +7178,16 @@ impl App {
                         );
                     }
                 }
+                Action::ToggleLigatures => {
+                    let st = &mut self.settings.settings;
+                    st.font_ligatures = !st.font_ligatures;
+                    let on = st.font_ligatures;
+                    self.toast(if on {
+                        "Font ligatures on (in fonts that have them)"
+                    } else {
+                        "Font ligatures off: each character on its own"
+                    });
+                }
                 Action::ToggleRightClickPaste => {
                     let st = &mut self.settings.settings;
                     st.right_click_paste = !st.right_click_paste;
@@ -7170,6 +7349,7 @@ impl App {
                         }
                     }
                 }
+                Action::StartAgent(id, command) => self.start_agent(id, &command),
                 Action::AttachTmux(id) => {
                     if let Some(i) = self.tab_index(id) {
                         let t = &self.tabs[i];
@@ -7807,11 +7987,18 @@ impl App {
                 self.quitting = true;
             }
         }
-        // Font family changed in the settings.
+        // Font family or ligatures changed in the settings.
         let family = self.settings.settings.font_family().to_owned();
-        if family != self.font_family {
+        let ligatures = self.settings.settings.font_ligatures;
+        if family != self.font_family || ligatures != self.font_ligatures {
             self.font_family = family;
-            if let Err(e) = fonts::install(ctx, &self.font_family, &self.pane_fonts) {
+            self.font_ligatures = ligatures;
+            if let Err(e) = fonts::install(
+                ctx,
+                &self.font_family,
+                &self.pane_fonts,
+                self.font_ligatures,
+            ) {
                 self.toast(e);
             }
         }

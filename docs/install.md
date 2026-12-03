@@ -347,6 +347,16 @@ are kept even where they are not installed, and the pane uses the default
 font). Workspaces keep each pane's font. *Save theme for this session* in
 the Theme menu also keeps the pane's font for its session.
 
+**Settings › Font ligatures** (off) joins programming ligatures (`->`,
+`!=`, `===`, `<=`) in fonts that have them, such as Cascadia Code, Fira
+Code and JetBrains Mono, in every terminal pane. Each character keeps its
+cell. The cursor, a selection and colour changes break a ligature into its
+characters, so the character under the cursor is always the one you see.
+Off, the terminal fonts are loaded without their ligature features
+(contextual alternates and standard, discretionary and contextual
+ligatures; required ligatures for scripts that need them stay), and every
+character is drawn on its own. Also in the command palette.
+
 ## Colour themes
 
 **Settings › Theme (this pane)** lists 44 themes in three columns: dark ones (GitHub Dark,
@@ -1406,6 +1416,32 @@ Sharing and joining type a short `sh -c '...'` script at the pane's shell
 (detaching first when the tab is attached to tmux), so they work from any
 login shell. FeroShell uses the same directory as FeroSSH, so the two
 share and join each other's sessions.
+
+### Coding agents in tmux
+
+**Session › Coding agents › Start … in tmux** starts a coding agent
+(`claude`, `codex` and `aider` unless `agent_commands` in `settings.toml`
+lists others, such as `agent_commands = ["claude --resume", "my-agent"]`)
+in tmux on the server the focused tab is logged in to, as FeroSSH does. It
+keeps working when your computer sleeps or the network drops, and comes
+back when FeroShell reconnects and attaches again.
+
+Each agent gets a tmux window of its own, a new tab named after the agent,
+in the pane's folder (as tmux knows it; else the folder the prompt shows).
+FeroShell types the agent's command at that window's shell, so the shell
+stays when the agent exits and you can start it again in place:
+- from a tab that shows tmux, the window goes into that session;
+- from a shell outside tmux, into the session that another tab shows on
+  the same host, if there is one;
+- otherwise into tmux session `agents`, made when needed, which the shell
+  then attaches in control mode (it types one line for that, starting
+  with a space so shells that keep such lines out of their history do).
+
+The window is marked with the tmux window option `@ferossh-agent`, the
+same as FeroSSH's, so either recognises the other's agents after a
+reconnect or from another computer. It needs an SSH tab with tmux on the
+server, not a serial console, Telnet or a file-transfer-only connection,
+and not someone else's shared tmux session.
 
 ## Screenshots
 

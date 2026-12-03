@@ -15,9 +15,11 @@
 mod agent;
 mod agent_fwd;
 mod app;
+mod attention;
 mod broadcast;
 mod cast;
 mod checksum;
+mod coding_agents;
 mod connections;
 mod connlog;
 mod connlog_ui;

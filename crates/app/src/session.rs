@@ -419,6 +419,8 @@ pub struct TmuxWindow {
     /// The name was given (`rename-window`, here or elsewhere), not tmux's
     /// automatic one after the program running.
     pub named: bool,
+    /// The coding agent it was started for (`@ferossh-agent`).
+    pub agent: Option<String>,
     /// Layout, once known.
     pub layout: Option<Layout>,
     /// Active pane.
@@ -511,6 +513,10 @@ pub enum TmuxCmd {
     StopSharing,
     /// Forget a pane's scrollback in tmux too.
     ClearHistory(PaneId),
+    /// Start a coding agent in a window of its own, in this pane's folder
+    /// as tmux knows it (else the folder given); its window comes back
+    /// with the token, as for [`TmuxCmd::NewWindowFor`].
+    StartAgent(u64, Option<PaneId>, Option<String>, String),
     /// Name a window; an empty name gives it back to tmux's automatic
     /// name.
     RenameWindow(WindowId, String),
@@ -615,6 +621,8 @@ struct Shared {
     scanners: Mutex<HashMap<Option<PaneId>, crate::shell::Scanner>>,
     /// The titles tmux panes' programs set (OSC 0 and 2).
     pane_titles: Mutex<HashMap<PaneId, String>>,
+    /// When the shell (`None`) and each tmux pane last printed something.
+    last_output: Mutex<HashMap<Option<PaneId>, Instant>>,
     /// The shell's output since [`SessionHandle::take_tap`], while a
     /// script waits for text (`None`: not kept).
     tap: Mutex<Option<Vec<u8>>>,
@@ -669,6 +677,7 @@ impl Shared {
             serial: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             scanners: Mutex::new(HashMap::new()),
             pane_titles: Mutex::new(HashMap::new()),
+            last_output: Mutex::new(HashMap::new()),
             tap: Mutex::new(None),
             keys_typed: AtomicU64::new(0),
             sharing: Mutex::new(Sharing::default()),
@@ -1051,6 +1060,29 @@ impl SessionHandle {
         lock(&self.shared.title).clone()
     }
 
+    /// The coding agent this tmux window pane runs (its window is marked
+    /// `@ferossh-agent`), if it is one.
+    #[must_use]
+    pub fn tmux_agent(&self) -> Option<String> {
+        let (w, _) = self.link?;
+        lock(&self.shared.tmux).as_ref()?.window(w)?.agent.clone()
+    }
+
+    /// When this terminal (a tmux window pane: its pane) last printed
+    /// something.
+    #[must_use]
+    pub fn last_output(&self) -> Option<Instant> {
+        lock(&self.shared.last_output)
+            .get(&self.link.map(|(_, p)| p))
+            .copied()
+    }
+
+    /// The screen's lines as text (no scrollback).
+    #[must_use]
+    pub fn screen_lines(&self) -> Vec<String> {
+        self.terminal().screen_lines()
+    }
+
     /// Messages for the user (for example a keychain error), oldest first.
     #[must_use]
     pub fn take_notices(&self) -> Vec<String> {
@@ -1267,23 +1299,50 @@ impl SessionHandle {
         if !matches!(self.status(), Status::Connected(_)) {
             return Err("Attach tmux needs a connected shell");
         }
-        if self
-            .terminal()
-            .term()
-            .mode()
-            .contains(fero_core::term::alacritty_terminal::term::TermMode::ALT_SCREEN)
-        {
+        if self.full_screen() {
             return Err("A full-screen program is running; leave it first, then Attach tmux");
         }
         let line = profile
             .tmux_command()
             .unwrap_or_else(|| "tmux -CC new-session -A -s main".to_owned());
+        self.type_at_prompt(&line);
+        Ok(())
+    }
+
+    /// Session › Coding agents › Start … in tmux, from a shell outside
+    /// tmux: the agent starts in tmux session `agents` (made if missing),
+    /// which this shell then attaches in control mode
+    /// ([`crate::coding_agents::start_line`]).
+    pub fn start_agent_here(&self, command: &str) -> Result<(), &'static str> {
+        if self.tmux().is_some() || self.link.is_some() {
+            return Err("This tab is already attached to tmux");
+        }
+        if !matches!(self.status(), Status::Connected(_)) {
+            return Err("Starting a coding agent needs a connected shell");
+        }
+        if self.full_screen() {
+            return Err("A full-screen program is running; leave it first, then start the agent");
+        }
+        self.type_at_prompt(&crate::coding_agents::start_line(command));
+        Ok(())
+    }
+
+    /// A full-screen program runs in the shell (the alternate screen).
+    fn full_screen(&self) -> bool {
+        self.terminal()
+            .term()
+            .mode()
+            .contains(fero_core::term::alacritty_terminal::term::TermMode::ALT_SCREEN)
+    }
+
+    /// Type `line` at the shell's prompt and press Enter, as the user
+    /// would.
+    fn type_at_prompt(&self, line: &str) {
         // Ctrl+U first: whatever was half typed at the prompt goes.
         let mut bytes = vec![0x15];
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\r');
         self.send(bytes);
-        Ok(())
     }
 
     /// Edit › Stop following at a match for the shell (`None`) or a tmux
@@ -2641,6 +2700,9 @@ fn feed_terminal(
     pane_id: Option<PaneId>,
 ) -> Vec<u8> {
     let pane = pane_id.is_some();
+    if !bytes.is_empty() {
+        lock(&shared.last_output).insert(pane_id, Instant::now());
+    }
     let (responses, events) = {
         let mut t = lock(terminal);
         let mut scanners = lock(&shared.scanners);
@@ -2842,6 +2904,9 @@ fn tmux_command(c: &mut Controller, t: TmuxCmd) {
         }
         TmuxCmd::SetOption(name, value) => c.set_option(&name, &value),
         TmuxCmd::ClearHistory(p) => c.clear_history(p),
+        TmuxCmd::StartAgent(token, pane, dir, command) => {
+            c.start_agent(token, pane, dir.as_deref(), &command);
+        }
         TmuxCmd::RenameWindow(w, name) => c.rename_window(w, &name),
         TmuxCmd::StopSharing => {
             c.stop_sharing();
@@ -2861,6 +2926,7 @@ fn publish(c: &Controller, shared: &Shared) {
             index: w.index,
             name: w.name.clone(),
             named: w.named,
+            agent: w.agent.clone(),
             layout: w.layout.clone(),
             active_pane: w.active_pane,
         })
@@ -2929,7 +2995,10 @@ fn tmux_event(c: &mut Controller, shared: &Shared, cfg: &SessionConfig, e: tmux:
                 v.keys = Some(k);
             }
         }
-        E::WindowAdded(_) | E::WindowRenamed { .. } | E::ActivePane { .. } => publish(c, shared),
+        E::WindowAdded(_)
+        | E::WindowRenamed { .. }
+        | E::ActivePane { .. }
+        | E::WindowAgent { .. } => publish(c, shared),
         E::WindowClosed(_) => {
             publish(c, shared);
             let live: Vec<PaneId> = c
@@ -3725,6 +3794,7 @@ mod tests {
             index: 1,
             name: name.into(),
             named,
+            agent: None,
             layout: None,
             active_pane: None,
         };
