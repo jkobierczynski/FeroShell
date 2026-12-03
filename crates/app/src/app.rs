@@ -144,6 +144,9 @@ struct Tab {
     notice: Option<String>,
     /// When the last desktop notification for this tab went out.
     notified_at: Option<Instant>,
+    /// The quiet watch and whether it waits for the user (coding agents,
+    /// Session › Notify when this pane goes quiet).
+    attn: crate::attention::Attention,
     tmux: TmuxTab,
     /// Bumped whenever the session is replaced (a reconnect).
     generation: u64,
@@ -662,6 +665,10 @@ enum Action {
     OpenDownloadFolder,
     /// Ask for a new name for terminal `id`.
     Rename(u64),
+    /// Session › Coding agents › Agent dashboard.
+    AgentDashboard,
+    /// Session › Notify when this pane goes quiet.
+    ToggleQuietWatch(u64),
     /// Name terminal `id` (`None`: back to what the server or profile says).
     SetName(u64, Option<String>),
     /// Take terminal `id` out of view; it keeps running.
@@ -1439,6 +1446,7 @@ impl App {
             activity: false,
             notice: None,
             notified_at: None,
+            attn: crate::attention::Attention::default(),
             tmux: TmuxTab::default(),
             generation: 0,
             retry: None,
@@ -2179,6 +2187,7 @@ impl App {
             activity: false,
             notice: None,
             notified_at: None,
+            attn: crate::attention::Attention::default(),
             tmux: TmuxTab::default(),
             generation: 0,
             retry: None,
@@ -2943,6 +2952,7 @@ impl App {
             }
         }
         let active = self.tabs.get(self.active).map(|t| t.id);
+        let now = Instant::now();
         let row = |t: &Tab, place: Place| {
             let (state, health) = if t.playback.is_some() {
                 ("Recording".to_owned(), Health::Off)
@@ -3001,6 +3011,16 @@ impl App {
                 health,
                 notes,
                 active: Some(t.id) == active,
+                agent: t.session.tmux_agent().map(|name| {
+                    let (status, since) =
+                        crate::attention::status(t.attn.wants_you, t.attn.watch.state(now), now);
+                    crate::sessions::Agent {
+                        name,
+                        status,
+                        since,
+                        last: crate::coding_agents::last_line(&t.session.screen_lines()),
+                    }
+                }),
             }
         };
         let mut rows = Vec::new();
@@ -4757,7 +4777,37 @@ impl App {
                 if let Some((tid, _, _, _, joined)) = tmux_tab {
                     let commands =
                         crate::coding_agents::commands(&self.settings.settings.agent_commands);
+                    let notify = self.settings.settings.desktop_notifications;
+                    let mut watched = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .is_some_and(|t| t.attn.asked);
+                    if ui
+                        .add_enabled(
+                            notify,
+                            egui::Checkbox::new(&mut watched, "Notify when this pane goes quiet"),
+                        )
+                        .on_hover_text(
+                            "When its output stops for 5 seconds after at least 8 seconds of \
+                             output, you are told. For coding agents (always watched) and long \
+                             jobs that send no notification of their own.",
+                        )
+                        .on_disabled_hover_text("Settings › Desktop notifications is off")
+                        .clicked()
+                    {
+                        pushed.push(Action::ToggleQuietWatch(tid));
+                        ui.close();
+                    }
                     ui.menu_button("Coding agents", |ui| {
+                        act(
+                            ui,
+                            "Agent dashboard (who waits for you)",
+                            None,
+                            true,
+                            Action::AgentDashboard,
+                        );
+                        ui.separator();
                         for c in commands {
                             act(
                                 ui,
@@ -6014,9 +6064,64 @@ impl App {
         let mut attention = false;
         // The tab's group (all its panes) is in view when it is active.
         let shown_group = self.tabs.get(self.active).map(|t| t.group);
+        let now = Instant::now();
+        // Typing answers what a pane printed: its stretch of work is over.
+        let typing = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
+        });
+        let mut working = false;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let in_view = focused && Some(tab.group) == shown_group;
+            if in_view {
+                tab.attn.wants_you = None;
+            }
+            let agent = tab.session.tmux_agent();
+            if agent.is_some() || tab.attn.asked {
+                if typing && in_view && i == self.active {
+                    tab.attn.watch.typed();
+                }
+                if let Some(t) = tab.session.last_output()
+                    && tab.attn.seen != Some(t)
+                {
+                    tab.attn.seen = Some(t);
+                    tab.attn.watch.output(t);
+                }
+                if let Some(worked) = tab.attn.watch.tick(now)
+                    && !in_view
+                {
+                    let what = agent.as_deref().unwrap_or("Its output");
+                    let text = format!(
+                        "{what} went quiet after {} of work",
+                        crate::attention::spoken(worked)
+                    );
+                    toasts.push(format!("{}: {text}", tab.title()));
+                    if Some(tab.group) != shown_group {
+                        tab.activity = true;
+                        tab.notice = Some(text.clone());
+                    }
+                    if !focused {
+                        attention = true;
+                    }
+                    if desktop && notify_allowed(&mut tab.notified_at) {
+                        let _ = feroshell_platform::notify(&tab.title(), &text);
+                    }
+                }
+                working |= matches!(
+                    tab.attn.watch.state(now),
+                    crate::attention::State::Working(_)
+                );
+            }
             for n in tab.session.take_notes() {
+                if agent.is_some() && !in_view {
+                    tab.attn.wants_you.get_or_insert(now);
+                }
                 let text = match &n.title {
                     Some(t) if !n.body.is_empty() => format!("{t}: {}", n.body),
                     Some(t) => t.clone(),
@@ -6050,6 +6155,9 @@ impl App {
                 toasts.push(format!("{} wrote to the clipboard", tab.profile.name));
             }
             if tab.session.take_bell() {
+                if agent.is_some() && !in_view {
+                    tab.attn.wants_you.get_or_insert(now);
+                }
                 if i != self.active {
                     tab.activity = true;
                 }
@@ -6060,6 +6168,10 @@ impl App {
                     let _ = feroshell_platform::notify(&tab.profile.name, "Bell");
                 }
             }
+        }
+        // A stretch of work is told when it goes quiet: frames come to look.
+        if working {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if attention {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -6784,6 +6896,23 @@ impl App {
                     self.files.forget_tab(id);
                     if self.detach(id).is_none() {
                         self.hidden.retain(|t| t.id != id);
+                    }
+                }
+                Action::AgentDashboard => {
+                    self.session_mgr.show_agents();
+                    self.side_pane.page = Page::Live;
+                    self.side_pane_open = true;
+                }
+                Action::ToggleQuietWatch(id) => {
+                    if let Some(t) = self.any_tab_mut(id) {
+                        t.attn.asked = !t.attn.asked;
+                        t.attn.watch = crate::attention::Watch::default();
+                        let on = t.attn.asked;
+                        self.toast(if on {
+                            "This pane is watched: you are told when its output stops after a while of work"
+                        } else {
+                            "This pane is not watched any more"
+                        });
                     }
                 }
                 Action::Rename(id) => {
