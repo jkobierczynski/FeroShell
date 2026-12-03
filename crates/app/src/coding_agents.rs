@@ -153,12 +153,23 @@ mod tests {
             let out = run(&start_script("cat"));
             assert!(out.status.success(), "{out:?}");
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let out = run(
-            "tmux list-windows -t '=agents' -F '#{window_name}|#{@ferossh-agent}|#{pane_current_path}|#{pane_current_command}'",
-        );
+        // The typed command runs once the window's shell has started and
+        // read it: wait for both (a loaded CI runner takes a while).
+        let list = || {
+            let out = run(
+                "tmux list-windows -t '=agents' -F '#{window_name}|#{@ferossh-agent}|#{pane_current_path}|#{pane_current_command}'",
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let started = std::time::Instant::now();
+        let mut text = list();
+        while started.elapsed() < std::time::Duration::from_secs(20)
+            && !(text.lines().count() == 2 && text.lines().all(|l| l.ends_with("|cat")))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            text = list();
+        }
         let _ = run("tmux kill-server");
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "{text}");
         for l in lines {
