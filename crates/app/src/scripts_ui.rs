@@ -71,6 +71,8 @@ struct Edit {
     hosts: String,
     folders: String,
     hotkey: Option<u8>,
+    /// The auto-response text: typed by itself when the host prints it.
+    when: String,
     problem: Option<String>,
     /// A hint above the buttons (a script made from a selection).
     note: Option<String>,
@@ -197,6 +199,16 @@ impl List<'_> {
                 ui.visuals().weak_text_color(),
             );
             right = key.left() - pad;
+        }
+        if !s.when.is_empty() {
+            let when = ui.painter().text(
+                egui::pos2(right - pad, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                format!("«{}»", s.when),
+                egui::TextStyle::Small.resolve(ui.style()),
+                ui.visuals().weak_text_color(),
+            );
+            right = when.left() - pad;
         }
         let first = first_line(&s.lines);
         if !first.is_empty() && right > split {
@@ -461,6 +473,56 @@ impl Page {
         None
     }
 
+    /// Whether some script is an auto-response (read on demand).
+    pub fn has_auto_responses(&mut self, dir: &Path) -> bool {
+        if !self.loaded {
+            self.reload(dir);
+        }
+        self.snippets
+            .iter()
+            .any(|s| !s.when.is_empty() && s.auto_problem().is_none())
+    }
+
+    /// The auto-responses that may fire in a pane at `place`: their
+    /// `When` texts and scripts (read on demand). Ones that cannot be an
+    /// auto-response are left out.
+    pub fn auto_responses(&mut self, dir: &Path, place: Option<&Place>) -> Vec<&Snippet> {
+        if !self.loaded {
+            self.reload(dir);
+        }
+        self.snippets
+            .iter()
+            .filter(|s| !s.when.is_empty() && s.auto_problem().is_none() && s.applies(place))
+            .collect()
+    }
+
+    /// Edit › Record keystrokes as script, stopped: the editor of a new
+    /// script with what was typed. False when nothing was.
+    pub fn new_recorded(&mut self, rec: feroshell_script::record::Recording) -> bool {
+        if rec.lines.is_empty() {
+            return false;
+        }
+        let mut note = String::from("Recorded. Check the lines, name the script, then Save.");
+        if rec.hidden > 0 {
+            note.push_str(" Lines the host did not echo (passwords) became @password.");
+        }
+        if rec.skipped {
+            note.push_str(" Arrow keys, function keys and Alt combinations were left out.");
+        }
+        if rec.lines.len() >= MAX_LINES {
+            note.push_str(&format!(" Only the first {MAX_LINES} lines were kept."));
+        }
+        self.open_editor(Snippet {
+            lines: rec.lines,
+            ..Snippet::default()
+        });
+        if let Some(e) = &mut self.edit {
+            e.focus_name = true;
+            e.note = Some(note);
+        }
+        true
+    }
+
     /// Edit › Save selection as script: the editor of a new script with
     /// `text` as its lines. False when it has no lines.
     pub fn new_from(&mut self, text: &str) -> bool {
@@ -493,6 +555,7 @@ impl Page {
             hosts: snippet.hosts.join(" "),
             folders: snippet.folders.join(", "),
             hotkey: snippet.hotkey,
+            when: snippet.when.clone(),
             problem: None,
             note: None,
             focus_name: false,
@@ -755,6 +818,17 @@ impl Page {
                             }
                         });
                     ui.end_row();
+                    ui.label("Answers");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut e.when)
+                            .hint_text("nothing (or a prompt such as --More--)"),
+                    )
+                    .on_hover_text(
+                        "An auto-response: when the host prints this text, the script is typed \
+                         by itself (Edit › Auto-responses from scripts). It may type lines and \
+                         keys only.",
+                    );
+                    ui.end_row();
                     ui.label("Only for hosts");
                     ui.add(
                         egui::TextEdit::singleline(&mut e.hosts)
@@ -817,6 +891,11 @@ impl Page {
         s.hosts = split_hosts(&e.hosts);
         s.folders = split_folders(&e.folders);
         s.hotkey = e.hotkey;
+        s.when = e.when.trim().to_owned();
+        if let Some(why) = s.auto_problem() {
+            e.problem = Some(why);
+            return;
+        }
         let result = if s.file.is_some() {
             store::save(dir, &mut s)
         } else {

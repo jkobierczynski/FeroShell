@@ -42,6 +42,7 @@ mod history_store;
 mod input;
 mod keyfile;
 mod keygen;
+mod keyrec;
 mod keys;
 mod known_hosts_ui;
 mod links;

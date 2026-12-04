@@ -1230,6 +1230,12 @@ impl SessionHandle {
         *lock(&self.shared.tap) = on.then(Vec::new);
     }
 
+    /// Whether the shell's output is kept for [`Self::take_tap`].
+    #[must_use]
+    pub fn tapped(&self) -> bool {
+        lock(&self.shared.tap).is_some()
+    }
+
     /// How many keys the user typed into the shell so far.
     #[must_use]
     pub fn keys_typed(&self) -> u64 {

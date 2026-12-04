@@ -418,6 +418,7 @@ enum Modal {
 #[allow(clippy::struct_excessive_bools)]
 struct MenuTicks {
     copy_on_select: bool,
+    auto_responses: bool,
     font_ligatures: bool,
     suggest: bool,
     right_click_paste: bool,
@@ -888,6 +889,8 @@ enum Action {
     FollowOutput,
     /// Edit › Save selection as script….
     SaveSelectionScript,
+    /// Edit › Record keystrokes as script: start, or stop and edit.
+    RecordKeystrokes,
     /// Edit › Right-click pastes, from the palette.
     ToggleRightClickPaste,
     /// Settings › Font ligatures.
@@ -1006,6 +1009,11 @@ pub struct App {
     run_picker: Option<crate::batch::Picker>,
     run_pending: Option<(Vec<String>, crate::batch::Run)>,
     run_report: Option<crate::batch::Report>,
+    /// Edit › Record keystrokes as script, while it records.
+    key_recording: Option<crate::keyrec::KeyRecording>,
+    /// Auto-responses: each terminal's watch, and the keys typed there
+    /// when it was last fed (typing resumes a paused watch).
+    watches: HashMap<u64, (feroshell_script::trigger::Watch, u64)>,
     /// The active terminal and the one before it, for a script's
     /// `@pane last`.
     focus_trail: (Option<u64>, Option<u64>),
@@ -1382,6 +1390,8 @@ impl App {
             run_picker: None,
             run_pending: None,
             run_report: None,
+            key_recording: None,
+            watches: HashMap::new(),
             focus_trail: (None, None),
             paths: startup.paths,
             keychain,
@@ -4516,6 +4526,167 @@ impl App {
         }
     }
 
+    /// Edit › Record keystrokes as script: starts recording the active
+    /// terminal's typing, or stops and opens the recording as a new
+    /// script to name and check.
+    fn toggle_key_recording(&mut self) {
+        if let Some(r) = self.key_recording.take() {
+            if let Some(t) = self.any_tab(r.tab) {
+                t.session
+                    .show_local("\r\n\x1b[0;90m[Recording stopped]\x1b[0m\r\n");
+            }
+            if !self.scripts_page.new_recorded(r.finish()) {
+                self.toast("Nothing was typed while recording");
+            }
+            return;
+        }
+        let Some(t) = self.tabs.get(self.active) else {
+            self.toast("Open a terminal to record its typing first");
+            return;
+        };
+        if let Some(why) = Self::script_refusal(t) {
+            self.toast(format!("Cannot record keystrokes here: {why}"));
+            return;
+        }
+        if t.session.tmux().is_some() || t.tmux_focus().is_some() {
+            self.toast("Recording keystrokes works in a shell, not in tmux control mode");
+            return;
+        }
+        t.session.show_local(
+            "\r\n\x1b[0;90m[Recording keystrokes as a script. Edit \u{203a} Stop recording \
+             keystrokes ends it.]\x1b[0m\r\n",
+        );
+        self.key_recording = Some(crate::keyrec::KeyRecording::new(t.id));
+    }
+
+    /// Once a frame: the output of the terminals a recording or the
+    /// auto-responses read (a running script reads its own), and the
+    /// auto-responses that fire.
+    fn tick_output(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        // A recording whose terminal closed ends as if stopped.
+        if let Some(r) = &self.key_recording
+            && self.any_tab(r.tab).is_none()
+        {
+            self.toggle_key_recording();
+        }
+        let dir = self.paths.scripts();
+        // The folder is read once; the page reads it again when shown.
+        let auto =
+            self.settings.settings.auto_responses && self.scripts_page.has_auto_responses(&dir);
+        let rec_tab = self.key_recording.as_ref().map(|r| r.tab);
+        let mut fired: Vec<(u64, Vec<feroshell_script::Snippet>, bool)> = Vec::new();
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        self.watches.retain(|id, _| ids.contains(id));
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        for id in ids {
+            let scripted = self.script_runs.iter().any(|r| r.tab == id);
+            let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let shell = !t.local()
+                && matches!(t.session.status(), Status::Connected(_))
+                && t.session.tmux().is_none()
+                && t.session.tmux_link().is_none();
+            let recorded = rec_tab == Some(id);
+            let watched = auto && shell && !scripted;
+            if scripted {
+                // The script takes the output (and owns the answers).
+                self.watches.remove(&id);
+                continue;
+            }
+            if !(watched || recorded && shell) {
+                self.watches.remove(&id);
+                if t.session.tapped() {
+                    t.session.set_tap(false);
+                }
+                continue;
+            }
+            if !t.session.tapped() {
+                t.session.set_tap(true);
+                continue;
+            }
+            let output = t.session.take_tap();
+            if let Some(r) = self.key_recording.as_mut().filter(|_| recorded) {
+                r.output(&output);
+            }
+            if !watched {
+                self.watches.remove(&id);
+                continue;
+            }
+            let keys = t.session.keys_typed();
+            let vars = self.script_vars(t, false);
+            let place = vars.place(&t.profile.group);
+            let autos: Vec<feroshell_script::Snippet> = self
+                .scripts_page
+                .auto_responses(&dir, place.as_ref())
+                .into_iter()
+                .cloned()
+                .collect();
+            let (watch, typed) = self
+                .watches
+                .entry(id)
+                .or_insert_with(|| (Default::default(), keys));
+            if *typed != keys {
+                *typed = keys;
+                watch.resume();
+            }
+            if output.is_empty() {
+                continue;
+            }
+            let whens: Vec<(usize, &str)> = autos
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i, s.when.as_str()))
+                .collect();
+            let mut answers = Vec::new();
+            let mut paused = false;
+            for fire in watch.feed(&output, &whens, millis) {
+                match fire {
+                    feroshell_script::trigger::Fire::Snippet(i) => {
+                        if let Some(s) = autos.get(i) {
+                            answers.push(s.clone());
+                        }
+                    }
+                    feroshell_script::trigger::Fire::Paused => paused = true,
+                }
+            }
+            if !answers.is_empty() || paused {
+                fired.push((id, answers, paused));
+            }
+        }
+        for (id, answers, paused) in fired {
+            let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
+                continue;
+            };
+            for s in answers {
+                // No clipboard and no arguments: the host decides when
+                // this types, never what.
+                let vars = self.script_vars(t, false);
+                let steps = crate::script_run::steps_of(&s, &[], &vars);
+                if let Some(bytes) = feroshell_script::steps::steps_bytes(&steps)
+                    && !bytes.is_empty()
+                {
+                    t.session.send(bytes);
+                }
+            }
+            if paused {
+                t.session.show_local(
+                    "\r\n\x1b[0;90m[Auto-responses paused: the host asked too often. They \
+                     start again when you type.]\x1b[0m\r\n",
+                );
+            }
+        }
+        if let Some(r) = self.key_recording.as_mut() {
+            r.tick(now);
+            if let Some(d) = r.deadline() {
+                ctx.request_repaint_after(d.saturating_duration_since(now));
+            }
+        }
+    }
+
     /// Types `steps` into terminal `id`: at once when none waits, else
     /// as a run fed the host's output.
     fn run_steps(
@@ -4720,6 +4891,7 @@ impl App {
         self.run_picker_ui(ctx);
         self.tick_run(ctx);
         self.run_report_ui(ctx);
+        self.tick_output(ctx);
         if self.script_runs.is_empty() {
             return;
         }
@@ -4739,6 +4911,9 @@ impl App {
                 t.session.take_tap(),
                 t.session.status().is_finished(),
             );
+            if let Some(r) = self.key_recording.as_mut().filter(|r| r.tab == id) {
+                r.output(&output);
+            }
             let run = &mut self.script_runs[k];
             let mut actions = Vec::new();
             if keys != run.keys || gone {
@@ -5043,8 +5218,10 @@ impl App {
         // The settings the menus tick (as FeroSSH's Settings menu), copied
         // out and written back after, since the menus borrow `self`.
         let st = &self.settings.settings;
+        let recording_keys = self.key_recording.is_some();
         let mut ticks = MenuTicks {
             copy_on_select: st.copy_on_select,
+            auto_responses: st.auto_responses,
             font_ligatures: st.font_ligatures,
             suggest: st.command_suggestions,
             right_click_paste: st.right_click_paste,
@@ -5238,6 +5415,22 @@ impl App {
                     has_tab,
                     Action::SaveSelectionScript,
                 );
+                act(
+                    ui,
+                    if recording_keys {
+                        "Stop recording keystrokes"
+                    } else {
+                        "Record keystrokes as script"
+                    },
+                    None,
+                    has_tab || recording_keys,
+                    Action::RecordKeystrokes,
+                );
+                ui.checkbox(&mut ticks.auto_responses, "Auto-responses from scripts")
+                    .on_hover_text(
+                        "Scripts with an Answers text are typed by themselves when the host \
+                         prints it, such as a space at --More--",
+                    );
                 ui.checkbox(&mut ticks.copy_on_select, "Copy on select");
                 ui.checkbox(&mut ticks.right_click_paste, "Right-click pastes")
                     .on_hover_text("As in PuTTY; Shift+right click brings up the menu");
@@ -6226,6 +6419,7 @@ impl App {
         self.actions.append(&mut pushed);
         let st = &mut self.settings.settings;
         st.copy_on_select = ticks.copy_on_select;
+        st.auto_responses = ticks.auto_responses;
         st.font_ligatures = ticks.font_ligatures;
         st.command_suggestions = ticks.suggest;
         st.right_click_paste = ticks.right_click_paste;
@@ -7024,18 +7218,37 @@ impl App {
                     }
                 }
             }
-            (None, None) => tab.view.show(
-                ui,
-                area,
-                &Fanout {
-                    primary: &tab.session,
-                    others: broadcast_to,
-                    shift_enter: habits.shift_enter,
-                },
-                &font,
-                keyboard && !status.is_finished(),
-                habits,
-            ),
+            (None, None) => {
+                let typed = std::cell::RefCell::new(Vec::new());
+                let recorded = crate::keyrec::Typing {
+                    inner: &tab.session,
+                    typed: &typed,
+                };
+                let recording = self.key_recording.as_ref().is_some_and(|r| r.tab == tab.id);
+                let out = tab.view.show(
+                    ui,
+                    area,
+                    &Fanout {
+                        primary: if recording {
+                            &recorded as &dyn TermIo
+                        } else {
+                            &tab.session
+                        },
+                        others: broadcast_to,
+                        shift_enter: habits.shift_enter,
+                    },
+                    &font,
+                    keyboard && !status.is_finished(),
+                    habits,
+                );
+                if let Some(r) = self.key_recording.as_mut().filter(|_| recording) {
+                    let now = Instant::now();
+                    for b in typed.into_inner() {
+                        r.input(&b, now);
+                    }
+                }
+                out
+            }
         };
         let clicked = out.clicked;
         if let Some(code) = out.menu {
@@ -8626,6 +8839,7 @@ impl App {
                     }
                 }
                 Action::StopAtMatch(id) => self.ask_stop_at(id),
+                Action::RecordKeystrokes => self.toggle_key_recording(),
                 Action::SaveSelectionScript => {
                     let text = self
                         .tabs
