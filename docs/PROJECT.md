@@ -48,7 +48,7 @@ Tagline family: *"Secure connections. Forged in Rust."*
 
 ### Non-goals (for now)
 
-- No RDP or VNC viewer.
+- No RDP or VNC viewer. *(Changed 2026-12-04: Jurgen asked for FeroSSH's, phase 24.)*
 - No web or Electron frontend.
 - No custom transport (FeroStream / SSH3) in this phase. Keep the core's transport layer pluggable so it can be added later.
 - No telemetry of any kind.
@@ -550,6 +550,12 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 - **Done (branch `hermes/phase23-ligatures`):** Settings › Font ligatures (`font_ligatures`, off; palette `font-ligatures`). egui 0.37 does shape text with harfrust, with the font's default features on, so ligatures were in fact always on for a ligature font. Off now loads the terminal and pane fonts with `calt`, `liga`, `dlig` and `clig` renamed in their GSUB feature list (`fonts::without_ligatures`; shaping each cell as its own section would cost ten times as much). On, a run is shaped whole except the cursor's cell (`view::pieces`); colour changes and the selection already end a run.
 - **Done (branch `hermes/phase23-custom-themes`, on `hermes/phase23-fonts`):** Settings › Custom themes (font and colours) as FeroSSH's: `theme::Custom` (palette, `Font`, `FontSize`, `Window` look or `WindowBackground`/`WindowText`/`WindowAccent`, checked with FeroSSH's `all_readable`), smaller mistakes as warnings ("(see file)") and bad files greyed with the reason; picking sets the pane's theme, font (if installed), size and window colours; *Save this look as a theme…* (`theme::write`, `theme::file_name`, palette `save-theme`); a theme's own window colours show under Follow the terminal theme. The custom themes left View › Theme (this pane) for this menu, as in FeroSSH.
 
+**Phase 24: remote desktops, VNC and RDP as FeroSSH (asked 2026-12-04, after L3)**
+- The server is reached only through an SSH tunnel on loopback. Everything it sends is parsed in a separate viewer process (`feroshell-viewer`) under the worker's sandbox (crate `feroshell-sandbox`, split out of the worker): no network, no files. The window only moves bytes and keeps a picture it checks rectangle by rectangle (`feroshell-viewer-proto`'s `Framebuffer::apply`).
+- The viewer is its own workspace (`viewer/`, own `Cargo.lock`, `deny.toml` and `.cargo/audit.toml`; CI job `viewer`): IronRDP's sspi pins `rsa`/`pkcs1 =0.10.0-rc.18`, which cannot share a lock with the `rsa 0.10.0` russh uses.
+- **24a done (branch `hermes/phase24a-viewer`):** FeroSSH's viewer crate ported: `crates/viewer-proto` (pipe protocol, framebuffer, keysyms) in the main workspace; `viewer/` (VNC with DES auth, ZRLE, resize and clipboard; RDP on IronRDP with TLS/NLA, Display Control, clipboard, certificate fingerprint sent to the window) with `--check-sandbox`. Live tests against Xvnc and xrdp in CI (`FEROSHELL_TEST_VNC`, `FEROSHELL_TEST_RDP`).
+- **24b next:** the window's half (FeroSSH's `desktop.rs`): start the viewer and the tunnel, a desktop tab with keyboard, mouse and clipboard, RDP fingerprint pinning, Session › Remote desktop and VNC/RDP connection types; ship `feroshell-viewer` next to the app in releases.
+
 **Phase 22: extras**
 - Server status bar (CPU, memory, disk, network) on its own channel: done earlier (Look L6, `hermes/look-status-font`).
 - Coding-agent helpers, split as FeroSSH's Session › Coding agents:
@@ -564,7 +570,7 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 
 ### 11.4 Not planned (and why)
 - **WinRM, Kerberos via Windows SSPI, Windows Hello keys, Credential Manager-specific features, imports from PuTTY/WinSCP/MobaXterm/mRemoteNG/SecureCRT, standby hotkey:** Windows-specific. Kerberos (GSSAPI) on all platforms can come later if asked.
-- **RDP and VNC viewers, virtual desktops:** non-goal in §3.
+- **Virtual desktops:** non-goal in §3. (The RDP and VNC viewers are now phase 24.)
 
 ### 11.5 Open questions for Jurgen
 1. Order of phases 14 to 22: is this the right priority?
@@ -574,4 +580,5 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 - 2026-11-29: themes port FeroSSH's palette values (phase 14).
 - 2026-11-29: FIDO2 keys through a pure-Rust CTAP2 client of our own (phase 16), `webauthn.dll` on Windows.
 - 2026-12-01: the rest of FeroSSH's tmux menu becomes phase 21, after the other transports; the extras move to phase 22.
+- 2026-12-04: VNC and RDP viewers as FeroSSH (phase 24). The viewer gets its own workspace and lock file until IronRDP leaves the rsa release candidate, and its audit/deny may ignore RUSTSEC-2023-0071 and the heapless, atomic-polyfill and pin-utils notices (all via sspi, inside the sandboxed viewer). Review 2027-03-01.
 - 2026-12-02: tmux is rebuilt the FeroSSH way: each tmux window is a native pane with its own theme and font (phases 21b and 21c), the own pane renderer goes; the tmux keybindings follow (21d).

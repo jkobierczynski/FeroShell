@@ -16,7 +16,7 @@
 
 #![forbid(unsafe_code)]
 
-pub mod sandbox;
+pub use feroshell_sandbox as sandbox;
 
 use std::collections::HashMap;
 use std::io;
@@ -70,7 +70,7 @@ pub fn main() -> std::process::ExitCode {
         }
     };
     if check_sandbox {
-        return sandbox::check(&rt, targets);
+        return sandbox::check(&rt, targets, "SSH worker");
     }
     // The runtime made its event loop; from here on the worker only uses
     // what it already has.

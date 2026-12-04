@@ -11,26 +11,13 @@ publish = false
 [dependencies]
 fero-core.workspace = true
 feroshell-ipc.workspace = true
+# Its confinement (phase 13), shared with the desktop viewer.
+feroshell-sandbox.workspace = true
 # Already in the tree through fero-core (same features); host keys for SSHFP
 # and UpdateHostKeys.
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 tokio = { workspace = true, features = ["rt", "io-std", "io-util", "sync", "time", "macros"] }
 zeroize = "1"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# Approved for phase 13b (2026-11-29). Both are safe APIs over the kernel
-# interfaces; libc was already in the tree.
-landlock = "0.4"
-seccompiler = { version = "0.5", default-features = false }
-libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# sandbox_init (phase 13c); no outside dependencies.
-feroshell-seatbelt.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-# AppContainer check (phase 13d); windows-sys only.
-feroshell-appcontainer.workspace = true
 
 [lints]
 workspace = true
