@@ -2385,9 +2385,19 @@ impl App {
         start_dir: Option<String>,
     ) -> Tab {
         let session = self.start_session(ctx, profile.clone(), None, start_dir);
-        if profile.log_session || self.settings.settings.log_all_sessions {
+        if !profile.kind.is_desktop()
+            && (profile.log_session || self.settings.settings.log_all_sessions)
+        {
             self.start_log(&session, &profile.name);
         }
+        let desktop = profile.kind.is_desktop().then(|| {
+            Box::new(desktop_tab::saved_desktop(
+                &profile,
+                &session,
+                &self.paths.config_dir,
+                &self.profiles.list,
+            ))
+        });
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         Tab {
@@ -2410,7 +2420,7 @@ impl App {
             font: None,
             playback: None,
             diff: None,
-            desktop: None,
+            desktop,
             find: None,
             name: None,
             connlog: TabLog::default(),
@@ -8852,6 +8862,13 @@ impl App {
                 {
                     self.toast("Home starts a recording over");
                 }
+                Action::Reconnect(id)
+                    if self.tab_index(id).is_some_and(|i| {
+                        self.tabs[i].desktop.is_some() && !self.tabs[i].profile.kind.is_desktop()
+                    }) =>
+                {
+                    self.toast("Open it again with Session › Remote desktop");
+                }
                 Action::Reconnect(id) => {
                     self.connlog_track(Some((id, "Reconnected in FeroShell")));
                     self.files.park_tab(id);
@@ -8864,10 +8881,25 @@ impl App {
                             profile = h.profile;
                             self.tabs[i].profile = profile.clone();
                         }
-                        let session =
-                            self.start_session(ctx, profile, Some(&self.tabs[i].session), None);
+                        let session = self.start_session(
+                            ctx,
+                            profile.clone(),
+                            Some(&self.tabs[i].session),
+                            None,
+                        );
+                        let desktop = profile.kind.is_desktop().then(|| {
+                            Box::new(desktop_tab::saved_desktop(
+                                &profile,
+                                &session,
+                                &self.paths.config_dir,
+                                &self.profiles.list,
+                            ))
+                        });
                         let tab = &mut self.tabs[i];
                         tab.session = session;
+                        if desktop.is_some() {
+                            tab.desktop = desktop;
+                        }
                         tab.generation += 1;
                         tab.view.clear_selection();
                         tab.prompt = PromptState::default();

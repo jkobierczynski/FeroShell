@@ -761,7 +761,10 @@ impl Editor {
             })?),
         };
         if p.name.trim().is_empty() {
-            p.name = if p.kind == fero_core::config::Kind::Telnet {
+            p.name = if matches!(
+                p.kind,
+                fero_core::config::Kind::Telnet | fero_core::config::Kind::Vnc
+            ) {
                 p.host.clone()
             } else {
                 p.destination()
@@ -925,30 +928,10 @@ impl Editor {
                         ui.label("Group");
                         ui.add(wide(&mut self.profile.group, "optional folder"));
                         ui.end_row();
-                        ui.label("Type");
-                        {
-                            use fero_core::config::Kind;
-                            egui::ComboBox::from_id_salt("profile-kind")
-                                .selected_text(kind_label(self.profile.kind))
-                                .show_ui(ui, |ui| {
-                                    let before = self.profile.kind;
-                                    for k in [Kind::Terminal, Kind::Mosh, Kind::Sftp, Kind::Serial, Kind::Telnet] {
-                                        ui.selectable_value(&mut self.profile.kind, k, kind_label(k));
-                                    }
-                                    // The usual port follows the type.
-                                    match (before, self.profile.kind) {
-                                        (b, Kind::Telnet) if b != Kind::Telnet && self.port.trim() == "22" => {
-                                            self.port = feroshell_telnet::DEFAULT_PORT.to_string();
-                                        }
-                                        (Kind::Telnet, k) if k.logs_in_with_ssh() && self.port.trim() == "23" => {
-                                            self.port = "22".into();
-                                        }
-                                        _ => {}
-                                    }
-                                })
-                                .response
-                                .on_hover_text(
-                                    "Mosh: logs in with SSH, then the terminal runs over UDP and \
+                        // The explanation is on the label: a tooltip on the
+                        // combo box closes its list as soon as it shows.
+                        ui.label("Type").on_hover_text(
+                            "Mosh: logs in with SSH, then the terminal runs over UDP and \
                                      survives sleep, roaming and changing networks; needs \
                                      mosh-server on the host. \
                                      SFTP file transfer only: logs in without asking for a shell, \
@@ -956,8 +939,38 @@ impl Editor {
                                      internal-sftp, chrooted upload users). File transfer opens \
                                      on the host. Serial console: a terminal on a COM port or \
                                      /dev/tty device of this computer. Telnet: for old network \
-                                     gear and console servers; not encrypted.",
-                                );
+                                     gear and console servers; not encrypted. Remote desktop \
+                                     (RDP) and VNC desktop: the desktop in a tab, directly or \
+                                     through the jump hosts' SSH connection.",
+                        );
+                        {
+                            use fero_core::config::Kind;
+                            egui::ComboBox::from_id_salt("profile-kind")
+                                .selected_text(kind_label(self.profile.kind))
+                                .show_ui(ui, |ui| {
+                                    let before = self.profile.kind;
+                                    for k in [
+                                        Kind::Terminal,
+                                        Kind::Mosh,
+                                        Kind::Sftp,
+                                        Kind::Rdp,
+                                        Kind::Vnc,
+                                        Kind::Serial,
+                                        Kind::Telnet,
+                                    ] {
+                                        ui.selectable_value(&mut self.profile.kind, k, kind_label(k));
+                                    }
+                                    // The usual port follows the type, unless
+                                    // another port was typed.
+                                    let after = self.profile.kind;
+                                    if before != after
+                                        && after != Kind::Serial
+                                        && self.port.trim() == before.default_port().to_string()
+                                    {
+                                        self.port = after.default_port().to_string();
+                                    }
+                                })
+;
                         }
                         ui.end_row();
                         if self.profile.kind == fero_core::config::Kind::Serial {
@@ -970,7 +983,15 @@ impl Editor {
                         ui.label("Port");
                         ui.add(egui::TextEdit::singleline(&mut self.port).desired_width(80.0));
                         ui.end_row();
-                        if self.profile.kind == fero_core::config::Kind::Telnet {
+                        if self.profile.kind == fero_core::config::Kind::Telnet
+                            || self.profile.kind == fero_core::config::Kind::Vnc
+                        {
+                            return;
+                        }
+                        if self.profile.kind == fero_core::config::Kind::Rdp {
+                            ui.label("User");
+                            ui.add(wide(&mut self.profile.user, "asked for when empty"));
+                            ui.end_row();
                             return;
                         }
                         ui.label("User");
@@ -982,6 +1003,10 @@ impl Editor {
                             password_command_editor(ui, &mut self.profile.password_command);
                         }
                     });
+                if self.profile.kind.is_desktop() {
+                    self.desktop_options(ui, list);
+                    return;
+                }
                 if !self.profile.kind.logs_in_with_ssh() {
                     self.direct_options(ui);
                     return;
@@ -1256,6 +1281,8 @@ fn kind_label(kind: fero_core::config::Kind) -> &'static str {
         fero_core::config::Kind::Serial => "Serial console",
         fero_core::config::Kind::Telnet => "Telnet (not encrypted)",
         fero_core::config::Kind::Mosh => "Mosh terminal (SSH, then UDP)",
+        fero_core::config::Kind::Rdp => "Remote desktop (RDP)",
+        fero_core::config::Kind::Vnc => "VNC desktop",
         _ => "SSH terminal",
     }
 }
@@ -1331,6 +1358,38 @@ impl Editor {
                 }
             });
         ui.end_row();
+    }
+
+    /// The options of a remote desktop: the jump hosts it goes through.
+    fn desktop_options(&mut self, ui: &mut egui::Ui, list: &ProfileList) {
+        let vnc = self.profile.kind == fero_core::config::Kind::Vnc;
+        if self.profile.jump.is_empty() {
+            ui.weak(
+                "Host and port as this computer reaches them. Or add a jump host below: the \
+                 desktop is then reached through its SSH connection (host and port as the \
+                 last jump host reaches them; localhost is that host itself), and nothing \
+                 crosses the network unencrypted.",
+            );
+            if vnc {
+                ui.colored_label(
+                    crate::ui_colours::on(ui, WARN),
+                    "VNC is not encrypted: without a jump host, the picture and what you type \
+                     can be read on the network.",
+                );
+            }
+        } else {
+            ui.weak(
+                "Host and port as the last jump host reaches them (localhost: that host \
+                 itself). The desktop's traffic goes through the SSH connection.",
+            );
+        }
+        ui.weak(if vnc {
+            "The VNC password is asked for in the tab when the server wants one."
+        } else {
+            "The password is asked for in the tab. The server's certificate is remembered \
+             the first time; a different one later is refused."
+        });
+        ui.collapsing("Jump hosts", |ui| self.jump_editor(ui, list));
     }
 
     /// The options of a serial console or Telnet.

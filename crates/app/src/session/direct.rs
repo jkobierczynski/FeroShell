@@ -192,7 +192,7 @@ fn note(shared: &Shared, text: &str) {
 }
 
 /// SSH-only requests answered with "not here", so nobody waits.
-fn refuse(c: Cmd) {
+pub(super) fn refuse(c: Cmd) {
     match c {
         Cmd::OpenSftp(reply) => {
             let _ = reply.send(Err("not an SSH connection: no SFTP".into()));

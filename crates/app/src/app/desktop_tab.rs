@@ -45,6 +45,16 @@ pub(super) struct DesktopTab {
     size: Option<((u16, u16), Instant)>,
     /// What the tab says it is (`RDP on host:port via jump`).
     pub(super) label: String,
+    /// A saved desktop waiting for the connection under it: what to
+    /// start once it is up.
+    pending: Option<Pending>,
+}
+
+/// A saved desktop's start, held until its connection is up.
+struct Pending {
+    start: Session,
+    host: String,
+    port: u16,
 }
 
 impl std::fmt::Debug for DesktopTab {
@@ -52,6 +62,7 @@ impl std::fmt::Debug for DesktopTab {
         f.debug_struct("DesktopTab")
             .field("label", &self.label)
             .field("desktop", &self.desktop)
+            .field("pending", &self.pending.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -359,6 +370,106 @@ fn say(session: &SessionHandle, text: &str) {
     term.scroll_to_bottom();
 }
 
+/// Opens the tunnel to `host:port` on `session` and starts the viewer
+/// on it, on a thread of its own; the desktop, or why not, comes back.
+fn start_desktop(
+    ctx: &egui::Context,
+    runtime: &tokio::runtime::Runtime,
+    session: &SessionHandle,
+    start: Session,
+    host: &str,
+    port: u16,
+) -> std::io::Result<mpsc::Receiver<Result<Desktop, String>>> {
+    let tunnel = session.open_tunnel(host, port);
+    let rt = runtime.handle().clone();
+    let notify = ctx.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("desktop-start".into())
+        .spawn(move || {
+            let r = (|| {
+                let stream = rt
+                    .block_on(tunnel)
+                    .map_err(|_| "the connection closed".to_owned())?
+                    .map_err(|e| format!("could not reach it: {e}"))?;
+                let tunnel = Tunnel::from_async(stream, &rt);
+                let close = std::sync::Arc::clone(&tunnel.close);
+                let viewer = desktop::start_viewer(&rt).map_err(|e| {
+                    close();
+                    e.to_string()
+                })?;
+                let wake = notify.clone();
+                Desktop::start(tunnel, start, viewer, move || wake.request_repaint())
+                    .map_err(|e| e.to_string())
+            })();
+            let _ = tx.send(r);
+            notify.request_repaint();
+        })?;
+    Ok(rx)
+}
+
+/// The desktop part of a saved RDP or VNC profile's tab, `session`
+/// being the connection under it: started once that is up.
+pub(super) fn saved_desktop(
+    profile: &fero_core::config::Profile,
+    session: &SessionHandle,
+    config_dir: &std::path::Path,
+    list: &fero_core::config::ProfileList,
+) -> DesktopTab {
+    use fero_core::config::{JumpHost, Kind};
+    let protocol = if profile.kind == Kind::Rdp {
+        Protocol::Rdp
+    } else {
+        Protocol::Vnc
+    };
+    let host = profile.host.trim().to_owned();
+    let port = profile.port;
+    let via = profile.jump.last().map(|j| match j {
+        JumpHost::Destination(d) => d.clone(),
+        JumpHost::Profile(id) => list.get(id).map_or_else(|| id.clone(), |p| p.name.clone()),
+        _ => "a jump host".to_owned(),
+    });
+    let kind = if protocol == Protocol::Rdp {
+        "RDP"
+    } else {
+        "VNC"
+    };
+    let label = match &via {
+        Some(v) => format!("{kind} on {host}:{port} via {v}"),
+        None => format!("{kind} on {host}:{port}"),
+    };
+    say(
+        session,
+        &format!("\x1b[0;90mOpening the remote desktop: {label}…\x1b[0m\n"),
+    );
+    let pins = (protocol == Protocol::Rdp).then(|| desktop::PinStore {
+        path: config_dir.join("rdp_pins"),
+        key: desktop::pin_key(via.as_deref().unwrap_or("direct"), 0, &host, port),
+    });
+    let start = Session {
+        protocol,
+        width: 1280,
+        height: 800,
+        layout: 0x409,
+        user: profile.user.trim().to_owned(),
+        password: None,
+        fixed: false,
+        clipboard: (true, true),
+        pins,
+    };
+    DesktopTab {
+        keys: session.desktop_keys(),
+        desktop: None,
+        starting: None,
+        texture: None,
+        held: [false; 4],
+        had_keyboard: false,
+        size: None,
+        label,
+        pending: Some(Pending { start, host, port }),
+    }
+}
+
 impl App {
     /// Session › Remote desktop › Open …: asks where the desktop is, as
     /// the SSH server of the active pane reaches it.
@@ -505,35 +616,13 @@ impl App {
             clipboard: (true, true),
             pins,
         };
-        let tunnel = t.session.open_tunnel(host, port);
-        let rt = self.runtime.handle().clone();
-        let notify = ctx.clone();
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("desktop-start".into())
-            .spawn(move || {
-                let r = (|| {
-                    let stream = rt
-                        .block_on(tunnel)
-                        .map_err(|_| "the connection closed".to_owned())?
-                        .map_err(|e| format!("the SSH server could not reach it: {e}"))?;
-                    let tunnel = Tunnel::from_async(stream, &rt);
-                    let close = std::sync::Arc::clone(&tunnel.close);
-                    let viewer = desktop::start_viewer(&rt).map_err(|e| {
-                        close();
-                        e.to_string()
-                    })?;
-                    let wake = notify.clone();
-                    Desktop::start(tunnel, start, viewer, move || wake.request_repaint())
-                        .map_err(|e| e.to_string())
-                })();
-                let _ = tx.send(r);
-                notify.request_repaint();
-            });
-        if let Err(e) = spawned {
-            self.toast(format!("Could not open the remote desktop: {e}"));
-            return;
-        }
+        let rx = match start_desktop(ctx, &self.runtime, &t.session, start, host, port) {
+            Ok(rx) => rx,
+            Err(e) => {
+                self.toast(format!("Could not open the remote desktop: {e}"));
+                return;
+            }
+        };
         let mut profile = t.profile.clone();
         profile.auto_reconnect = false;
         let (font_size, theme, font) = (t.font_size, t.theme.clone(), t.font.clone());
@@ -568,6 +657,7 @@ impl App {
                 had_keyboard: false,
                 size: None,
                 label,
+                pending: None,
             })),
             find: None,
             name: Some(title),
@@ -589,6 +679,15 @@ impl App {
             let Some(dt) = t.desktop.as_mut() else {
                 continue;
             };
+            // A saved desktop: its connection is up, start it.
+            if matches!(t.session.status(), Status::Connected(_))
+                && let Some(p) = dt.pending.take()
+            {
+                match start_desktop(ctx, &self.runtime, &t.session, p.start, &p.host, p.port) {
+                    Ok(rx) => dt.starting = Some(rx),
+                    Err(e) => toasts.push(format!("Could not open the remote desktop: {e}")),
+                }
+            }
             if let Some(rx) = &dt.starting {
                 match rx.try_recv() {
                     Ok(Ok(d)) => {

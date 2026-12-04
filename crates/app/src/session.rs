@@ -590,6 +590,7 @@ enum Cmd {
     Break,
 }
 
+mod desktop;
 mod direct;
 mod mosh;
 
@@ -654,6 +655,9 @@ struct Shared {
     /// Longer messages that need reading (how to join a shared session),
     /// for a dialog rather than a toast.
     tells: Mutex<Vec<String>>,
+    /// A saved remote desktop's tab: where what is typed goes (its
+    /// prompts), see [`SessionHandle::desktop_keys`].
+    desktop_keys: Mutex<Option<mpsc::UnboundedSender<Cmd>>>,
 }
 
 /// The most output a script tap keeps between frames.
@@ -698,6 +702,7 @@ impl Shared {
             tap: Mutex::new(None),
             keys_typed: AtomicU64::new(0),
             sharing: Mutex::new(Sharing::default()),
+            desktop_keys: Mutex::new(None),
             stop_at: Mutex::new(HashMap::new()),
             tells: Mutex::new(Vec::new()),
         })
@@ -904,7 +909,12 @@ impl SessionHandle {
                 log.note("reconnecting");
             }
         }
-        let escape = config.escape;
+        // A desktop's prompts take passwords: no `~` escapes in them.
+        let escape = if config.profile.kind.is_desktop() {
+            None
+        } else {
+            config.escape
+        };
         let can_break = matches!(config.profile.kind, Kind::Serial | Kind::Telnet);
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
@@ -1008,6 +1018,14 @@ impl SessionHandle {
             _cancel: cancel_tx,
         };
         (handle, TextKeys(rx))
+    }
+
+    /// What is typed into a saved remote desktop's tab from now on (its
+    /// prompts), instead of the connection under it.
+    pub fn desktop_keys(&self) -> TextKeys {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *lock(&self.shared.desktop_keys) = Some(tx);
+        TextKeys(rx)
     }
 
     /// A text tab's status line ([`SessionHandle::text`]).
@@ -2205,6 +2223,9 @@ async fn run(
         _ => {}
     }
     let jumps = cfg.jumps.clone().map_err(Failure::Other)?;
+    if cfg.profile.kind.is_desktop() {
+        return desktop::run(cfg, &jumps, &secrets, shared, cmd).await;
+    }
     let key = cfg
         .share
         .then(|| crate::connections::key(&cfg.profile, &jumps));
