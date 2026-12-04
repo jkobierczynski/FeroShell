@@ -25,6 +25,7 @@ mod connections;
 mod connlog;
 mod connlog_ui;
 mod copy_id;
+mod desktop;
 mod dialogs;
 mod diff;
 mod dns;

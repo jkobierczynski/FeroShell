@@ -51,6 +51,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Set by `--no-sandbox`: workers run unconfined.
 static NO_SANDBOX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether FeroShell runs with `--no-sandbox` (the desktop viewer is
+/// started the same way as the worker).
+pub fn sandbox_disabled() -> bool {
+    NO_SANDBOX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `--no-sandbox`: start workers without their sandbox from now on.
 pub fn disable_sandbox() {
     NO_SANDBOX.store(true, std::sync::atomic::Ordering::Relaxed);

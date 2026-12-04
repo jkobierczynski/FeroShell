@@ -571,6 +571,13 @@ enum Cmd {
         String,
         oneshot::Sender<Result<crate::remote::Channel, String>>,
     ),
+    /// A TCP connection from the server to `host:port`: a remote
+    /// desktop's tunnel.
+    Tunnel(
+        String,
+        u16,
+        oneshot::Sender<Result<tokio::io::DuplexStream, String>>,
+    ),
     Keys(PaneId, Vec<u8>),
     KeyName(PaneId, String, Vec<u8>),
     Tmux(TmuxCmd),
@@ -1855,6 +1862,23 @@ impl SessionHandle {
         rx
     }
 
+    /// A TCP connection from the server to `host:port` over this
+    /// connection (a direct-tcpip channel, as a local forward opens), for
+    /// a remote desktop; it arrives on the returned receiver.
+    pub fn open_tunnel(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> oneshot::Receiver<Result<tokio::io::DuplexStream, String>> {
+        let (tx, rx) = oneshot::channel();
+        if matches!(self.status(), Status::Connected(_)) {
+            let _ = self.cmd.send(Cmd::Tunnel(host.to_owned(), port, tx));
+        } else {
+            let _ = tx.send(Err("the session is not connected".into()));
+        }
+        rx
+    }
+
     /// Opens exec channels on this connection for as long as it lives,
     /// without keeping it alive (for checks a transfer runs later).
     #[must_use]
@@ -2442,6 +2466,13 @@ async fn run(
                         .map_err(|e| e.to_string());
                     let _ = reply.send(r);
                 }
+                Some(Cmd::Tunnel(host, port, reply)) => {
+                    let r = session
+                        .open_tunnel_from(&host, port, "127.0.0.1", 0)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(r);
+                }
                 None => {
                     by_user = true;
                     let _ = writer.close().await;
@@ -2659,6 +2690,15 @@ async fn files_only(
                 // never answers: say no at once.
                 Some(Cmd::Exec(_, reply)) => {
                     let _ = reply.send(Err(NO_COMMANDS.into()));
+                }
+                // A tunnel is not a command: SFTP-only connections open
+                // them as their forwards do.
+                Some(Cmd::Tunnel(host, port, reply)) => {
+                    let r = session
+                        .open_tunnel_from(&host, port, "127.0.0.1", 0)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(r);
                 }
                 Some(Cmd::Forward(c)) => forwarder.command(c),
                 Some(Cmd::Disconnect | Cmd::HangUp) | None => {
