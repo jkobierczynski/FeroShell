@@ -151,6 +151,9 @@ pub struct Settings {
     pub agent_confirm_production: bool,
     /// Tools › Scripts › Run on hosts…: hosts connecting at once.
     pub run_parallel: usize,
+    /// Edit › Auto-responses from scripts: scripts with an `Answers`
+    /// (`When`) text are typed by themselves when the host prints it.
+    pub auto_responses: bool,
     /// Session › Coding agents › Forward web servers they start: an
     /// address on the server's own machine (`http://localhost:5173`)
     /// printed in an agent's pane is forwarded through the connection and
@@ -290,6 +293,7 @@ impl Default for Settings {
             kitty_keyboard: false,
             agent_confirm_production: true,
             run_parallel: crate::batch::DEFAULT_PARALLEL,
+            auto_responses: true,
             agent_web_servers: false,
             offer_web_servers: true,
             agent_log: false,
