@@ -451,6 +451,8 @@ const REC: Color32 = Color32::from_rgb(0xe0, 0x50, 0x50);
 const DIVIDER_GAP: f32 = 1.0;
 /// Margin around each pane of a split, where its outline is drawn.
 const PANE_INSET: f32 = 3.0;
+/// How far Alt+Shift+arrows move a pane border, as a share of the split.
+const GROW_STEP: f32 = 0.02;
 /// Seconds a dragged pane rests over a tab before that tab is shown.
 const TAB_HOVER_SHOW: f64 = 0.6;
 /// How often a busy terminal's screen is read for web servers.
@@ -945,6 +947,10 @@ enum Action {
     Focus(u64),
     /// Move the keyboard to the next pane that way.
     FocusMove(Toward),
+    /// Move the border nearest the active pane (Alt+Shift+arrows).
+    GrowPane(Toward),
+    /// File › Upload files…: the File transfer with its Upload box open.
+    UploadFiles,
     /// Where typed input goes.
     Broadcast(Scope),
     /// Leave a terminal out of broadcasts, or take it back.
@@ -5078,6 +5084,24 @@ impl App {
                 tab?;
                 Action::ShowFiles
             }
+            Command::UploadFiles => {
+                let t = tab?;
+                if t.local() || !t.profile.kind.is_ssh() {
+                    return None;
+                }
+                Action::UploadFiles
+            }
+            Command::GrowLeft | Command::GrowRight | Command::GrowUp | Command::GrowDown => {
+                if !split {
+                    return None;
+                }
+                Action::GrowPane(match cmd {
+                    Command::GrowLeft => Toward::Left,
+                    Command::GrowRight => Toward::Right,
+                    Command::GrowUp => Toward::Up,
+                    _ => Toward::Down,
+                })
+            }
             Command::ShowForwards => {
                 tab?;
                 Action::ShowForwards
@@ -5321,6 +5345,13 @@ impl App {
                     }
                 });
                 ui.separator();
+                act(
+                    ui,
+                    "Upload files…",
+                    k(Command::UploadFiles),
+                    ssh_tab,
+                    Action::UploadFiles,
+                );
                 act(
                     ui,
                     "Open download folder",
@@ -5919,6 +5950,16 @@ impl App {
                 ] {
                     act(ui, label, k(cmd), split, Action::FocusMove(toward));
                 }
+                ui.menu_button("Grow pane", |ui| {
+                    for (cmd, label, toward) in [
+                        (Command::GrowLeft, "Move the border left", Toward::Left),
+                        (Command::GrowRight, "Move the border right", Toward::Right),
+                        (Command::GrowUp, "Move the border up", Toward::Up),
+                        (Command::GrowDown, "Move the border down", Toward::Down),
+                    ] {
+                        act(ui, label, k(cmd), split, Action::GrowPane(toward));
+                    }
+                });
                 ui.separator();
                 act(
                     ui,
@@ -9120,6 +9161,20 @@ impl App {
                 Action::ShowFiles => {
                     self.side_pane_open = true;
                     self.side_pane.page = Page::Files;
+                }
+                Action::UploadFiles => {
+                    if let Some(id) = self.tabs.get(self.active).map(|t| t.id) {
+                        self.side_pane_open = true;
+                        self.side_pane.page = Page::Files;
+                        self.files.ask_upload(ctx, id);
+                    }
+                }
+                Action::GrowPane(toward) => {
+                    if let Some(t) = self.tabs.get(self.active)
+                        && let Some(l) = self.layouts.get_mut(&t.group)
+                    {
+                        l.nudge(t.id, toward, GROW_STEP);
+                    }
                 }
                 Action::ToggleLog(id) => self.toggle_file(id, LogSlot::Log),
                 Action::ToggleRecording(id) => self.toggle_file(id, LogSlot::Recording),
