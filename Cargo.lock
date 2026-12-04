@@ -1030,6 +1030,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
+name = "dbl"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d7a944e61df464668c5f51f56cc667396a8821434273112948ea0b66e405d7"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "delegate"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1488,7 +1497,7 @@ checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 [[package]]
 name = "fero-core"
 version = "0.0.0"
-source = "git+https://github.com/jkobierczynski/fero-core?rev=d81561208f927b3fbec5755b3569f7afbac2d2bc#d81561208f927b3fbec5755b3569f7afbac2d2bc"
+source = "git+https://github.com/jkobierczynski/fero-core?rev=40dda5628432062e4fd57edfd19686272f3ec23a#40dda5628432062e4fd57edfd19686272f3ec23a"
 dependencies = [
  "alacritty_terminal",
  "data-encoding",
@@ -1514,6 +1523,7 @@ dependencies = [
  "feroshell-dragout",
  "feroshell-fido",
  "feroshell-ipc",
+ "feroshell-mosh",
  "feroshell-platform",
  "feroshell-script",
  "feroshell-sealed",
@@ -1584,6 +1594,15 @@ version = "0.3.0"
 dependencies = [
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "feroshell-mosh"
+version = "0.3.0"
+dependencies = [
+ "aes",
+ "miniz_oxide 0.8.9",
+ "ocb3",
 ]
 
 [[package]]
@@ -3092,6 +3111,18 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-core-location",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "ocb3"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "912ff80ac25d578d4c9e260650b9e6d65cea9f5b4a49ce9e88a2c5536e2326b2"
+dependencies = [
+ "aead",
+ "cipher",
+ "ctutils",
+ "dbl",
 ]
 
 [[package]]

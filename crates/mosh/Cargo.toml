@@ -1,0 +1,19 @@
+[package]
+name = "feroshell-mosh"
+description = "The Mosh client protocol without the I/O: key, AES-128-OCB packets, fragments, the state-synchronisation transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Already in the tree (russh, the PNG paste encoder); ocb3 and dbl are the
+# only new crates (RustCrypto, Apache-2.0 OR MIT).
+aes = { version = "0.9", default-features = false }
+ocb3 = { version = "0.2", default-features = false }
+miniz_oxide = "0.8"
+
+[lints]
+workspace = true
