@@ -1,9 +1,10 @@
 # Installing FeroShell
 
 FeroShell is one download per platform. Nothing else needs to be installed.
-It has two programs that must stay together: `feroshell`, the window, and
+It has three programs that must stay together: `feroshell`, the window,
 `feroshell-worker`, which runs each SSH connection (see
-[One process per connection](#one-process-per-connection)).
+[One process per connection](#one-process-per-connection)), and
+`feroshell-viewer`, which shows VNC and RDP desktops.
 Release builds are attached to each GitHub Actions run of the
 *Release builds* workflow (and to tagged releases).
 
@@ -18,7 +19,7 @@ Release builds are attached to each GitHub Actions run of the
 ```sh
 tar xzf feroshell-*-linux-x86_64.tar.gz
 cd feroshell-*-linux-x86_64
-./install.sh            # ~/.local/bin/feroshell and feroshell-worker, menu entry, icon; no root
+./install.sh            # ~/.local/bin/feroshell, feroshell-worker and feroshell-viewer, menu entry, icon; no root
 ```
 
 `./install.sh --uninstall` removes it again (settings and saved sessions are
@@ -33,8 +34,8 @@ kept). The program also runs directly from the extracted folder.
 
 ## Windows
 
-Unzip and run `feroshell.exe` (keep `feroshell-worker.exe` in the same
-folder). Windows SmartScreen may warn because the program
+Unzip and run `feroshell.exe` (keep `feroshell-worker.exe` and
+`feroshell-viewer.exe` in the same folder). Windows SmartScreen may warn because the program
 is not code-signed yet: choose *More info* → *Run anyway*. You can pin it to
 the Start menu or taskbar.
 
@@ -157,6 +158,14 @@ forbids seccomp), FeroShell refuses to connect and says why. Start it as
 `FeroShell.app/Contents/MacOS`). Packagers can point to it elsewhere with
 the `FEROSHELL_WORKER` environment variable. If it is missing, connecting
 fails with "SSH worker: could not start …".
+
+The same goes for `feroshell-viewer` (the VNC and RDP viewer; variable
+`FEROSHELL_VIEWER`): without it a remote desktop tab says "the desktop
+viewer is not installed". **Building from source:** the viewer is a
+separate Cargo workspace, so `cargo build --release` at the top does not
+build it. Also run `cargo build --release` in the `viewer` folder;
+FeroShell started from `target/release` finds `viewer/target/release` by
+itself.
 
 ## Where things are stored
 

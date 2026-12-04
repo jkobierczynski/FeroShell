@@ -291,18 +291,65 @@ impl std::fmt::Debug for Viewer {
     }
 }
 
-/// Where the viewer program is: next to this program, or
-/// `FEROSHELL_VIEWER`.
+/// Where the viewer program is: `FEROSHELL_VIEWER`, else next to this
+/// program, else (running from a source checkout) the viewer's own
+/// build next to it: `viewer/target/<profile>/` beside `target/<profile>/`,
+/// since the viewer is a workspace of its own that `cargo build` at the
+/// top does not build.
 #[must_use]
 pub fn viewer_path() -> PathBuf {
     if let Some(p) = std::env::var_os("FEROSHELL_VIEWER") {
         return PathBuf::from(p);
     }
     let name = format!("feroshell-viewer{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe()
+    let Some(dir) = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join(&name)))
-        .unwrap_or_else(|| PathBuf::from(name))
+        .and_then(|p| p.parent().map(PathBuf::from))
+    else {
+        return PathBuf::from(name);
+    };
+    let beside = dir.join(&name);
+    if beside.is_file() {
+        return beside;
+    }
+    checkout_viewer(&dir, &name).unwrap_or(beside)
+}
+
+/// The viewer's build in a source checkout, for a program in
+/// `<checkout>/target/<profile>/` (or `target/<triple>/<profile>/`).
+fn checkout_viewer(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let profile = dir.file_name()?;
+    let mut up = dir.parent()?;
+    let mut triple = None;
+    if up.file_name()? != "target" {
+        triple = up.file_name();
+        up = up.parent()?;
+    }
+    if up.file_name()? != "target" {
+        return None;
+    }
+    let mut p = up.parent()?.join("viewer").join("target");
+    if let Some(t) = triple {
+        p.push(t);
+    }
+    p.push(profile);
+    p.push(name);
+    p.is_file().then_some(p)
+}
+
+/// Why the viewer could not be started, saying how to get it when it
+/// is not there.
+fn missing_viewer(path: &std::path::Path, e: &dyn std::fmt::Display) -> std::io::Error {
+    if path.is_file() {
+        return std::io::Error::other(format!("{}: {e}", path.display()));
+    }
+    std::io::Error::other(format!(
+        "the desktop viewer is not installed: {} does not exist. It is a separate \
+         program; from a source checkout build it with `cargo build --release` in the \
+         `viewer` folder (FeroShell finds viewer/target/release by itself), or set \
+         FEROSHELL_VIEWER to where it is.",
+        path.display()
+    ))
 }
 
 /// A plain child process, killed when dropped.
@@ -357,7 +404,7 @@ pub fn start_viewer(rt: &tokio::runtime::Handle) -> std::io::Result<Viewer> {
     if !no_sandbox {
         let c = rt
             .block_on(feroshell_appcontainer::spawn(&path, &[]))
-            .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
+            .map_err(|e| missing_viewer(&path, &e))?;
         return Ok(Viewer {
             to: Box::new(BlockOn(c.stdin, rt.clone())),
             from: Box::new(BlockOn(c.stdout, rt.clone())),
@@ -381,10 +428,14 @@ pub fn start_viewer(rt: &tokio::runtime::Handle) -> std::io::Result<Viewer> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().map_err(|e| {
-        std::io::Error::new(
-            e.kind(),
-            format!("could not start the desktop viewer {}: {e}", path.display()),
-        )
+        if path.is_file() {
+            std::io::Error::new(
+                e.kind(),
+                format!("could not start the desktop viewer {}: {e}", path.display()),
+            )
+        } else {
+            missing_viewer(&path, &e)
+        }
     })?;
     let (Some(to), Some(from)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(std::io::Error::other("no pipe to the desktop viewer"));

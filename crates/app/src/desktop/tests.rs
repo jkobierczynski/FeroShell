@@ -219,3 +219,31 @@ fn first_rdp_certificate_is_pinned_then_enforced() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_checkout_build_of_the_viewer_is_found_beside_the_apps() {
+    let root = std::env::temp_dir().join(format!("fs-viewer-{}", std::process::id()));
+    let name = "feroshell-viewer";
+    for (app, viewer) in [
+        ("target/release", "viewer/target/release"),
+        (
+            "target/x86_64-pc-windows-msvc/debug",
+            "viewer/target/x86_64-pc-windows-msvc/debug",
+        ),
+    ] {
+        std::fs::create_dir_all(root.join(viewer)).unwrap();
+        std::fs::write(root.join(viewer).join(name), b"").unwrap();
+        assert_eq!(
+            checkout_viewer(&root.join(app), name),
+            Some(root.join(viewer).join(name))
+        );
+    }
+    assert_eq!(checkout_viewer(&root.join("bin"), name), None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_missing_viewer_says_how_to_get_it() {
+    let e = missing_viewer(std::path::Path::new("/nowhere/feroshell-viewer"), &"x");
+    assert!(e.to_string().contains("`viewer` folder"), "{e}");
+}

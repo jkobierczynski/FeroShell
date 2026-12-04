@@ -3,7 +3,8 @@
 # Installable release builds for all three platforms, uploaded as artifacts:
 #   linux-x86_64    tar.gz with install.sh (per-user install, menu entry)
 #   macos-universal FeroShell.app (arm64 + x86_64), zipped, ad-hoc signed
-#   windows-x86_64  zip with feroshell.exe and feroshell-worker.exe
+#   windows-x86_64  zip with feroshell.exe, feroshell-worker.exe and
+#                   feroshell-viewer.exe (the VNC/RDP viewer, its own workspace)
 # Runs on every push to main (artifacts only), by hand, and on v* tags. A
 # tag also publishes a GitHub Release with the packages and SHA256SUMS; the
 # tag must match the version in Cargo.toml (v0.3.0 for 0.3.0).
@@ -41,14 +42,21 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            viewer
       - name: build
-        run: cargo build --release --locked -p feroshell
+        run: |
+          cargo build --release --locked -p feroshell
+          # The desktop viewer is a workspace of its own (viewer/Cargo.toml).
+          cargo build --release --locked --manifest-path viewer/Cargo.toml
       - name: package
         run: |
           V=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print([p for p in json.load(sys.stdin)['packages'] if p['name']=='feroshell'][0]['version'])")
           D=feroshell-$V-linux-x86_64
           mkdir -p "dist/$D"
-          cp target/release/feroshell target/release/feroshell-worker \
+          cp target/release/feroshell target/release/feroshell-worker viewer/target/release/feroshell-viewer \
              packaging/linux/feroshell.desktop packaging/linux/install.sh \
              LICENSE NOTICE docs/install.md "dist/$D/"
           cp assets/icon-512.png "dist/$D/feroshell.png"
@@ -74,10 +82,16 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            viewer
       - name: build (arm64 and x86_64)
         run: |
-          cargo build --release --locked -p feroshell --target aarch64-apple-darwin
-          cargo build --release --locked -p feroshell --target x86_64-apple-darwin
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p feroshell --target $t
+            cargo build --release --locked --manifest-path viewer/Cargo.toml --target $t
+          done
       - name: package
         run: |
           V=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print([p for p in json.load(sys.stdin)['packages'] if p['name']=='feroshell'][0]['version'])")
@@ -88,6 +102,9 @@ jobs:
           # The SSH worker runs next to the app binary (one per connection).
           lipo -create -output "$APP/Contents/MacOS/feroshell-worker" \
             target/aarch64-apple-darwin/release/feroshell-worker target/x86_64-apple-darwin/release/feroshell-worker
+          # The VNC/RDP viewer, also next to the app binary.
+          lipo -create -output "$APP/Contents/MacOS/feroshell-viewer" \
+            viewer/target/aarch64-apple-darwin/release/feroshell-viewer viewer/target/x86_64-apple-darwin/release/feroshell-viewer
           sed "s/@VERSION@/$V/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
           ICONSET=$(mktemp -d)/feroshell.iconset
           mkdir "$ICONSET"
@@ -102,6 +119,7 @@ jobs:
           codesign --verify --verbose "$APP"
           lipo -archs "$APP/Contents/MacOS/feroshell"
           lipo -archs "$APP/Contents/MacOS/feroshell-worker"
+          lipo -archs "$APP/Contents/MacOS/feroshell-viewer"
           # One folder in the zip: the app plus licence and install notes.
           D=dist/feroshell-$V-macos-universal
           mkdir "$D"
@@ -128,8 +146,14 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            viewer
       - name: build
-        run: cargo build --release --locked -p feroshell
+        run: |
+          cargo build --release --locked -p feroshell
+          cargo build --release --locked --manifest-path viewer/Cargo.toml
       - name: package
         shell: pwsh
         run: |
@@ -137,7 +161,7 @@ jobs:
           $v = ($meta.packages | Where-Object name -eq 'feroshell').version
           $d = "dist/feroshell-$v-windows-x86_64"
           New-Item -ItemType Directory -Force $d | Out-Null
-          Copy-Item target/release/feroshell.exe, target/release/feroshell-worker.exe, LICENSE, NOTICE, docs/install.md $d
+          Copy-Item target/release/feroshell.exe, target/release/feroshell-worker.exe, viewer/target/release/feroshell-viewer.exe, LICENSE, NOTICE, docs/install.md $d
           Compress-Archive -Path "$d/*" -DestinationPath "$d.zip"
           Remove-Item -Recurse $d
           Get-ChildItem dist
