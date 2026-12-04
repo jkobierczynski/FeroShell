@@ -37,6 +37,8 @@ use feroshell_viewer_proto::pipe::{
 };
 use zeroize::Zeroizing;
 
+pub mod keys;
+
 /// The longest password typed at a prompt, in bytes. Its buffer is this
 /// big from the start and never grows, as a growing `String` would leave
 /// copies of the first characters in freed memory, out of reach of
@@ -192,6 +194,7 @@ impl Write for ChunkWriter {
 
 impl Tunnel {
     /// A TCP connection (the tests' servers).
+    #[cfg(test)]
     ///
     /// # Errors
     /// It could not be made.
@@ -654,8 +657,6 @@ pub struct Desktop {
     /// (line ends as `\n`): neither is sent to it again.
     clip_in: Option<String>,
     clip_out: Option<String>,
-    /// The picture just came up: this PC's clipboard may go to it now.
-    fresh: bool,
     /// Where the RDP certificate is pinned, and the pin given to the
     /// viewer (none the first time).
     pins: Option<(PinStore, Option<[u8; 32]>)>,
@@ -837,7 +838,6 @@ impl Desktop {
             clip: session.clipboard,
             clip_in: None,
             clip_out: None,
-            fresh: false,
             pins,
             _process: process,
         })
@@ -911,13 +911,6 @@ impl Desktop {
         }
     }
 
-    /// Ends the session now (the user closed it).
-    pub fn hang_up(&mut self) -> Vec<Update> {
-        let mut out = Vec::new();
-        self.end("Disconnected.".into(), &mut out);
-        out
-    }
-
     /// Takes what arrived and applies it to the picture.
     pub fn poll(&mut self) -> Vec<Update> {
         let mut out = Vec::new();
@@ -937,7 +930,6 @@ impl Desktop {
                 Ok(Applied::Drawn) => {
                     if matches!(self.phase, Phase::Connecting) {
                         self.phase = Phase::Running;
-                        self.fresh = true;
                     }
                     drawn = true;
                 }
@@ -1007,15 +999,9 @@ impl Desktop {
     }
 
     /// Whether the session is over.
-    #[must_use]
+    #[cfg(test)]
     pub fn ended(&self) -> bool {
         matches!(self.phase, Phase::Ended)
-    }
-
-    /// Whether typing goes to a prompt.
-    #[must_use]
-    pub fn asking(&self) -> bool {
-        matches!(self.phase, Phase::User(_) | Phase::Password(_))
     }
 
     /// The protocol.
@@ -1197,27 +1183,10 @@ impl Desktop {
         }
     }
 
-    /// Which ways copied text may travel: to the host, from the host.
-    #[must_use]
-    pub fn clipboard(&self) -> (bool, bool) {
-        self.clip
-    }
-
     /// Whether this PC's clipboard text may go to the desktop.
     #[must_use]
     pub fn takes_clipboard(&self) -> bool {
         self.clip.0 && self.running()
-    }
-
-    /// New clipboard rules (to the host, from the host), at once.
-    pub fn set_clipboard(&mut self, to_host: bool, from_host: bool) {
-        if (to_host, from_host) == self.clip || matches!(self.phase, Phase::Ended) {
-            return;
-        }
-        self.clip = (to_host, from_host);
-        // Turned back on: the clipboard goes again.
-        self.clip_out = None;
-        self.send(ToViewer::ClipboardRules { to_host, from_host });
     }
 
     /// Offers this PC's clipboard text to the desktop, unless it is what
@@ -1235,11 +1204,6 @@ impl Desktop {
         }
         self.clip_out = Some(plain);
         self.send(ToViewer::Clipboard(text));
-    }
-
-    /// Whether the picture just came up (once).
-    pub fn take_fresh(&mut self) -> bool {
-        std::mem::take(&mut self.fresh)
     }
 
     /// The pane lost the keyboard: let go of held keys.

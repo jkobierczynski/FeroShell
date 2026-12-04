@@ -151,6 +151,7 @@ impl App {
             font: look.font.clone(),
             playback: None,
             diff: None,
+            desktop: None,
             find: None,
             name: None,
             // Logged as the gateway's connection, not again.

@@ -239,6 +239,7 @@ impl App {
                 files: Vec::new(),
                 cols: 0,
             })),
+            desktop: None,
             find: None,
             name: Some(title),
             connlog: super::TabLog::default(),

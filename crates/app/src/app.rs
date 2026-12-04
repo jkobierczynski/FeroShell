@@ -36,6 +36,7 @@ use crate::splits::{Dir, Divider, Layout, MAX_PANES, Side, Toward, drop_preview,
 use crate::ssh_hosts::{SshConfig, is_from_config};
 use crate::tmux_ui::{PanelAction, TmuxTab};
 
+mod desktop_tab;
 mod diff_tab;
 mod stop_bar;
 mod tmux_keys;
@@ -173,6 +174,9 @@ struct Tab {
     playback: Option<std::path::PathBuf>,
     /// A diff tab (Show what changed here): no connection of its own.
     diff: Option<Box<diff_tab::DiffTab>>,
+    /// A remote desktop tab (Session › Remote desktop): the picture over
+    /// a text tab for its messages and prompts.
+    desktop: Option<Box<desktop_tab::DesktopTab>>,
     /// The find bar, while open.
     find: Option<FindBar>,
     /// A name the user gave it (Rename terminal); over what the server
@@ -337,7 +341,7 @@ impl Tab {
     /// A tab with no host of its own: a recording played back or a diff
     /// tab.
     fn local(&self) -> bool {
-        self.playback.is_some() || self.diff.is_some()
+        self.playback.is_some() || self.diff.is_some() || self.desktop.is_some()
     }
 
     fn title(&self) -> String {
@@ -801,6 +805,8 @@ enum Action {
     RemoveWorktree(u64, crate::worktree::Worktree, WindowId),
     /// Show what changed here (side-by-side git diff).
     ShowChanges(u64),
+    /// Session › Remote desktop › Open … (RDP or VNC).
+    AskDesktop(crate::desktop::Protocol),
     /// Session › tmux › Switch tmux session: list them and pick.
     TmuxSessions(u64),
     /// Session › tmux › Share this session.
@@ -1078,6 +1084,8 @@ pub struct App {
     /// Save layout as workspace: the name typed, and whether that name's
     /// file is there (then the button replaces it).
     save_workspace: Option<(String, bool)>,
+    /// Session › Remote desktop › Open …, while its dialog is up.
+    desktop_ask: Option<desktop_tab::DesktopAsk>,
     /// Save this look as a theme…: the name typed.
     save_theme: Option<String>,
     /// Tools › Theme manager.
@@ -1426,6 +1434,7 @@ impl App {
             zoomed: HashMap::new(),
             session_mgr: crate::sessions::Manager::default(),
             save_workspace: None,
+            desktop_ask: None,
             save_theme: None,
             theme_page: crate::theme_ui::Page::default(),
             theme_rule: None,
@@ -1657,6 +1666,7 @@ impl App {
             font: None,
             playback: Some(path.unwrap_or_default()),
             diff: None,
+            desktop: None,
             find: None,
             name: None,
             connlog: TabLog::default(),
@@ -2400,6 +2410,7 @@ impl App {
             font: None,
             playback: None,
             diff: None,
+            desktop: None,
             find: None,
             name: None,
             connlog: TabLog::default(),
@@ -3155,6 +3166,12 @@ impl App {
         let row = |t: &Tab, place: Place| {
             let (state, health) = if t.diff.is_some() {
                 ("Changes".to_owned(), Health::Off)
+            } else if let Some(d) = &t.desktop {
+                if d.running() {
+                    ("Connected".to_owned(), Health::Up)
+                } else {
+                    ("Desktop".to_owned(), Health::Off)
+                }
             } else if t.local() {
                 ("Recording".to_owned(), Health::Off)
             } else if t.retry.is_some() {
@@ -3197,6 +3214,8 @@ impl App {
                 named: t.name.is_some(),
                 kind: if t.diff.is_some() {
                     "changes"
+                } else if t.desktop.is_some() {
+                    "desktop"
                 } else if t.local() {
                     "recording"
                 } else if t.session.tmux().is_some() {
@@ -3204,7 +3223,9 @@ impl App {
                 } else {
                     "SSH"
                 },
-                destination: if t.local() {
+                destination: if let Some(d) = &t.desktop {
+                    d.label.clone()
+                } else if t.local() {
                     "played back".to_owned()
                 } else {
                     t.profile.destination()
@@ -5984,6 +6005,27 @@ impl App {
                     );
                     act(ui, "Check a log for changes…", None, true, Action::ShowLogs);
                 });
+                // Session › Remote desktop: through the active pane's SSH
+                // connection.
+                let ssh_tab = self.tabs.get(self.active).is_some_and(|t| {
+                    !t.local() && matches!(t.session.status(), Status::Connected(_))
+                });
+                ui.menu_button("Remote desktop", |ui| {
+                    act(
+                        ui,
+                        "Open RDP desktop…",
+                        None,
+                        ssh_tab,
+                        Action::AskDesktop(crate::desktop::Protocol::Rdp),
+                    );
+                    act(
+                        ui,
+                        "Open VNC desktop…",
+                        None,
+                        ssh_tab,
+                        Action::AskDesktop(crate::desktop::Protocol::Vnc),
+                    );
+                });
                 // A shell tab (not a recording, file transfer only, serial
                 // console or Telnet): attached to tmux or not.
                 let tmux_tab = self
@@ -7171,83 +7213,88 @@ impl App {
             tab.tmux.size = None;
             tab.session.forget_size();
         }
-        let out = match (&tmux, split_window) {
-            (_, Some(w)) => tab.tmux.show_window(
-                ui,
-                area,
-                &tab.session,
-                &w,
-                &font,
-                keyboard && !status.is_finished(),
-                habits,
-                broadcast_to,
-                true,
-            ),
-            (Some(view), None) => {
-                let window = tab
-                    .tmux
-                    .window
-                    .and_then(|id| view.windows.iter().find(|w| w.id == id));
-                match window {
-                    Some(w) => tab.tmux.show_window(
-                        ui,
-                        area,
-                        &tab.session,
-                        w,
-                        &font,
-                        keyboard,
-                        habits,
-                        broadcast_to,
-                        false,
-                    ),
-                    None => {
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-                        match crate::tmux_ui::panel(&mut child, view) {
-                            Some(PanelAction::Show(w)) => {
-                                self.actions.push(Action::TmuxShow(tab.id, Some(w)));
-                            }
-                            Some(PanelAction::NewWindow) => {
-                                self.actions.push(Action::Tmux(tab.id, TmuxCmd::NewWindow));
-                            }
-                            Some(PanelAction::Detach) => {
-                                self.actions.push(Action::Tmux(tab.id, TmuxCmd::Detach));
-                            }
-                            None => {}
-                        }
-                        crate::view::ViewOutput::default()
-                    }
-                }
-            }
-            (None, None) => {
-                let typed = std::cell::RefCell::new(Vec::new());
-                let recorded = crate::keyrec::Typing {
-                    inner: &tab.session,
-                    typed: &typed,
-                };
-                let recording = self.key_recording.as_ref().is_some_and(|r| r.tab == tab.id);
-                let out = tab.view.show(
+        let desktop = tab.desktop.as_mut().filter(|d| d.running());
+        let out = if let Some(d) = desktop {
+            d.show(ui, area, keyboard)
+        } else {
+            match (&tmux, split_window) {
+                (_, Some(w)) => tab.tmux.show_window(
                     ui,
                     area,
-                    &Fanout {
-                        primary: if recording {
-                            &recorded as &dyn TermIo
-                        } else {
-                            &tab.session
-                        },
-                        others: broadcast_to,
-                        shift_enter: habits.shift_enter,
-                    },
+                    &tab.session,
+                    &w,
                     &font,
                     keyboard && !status.is_finished(),
                     habits,
-                );
-                if let Some(r) = self.key_recording.as_mut().filter(|_| recording) {
-                    let now = Instant::now();
-                    for b in typed.into_inner() {
-                        r.input(&b, now);
+                    broadcast_to,
+                    true,
+                ),
+                (Some(view), None) => {
+                    let window = tab
+                        .tmux
+                        .window
+                        .and_then(|id| view.windows.iter().find(|w| w.id == id));
+                    match window {
+                        Some(w) => tab.tmux.show_window(
+                            ui,
+                            area,
+                            &tab.session,
+                            w,
+                            &font,
+                            keyboard,
+                            habits,
+                            broadcast_to,
+                            false,
+                        ),
+                        None => {
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                            match crate::tmux_ui::panel(&mut child, view) {
+                                Some(PanelAction::Show(w)) => {
+                                    self.actions.push(Action::TmuxShow(tab.id, Some(w)));
+                                }
+                                Some(PanelAction::NewWindow) => {
+                                    self.actions.push(Action::Tmux(tab.id, TmuxCmd::NewWindow));
+                                }
+                                Some(PanelAction::Detach) => {
+                                    self.actions.push(Action::Tmux(tab.id, TmuxCmd::Detach));
+                                }
+                                None => {}
+                            }
+                            crate::view::ViewOutput::default()
+                        }
                     }
                 }
-                out
+                (None, None) => {
+                    let typed = std::cell::RefCell::new(Vec::new());
+                    let recorded = crate::keyrec::Typing {
+                        inner: &tab.session,
+                        typed: &typed,
+                    };
+                    let recording = self.key_recording.as_ref().is_some_and(|r| r.tab == tab.id);
+                    let out = tab.view.show(
+                        ui,
+                        area,
+                        &Fanout {
+                            primary: if recording {
+                                &recorded as &dyn TermIo
+                            } else {
+                                &tab.session
+                            },
+                            others: broadcast_to,
+                            shift_enter: habits.shift_enter,
+                        },
+                        &font,
+                        keyboard && !status.is_finished(),
+                        habits,
+                    );
+                    if let Some(r) = self.key_recording.as_mut().filter(|_| recording) {
+                        let now = Instant::now();
+                        for b in typed.into_inner() {
+                            r.input(&b, now);
+                        }
+                    }
+                    out
+                }
             }
         };
         let clicked = out.clicked;
@@ -9045,6 +9092,7 @@ impl App {
                 }
                 Action::RemoveWorktree(id, w, window) => self.worktree_remove(id, w, window),
                 Action::ShowChanges(id) => self.show_changes(ctx, id),
+                Action::AskDesktop(p) => self.ask_desktop(p),
                 Action::AttachTmux(id) => {
                     if let Some(i) = self.tab_index(id) {
                         let t = &self.tabs[i];
@@ -9786,6 +9834,8 @@ impl App {
         self.update_check_tick(ctx);
         self.paste_jobs_done(ctx);
         self.diff_tabs_tick(ctx);
+        self.desktop_tabs_tick(ctx);
+        self.desktop_dialog(ctx);
         self.worktree_jobs_done(ctx);
         // ~/.ssh/config edited elsewhere: list the hosts again.
         self.ssh_config.refresh();
