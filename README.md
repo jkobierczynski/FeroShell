@@ -41,7 +41,8 @@ packages for Linux (x86_64), macOS (universal) and Windows (x86_64).
 - SOCKS 5 and HTTP proxies, and automatic reconnect.
 - Port forwarding (local, remote and SOCKS), agent forwarding and X11
   forwarding.
-- Serial consoles and Telnet.
+- Mosh (logs in with SSH, then runs over UDP through sleep and roaming),
+  serial consoles and Telnet.
 - `ssh://` and `sftp://` links in the browser open in FeroShell (optional,
   on Linux and Windows).
 
@@ -124,6 +125,7 @@ crates/sealed       the encrypted vault (Argon2id, ChaCha20-Poly1305)
 crates/script       scripts and login scripts (from FeroSSH)
 crates/serial       serial ports
 crates/telnet       the Telnet protocol
+crates/mosh         the Mosh protocol (client side)
 crates/zmodem       ZMODEM (rz/sz)
 crates/dragout      files dragged out of the window
 fuzz/               cargo-fuzz targets

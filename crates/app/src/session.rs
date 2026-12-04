@@ -584,6 +584,7 @@ enum Cmd {
 }
 
 mod direct;
+mod mosh;
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -897,7 +898,7 @@ impl SessionHandle {
             }
         }
         let escape = config.escape;
-        let can_break = !config.profile.kind.is_ssh();
+        let can_break = matches!(config.profile.kind, Kind::Serial | Kind::Telnet);
         let (tx, rx) = mpsc::unbounded_channel();
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         let task_term = terminal.clone();
@@ -2203,6 +2204,12 @@ async fn run(
         (session, lease, false)
     };
 
+    if cfg.profile.kind == Kind::Mosh {
+        return mosh::run(
+            cfg, &jumps, terminal, shared, cmd, session, lease, cols, rows,
+        )
+        .await;
+    }
     if cfg.profile.kind == Kind::Sftp {
         return files_only(cfg, terminal, shared, cmd, session, lease, shared_conn).await;
     }

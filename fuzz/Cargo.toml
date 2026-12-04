@@ -25,6 +25,7 @@ feroshell-fido = { path = "../crates/fido" }
 feroshell-zmodem = { path = "../crates/zmodem" }
 feroshell-script = { path = "../crates/script" }
 feroshell-sealed = { path = "../crates/sealed" }
+feroshell-mosh = { path = "../crates/mosh" }
 
 [[bin]]
 name = "ipc_decode"
@@ -87,6 +88,13 @@ bench = false
 [[bin]]
 name = "trigger_feed"
 path = "fuzz_targets/trigger_feed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mosh_receive"
+path = "fuzz_targets/mosh_receive.rs"
 test = false
 doc = false
 bench = false

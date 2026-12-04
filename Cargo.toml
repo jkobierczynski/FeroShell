@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/appcontainer", "crates/dragout", "crates/fido", "crates/ipc", "crates/platform", "crates/sealed", "crates/script", "crates/seatbelt", "crates/serial", "crates/telnet", "crates/update", "crates/worker", "crates/zmodem"]
+members = ["crates/app", "crates/appcontainer", "crates/dragout", "crates/fido", "crates/ipc", "crates/mosh", "crates/platform", "crates/sealed", "crates/script", "crates/seatbelt", "crates/serial", "crates/telnet", "crates/update", "crates/worker", "crates/zmodem"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -11,13 +11,14 @@ authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
-# Pinned to a fero-core commit: hermes/kitty-keyboard, on hermes/tmux-agents
+# Pinned to a fero-core commit: hermes/mosh, on hermes/kitty-keyboard, on hermes/tmux-agents
 # (on hermes/input-line, hermes/tmux-share, hermes/no-wrap, hermes/tmux-keys,
 # hermes/tmux-native, hermes/transports and hermes/tmux-sessions),
 # awaiting review; back to main once merged.
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "d81561208f927b3fbec5755b3569f7afbac2d2bc" }
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "40dda5628432062e4fd57edfd19686272f3ec23a" }
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
+feroshell-mosh = { path = "crates/mosh" }
 feroshell-fido = { path = "crates/fido" }
 feroshell-worker = { path = "crates/worker" }
 feroshell-seatbelt = { path = "crates/seatbelt" }

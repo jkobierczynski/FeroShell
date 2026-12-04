@@ -751,6 +751,7 @@ impl Editor {
         p.user = p.user.trim().to_owned();
         p.group = p.group.trim().to_owned();
         p.tmux_session = p.tmux_session.trim().to_owned();
+        p.mosh_server = p.mosh_server.trim().to_owned();
         p.proxy = match self.proxy.trim() {
             "" => None,
             text => Some(ProxyServer::parse(text).ok_or_else(|| {
@@ -931,7 +932,7 @@ impl Editor {
                                 .selected_text(kind_label(self.profile.kind))
                                 .show_ui(ui, |ui| {
                                     let before = self.profile.kind;
-                                    for k in [Kind::Terminal, Kind::Sftp, Kind::Serial, Kind::Telnet] {
+                                    for k in [Kind::Terminal, Kind::Mosh, Kind::Sftp, Kind::Serial, Kind::Telnet] {
                                         ui.selectable_value(&mut self.profile.kind, k, kind_label(k));
                                     }
                                     // The usual port follows the type.
@@ -939,7 +940,7 @@ impl Editor {
                                         (b, Kind::Telnet) if b != Kind::Telnet && self.port.trim() == "22" => {
                                             self.port = feroshell_telnet::DEFAULT_PORT.to_string();
                                         }
-                                        (Kind::Telnet, k) if k.is_ssh() && self.port.trim() == "23" => {
+                                        (Kind::Telnet, k) if k.logs_in_with_ssh() && self.port.trim() == "23" => {
                                             self.port = "22".into();
                                         }
                                         _ => {}
@@ -947,7 +948,10 @@ impl Editor {
                                 })
                                 .response
                                 .on_hover_text(
-                                    "SFTP file transfer only: logs in without asking for a shell, \
+                                    "Mosh: logs in with SSH, then the terminal runs over UDP and \
+                                     survives sleep, roaming and changing networks; needs \
+                                     mosh-server on the host. \
+                                     SFTP file transfer only: logs in without asking for a shell, \
                                      for accounts that can only move files (ForceCommand \
                                      internal-sftp, chrooted upload users). File transfer opens \
                                      on the host. Serial console: a terminal on a COM port or \
@@ -978,9 +982,25 @@ impl Editor {
                             password_command_editor(ui, &mut self.profile.password_command);
                         }
                     });
-                if !self.profile.kind.is_ssh() {
+                if !self.profile.kind.logs_in_with_ssh() {
                     self.direct_options(ui);
                     return;
+                }
+                let mosh = self.profile.kind == fero_core::config::Kind::Mosh;
+                if mosh {
+                    ui.horizontal(|ui| {
+                        ui.label("Mosh server");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile.mosh_server)
+                                .hint_text("mosh-server")
+                                .desired_width(220.0),
+                        );
+                    });
+                    ui.weak(
+                        "SSH logs in and starts mosh-server; the terminal then runs over UDP \
+                         (ports 60000-61000 on the host must be reachable). No SFTP, forwards \
+                         or agent over Mosh.",
+                    );
                 }
                 ui.weak("If this method fails and the server offers them, FeroShell asks for a one-time code or password next.");
                 ui.collapsing("Advanced", |ui| {
@@ -994,7 +1014,7 @@ impl Editor {
                     );
                     ui.weak("Not when the shell exits or the server ends the session. Drops are noticed through the keepalive.");
                     let terminal = self.profile.kind == fero_core::config::Kind::Terminal;
-                    if terminal {
+                    if terminal || mosh {
                         ui.checkbox(&mut self.profile.log_session, "Log this session")
                             .on_hover_text("Write the terminal's output to a file from the moment it connects (Settings › Logging says where and how)");
                     }
@@ -1083,8 +1103,10 @@ impl Editor {
                     self.jump_editor(ui, list);
                     ui.separator();
                     self.proxy_editor(ui);
-                    ui.separator();
-                    self.forward_editor(ui);
+                    if !mosh {
+                        ui.separator();
+                        self.forward_editor(ui);
+                    }
                     if self.auth_kind == 1
                         && !self.key_path.trim().is_empty()
                         && ui.button("Forget saved passphrase").clicked()
@@ -1233,6 +1255,7 @@ fn kind_label(kind: fero_core::config::Kind) -> &'static str {
         fero_core::config::Kind::Sftp => "SFTP file transfer only",
         fero_core::config::Kind::Serial => "Serial console",
         fero_core::config::Kind::Telnet => "Telnet (not encrypted)",
+        fero_core::config::Kind::Mosh => "Mosh terminal (SSH, then UDP)",
         _ => "SSH terminal",
     }
 }

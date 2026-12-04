@@ -73,6 +73,15 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q lrzsz
           echo "FEROSHELL_REQUIRE_LRZSZ=1" >> "$GITHUB_ENV"
 
+      # mosh-server for the Mosh interop test (crates/mosh/tests), which
+      # then must not skip.
+      - name: mosh
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y -q mosh
+          echo "FEROSHELL_REQUIRE_MOSH=1" >> "$GITHUB_ENV"
+
       - name: build
         shell: bash
         run: |
