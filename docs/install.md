@@ -189,10 +189,12 @@ command palette and Help › Keyboard shortcuts always show the keys in use.
 | Ctrl+Shift+S (macOS ⇧⌘S) | Connection manager |
 | Ctrl+Shift+L | Session manager |
 | Ctrl+Shift+E | File transfer |
+| Ctrl+Shift+U | Upload files… (opens the transfer's Upload box) |
 | Ctrl+Shift+P | Port forwards |
 | Ctrl+Shift+A | Command palette |
 | Alt+Shift+= / Alt+Shift+- (macOS ⌘D / ⇧⌘D) | Split right / down (tmux: a tmux split) |
 | Alt+arrows (macOS ⌘⌥ arrows) | Focus the pane that way, in a split tab |
+| Alt+Shift+arrows (macOS ⇧⌘⌥ arrows) | Move the border next to the pane that way (Window › Grow pane) |
 | Ctrl+Shift+H (macOS ⇧⌘H) | Hide pane (keeps running) |
 | Ctrl+Shift+J | Join the tab into the tab before it (the first: into the next) |
 | Ctrl+Shift+B | Broadcast input to this tab's panes, or stop |
@@ -205,8 +207,8 @@ command palette and Help › Keyboard shortcuts always show the keys in use.
 
 Logging, recording, the side pane and Select all have no key by default;
 they are in the menus and the command palette, and Settings › Key
-bindings… can give them one. Alt+arrows only act in a split tab; in a
-single terminal they go to the program.
+bindings… can give them one. Alt+arrows and Alt+Shift+arrows only act in
+a split tab; in a single terminal they go to the program.
 
 Plain Ctrl+C, Ctrl+V and every other Ctrl/Alt combination go to the server.
 Double-click selects a word, triple-click a line. When a program uses the

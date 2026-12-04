@@ -1258,6 +1258,15 @@ impl Files {
         }
     }
 
+    /// File › Upload files…: open the tab's Upload box, empty and focused.
+    pub fn ask_upload(&mut self, ctx: &egui::Context, tab: u64) {
+        reset_inline_field(ctx, "upload");
+        self.browsers
+            .entry(tab)
+            .or_insert_with(Browser::new)
+            .upload_path = Some(String::new());
+    }
+
     /// Show `path` in a tab's browser (an `sftp://` link's folder), and stop
     /// following the shell there.
     pub fn open_at(&mut self, tab: u64, path: String) {

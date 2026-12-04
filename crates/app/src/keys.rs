@@ -47,6 +47,7 @@ pub enum Command {
     JoinTmux,
     StopSharing,
     OpenDownloadFolder,
+    UploadFiles,
     SplitRight,
     SplitDown,
     Broadcast,
@@ -92,6 +93,10 @@ pub enum Command {
     FocusRight,
     FocusUp,
     FocusDown,
+    GrowLeft,
+    GrowRight,
+    GrowUp,
+    GrowDown,
     PreviousPrompt,
     NextPrompt,
     ShowShortcuts,
@@ -119,6 +124,7 @@ impl Command {
         Command::Disconnect,
         Command::AutoReconnect,
         Command::OpenDownloadFolder,
+        Command::UploadFiles,
         Command::Quit,
         // Edit
         Command::Copy,
@@ -187,6 +193,10 @@ impl Command {
         Command::FocusRight,
         Command::FocusUp,
         Command::FocusDown,
+        Command::GrowLeft,
+        Command::GrowRight,
+        Command::GrowUp,
+        Command::GrowDown,
         Command::Close,
         Command::CloseTab,
         // Session
@@ -215,6 +225,7 @@ impl Command {
                 "File",
             ),
             Command::OpenDownloadFolder => ("open-download-folder", "Open download folder", "File"),
+            Command::UploadFiles => ("upload-files", "Upload files…", "File"),
             Command::Quit => ("quit", "Exit", "File"),
             Command::Copy => ("copy", "Copy", "Edit"),
             Command::Paste => ("paste", "Paste", "Edit"),
@@ -301,6 +312,10 @@ impl Command {
             Command::FocusRight => ("focus-right", "Focus pane right", "Window"),
             Command::FocusUp => ("focus-up", "Focus pane up", "Window"),
             Command::FocusDown => ("focus-down", "Focus pane down", "Window"),
+            Command::GrowLeft => ("grow-pane-left", "Move the border left", "Window"),
+            Command::GrowRight => ("grow-pane-right", "Move the border right", "Window"),
+            Command::GrowUp => ("grow-pane-up", "Move the border up", "Window"),
+            Command::GrowDown => ("grow-pane-down", "Move the border down", "Window"),
             Command::Close => ("close", "Close pane", "Window"),
             Command::CloseTab => ("close-tab", "Close tab", "Window"),
             Command::ToggleLog => ("toggle-log", "Log to file", "Session"),
@@ -392,6 +407,7 @@ impl Command {
             Command::ShowSessions => vec![shifted(Key::S)],
             Command::Sessions => vec![app(Key::L)],
             Command::ShowFiles => vec![app(Key::E)],
+            Command::UploadFiles => vec![shifted(Key::U)],
             Command::ShowForwards => vec![app(Key::P)],
             // Ctrl+Shift+K as in FeroSSH; ⇧⌘K on macOS (⌘K clears).
             Command::ShowKnownHosts => vec![shifted(Key::K)],
@@ -423,6 +439,28 @@ impl Command {
             Command::FocusRight => vec![alt(false, Key::ArrowRight)],
             Command::FocusUp => vec![alt(false, Key::ArrowUp)],
             Command::FocusDown => vec![alt(false, Key::ArrowDown)],
+            // FeroSSH's Alt+Shift+arrows; ⌘⌥⇧ on macOS, beside ⌘⌥ for focus.
+            Command::GrowLeft | Command::GrowRight | Command::GrowUp | Command::GrowDown => {
+                let key = match self {
+                    Command::GrowLeft => Key::ArrowLeft,
+                    Command::GrowRight => Key::ArrowRight,
+                    Command::GrowUp => Key::ArrowUp,
+                    _ => Key::ArrowDown,
+                };
+                if mac {
+                    vec![Chord::new(
+                        Mods {
+                            cmd: true,
+                            alt: true,
+                            shift: true,
+                            ..Mods::NONE
+                        },
+                        key,
+                    )]
+                } else {
+                    vec![alt(true, key)]
+                }
+            }
             Command::Close => vec![app(Key::W)],
             Command::CloseTab if mac => vec![shifted(Key::W)],
             Command::CloseTab => vec![Chord::new(Mods::CTRL, Key::F4)],
@@ -436,7 +474,14 @@ impl Command {
     pub fn only_in_splits(self) -> bool {
         matches!(
             self,
-            Command::FocusLeft | Command::FocusRight | Command::FocusUp | Command::FocusDown
+            Command::FocusLeft
+                | Command::FocusRight
+                | Command::FocusUp
+                | Command::FocusDown
+                | Command::GrowLeft
+                | Command::GrowRight
+                | Command::GrowUp
+                | Command::GrowDown
         )
     }
 }

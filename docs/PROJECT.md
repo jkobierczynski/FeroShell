@@ -407,7 +407,7 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
   Silver, Mid grey, Steel, Graphite, Dark, Black, Sand, Sage, Mist,
   Taupe, Slate, Moss, Espresso, Heather). FeroShell: egui's fixed dark.
   Port the colour logic, apply it to egui's visuals each frame. M
-- **L2+L3 done (branch `hermes/look-menus`, stacked on 15b):** File · Edit · Settings · Tools · Window · Session · Help with FeroSSH's wording; Settings menu ticks (tools rail, keep tools open, tab strip, notifications, bell; copy on select in Edit; log timestamps, highlight, shared connections in Session); FeroSSH's default keys (keys.rs `defaults`), menus show the first key as FeroSSH does; new commands Close tab (Ctrl+F4), Move tab left/right, Join tab, Move pane to its own tab, Show last hidden pane, Open download folder. Not yet: Disconnect, Grow pane (Alt+Shift+arrows), Upload files…, Right-click pastes, Stop following at a match…/Follow new output/Clear scrollback as menu items, Side pane on the right.
+- **L2+L3 done (branch `hermes/look-menus`, stacked on 15b):** File · Edit · Settings · Tools · Window · Session · Help with FeroSSH's wording; Settings menu ticks (tools rail, keep tools open, tab strip, notifications, bell; copy on select in Edit; log timestamps, highlight, shared connections in Session); FeroSSH's default keys (keys.rs `defaults`), menus show the first key as FeroSSH does; new commands Close tab (Ctrl+F4), Move tab left/right, Join tab, Move pane to its own tab, Show last hidden pane, Open download folder. Grow pane (Alt+Shift+arrows) and Upload files… (Ctrl+Shift+U) done on branch `hermes/look-shortcuts`, with Jurgen's yes to L3. Not yet: Disconnect, Right-click pastes, Stop following at a match…/Follow new output/Clear scrollback as menu items, Side pane on the right.
 - **L2 Menus.** FeroSSH: File · Edit · Settings · Tools · Window ·
   Session · Help. FeroShell: Session · Edit · View · Help. Regroup to
   FeroSSH's menus and wording:
@@ -434,8 +434,7 @@ Compared against FeroSSH's source (`win.rs` menus, `ui_colours.rs`,
   - Help: About FeroShell (FeroSSH also: Check for updates).
   The settings that FeroSSH has as menu ticks move out of the Settings
   page into the Settings menu (the page stays for the rest). M
-- **L3 Shortcuts as FeroSSH** (needs Jurgen's yes: it changes keys users
-  know): Ctrl+Shift+N connect to, T new tab, S connection manager, L
+- **L3 Shortcuts as FeroSSH** (done; Jurgen agreed, 2026-12-04): Ctrl+Shift+N connect to, T new tab, S connection manager, L
   session manager, E file transfer, P forwards, A command palette, H hide
   pane, J join tab, B broadcast, M menu bar, F find, U upload, Ctrl+F4
   close tab, Alt+Shift+= / Alt+Shift+- split, Alt+arrows focus pane,
