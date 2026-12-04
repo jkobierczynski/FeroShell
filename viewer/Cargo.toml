@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The desktop viewer process: FeroShell's VNC and RDP clients (ported from
+# FeroSSH), run sandboxed with no network or files. Its own workspace and
+# Cargo.lock, outside the app's: IronRDP's sspi and picky pin release
+# candidates of rsa and pkcs1 (`=0.10.0-rc.18`) that cannot share a lock
+# with the 0.10.0 release the app's SSH stack uses. The two halves never
+# link together; they talk over the pipe in feroshell-viewer-proto.
+#
+#   cargo build --release --manifest-path viewer/Cargo.toml
+#
+# The app finds `feroshell-viewer` next to its own executable.
+
+[workspace]
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[package]
+name = "feroshell-viewer"
+description = "FeroShell: the desktop viewer process (VNC and RDP clients, sandboxed)"
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+authors = ["Jurgen Kobierczynski"]
+repository = "https://github.com/jkobierczynski/FeroShell"
+publish = false
+
+[[bin]]
+name = "feroshell-viewer"
+path = "src/main.rs"
+
+[features]
+default = ["vnc", "rdp"]
+# The VNC (RFB) client.
+vnc = ["dep:des", "dep:miniz_oxide"]
+# The RDP client, on IronRDP, with TLS from rustls on ring.
+rdp = [
+    "dep:ironrdp-blocking",
+    "dep:ironrdp-cliprdr",
+    "dep:ironrdp-connector",
+    "dep:ironrdp-core",
+    "dep:ironrdp-displaycontrol",
+    "dep:ironrdp-dvc",
+    "dep:ironrdp-graphics",
+    "dep:ironrdp-input",
+    "dep:ironrdp-pdu",
+    "dep:ironrdp-session",
+    "dep:ironrdp-svc",
+    "dep:rustls",
+    "dep:sha2",
+    "dep:x509-cert",
+]
+
+[dependencies]
+feroshell-viewer-proto = { path = "../crates/viewer-proto" }
+# The same confinement as the SSH worker (phase 13).
+feroshell-sandbox = { path = "../crates/sandbox" }
+feroshell-ipc = { path = "../crates/ipc" }
+tokio = { version = "1", default-features = false, features = ["rt"] }
+# VNC password authentication is DES, as RFC 6143 fixes it.
+des = { version = "0.9", optional = true }
+# ZRLE rectangles are zlib streams.
+miniz_oxide = { version = "0.8", optional = true }
+zeroize = "1.9"
+# RDP: IronRDP for the protocol (connection, NLA, graphics codecs),
+# rustls on ring (already in the exe for SSH) for its TLS, and x509-cert
+# for the server key CredSSP binds to.
+ironrdp-blocking = { version = "0.11", optional = true }
+ironrdp-connector = { version = "0.11", optional = true }
+ironrdp-cliprdr = { version = "0.8", optional = true }
+ironrdp-core = { version = "0.3", optional = true }
+# Display Control (MS-RDPEDISP), over the dynamic channels, so the
+# desktop follows the pane's size.
+ironrdp-displaycontrol = { version = "0.9", optional = true }
+ironrdp-dvc = { version = "0.9", optional = true }
+ironrdp-graphics = { version = "0.10", optional = true }
+ironrdp-input = { version = "0.8", optional = true }
+ironrdp-pdu = { version = "0.10", optional = true }
+ironrdp-session = { version = "0.12", optional = true }
+ironrdp-svc = { version = "0.9", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+# The certificate's SHA-256, pinned on first use (already in the exe).
+sha2 = { version = "0.11", optional = true }
+x509-cert = { version = "0.3", default-features = false, features = ["std"], optional = true }
+
+[lints]
+workspace = true

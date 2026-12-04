@@ -1,0 +1,31 @@
+[package]
+name = "feroshell-sandbox"
+description = "FeroShell: confining its helper processes (the SSH worker and the desktop viewer) with no files, network or other processes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+feroshell-ipc.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Approved for phase 13b (2026-11-29). Both are safe APIs over the kernel
+# interfaces; libc was already in the tree.
+landlock = "0.4"
+seccompiler = { version = "0.5", default-features = false }
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# sandbox_init (phase 13c); no outside dependencies.
+feroshell-seatbelt.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# AppContainer check (phase 13d); windows-sys only.
+feroshell-appcontainer.workspace = true
+
+[lints]
+workspace = true

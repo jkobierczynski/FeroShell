@@ -1619,6 +1619,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "feroshell-sandbox"
+version = "0.3.0"
+dependencies = [
+ "feroshell-appcontainer",
+ "feroshell-ipc",
+ "feroshell-seatbelt",
+ "landlock",
+ "libc",
+ "seccompiler",
+ "tokio",
+]
+
+[[package]]
 name = "feroshell-script"
 version = "0.3.0"
 dependencies = [
@@ -1663,17 +1676,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "feroshell-viewer-proto"
+version = "0.3.0"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "feroshell-worker"
 version = "0.3.0"
 dependencies = [
  "fero-core",
- "feroshell-appcontainer",
  "feroshell-ipc",
- "feroshell-seatbelt",
- "landlock",
- "libc",
+ "feroshell-sandbox",
  "russh",
- "seccompiler",
  "tokio",
  "zeroize",
 ]

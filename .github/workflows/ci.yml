@@ -122,6 +122,98 @@ jobs:
       - name: deny
         run: cargo deny --locked check
 
+  # The desktop viewer (VNC and RDP clients) is its own workspace with its
+  # own Cargo.lock (see viewer/Cargo.toml for why), so the ci job above does
+  # not see it. Same checks, plus its own audit and deny lists, and on Linux
+  # the live tests against a throwaway xrdp and TigerVNC Xvnc.
+  viewer:
+    name: viewer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: viewer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: viewer
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: |
+          set -o pipefail
+          if ! cargo clippy --all-targets --locked --message-format=short -- -D warnings 2>&1 | tee clippy.log; then
+            msg=$(grep -E '(error|warning)' clippy.log | head -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=viewer clippy failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+
+      # xrdp with an Xorg session running one xterm, whose background colour
+      # the RDP test waits for before it types a command.
+      - name: xrdp and Xvnc
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q xrdp xorgxrdp xterm xclip tigervnc-standalone-server
+          sudo useradd -m -s /bin/bash rdptest
+          echo 'rdptest:Secret-pw1' | sudo chpasswd
+          printf '#!/bin/sh\nexec xterm -geometry 80x24+10+10 -bg "#336699"\n' | sudo tee /home/rdptest/.xsession
+          sudo chmod +x /home/rdptest/.xsession
+          sudo chown rdptest /home/rdptest/.xsession
+          sudo sed -i 's/allowed_users=console/allowed_users=anybody/' /etc/X11/Xwrapper.config
+          # Without its TLS key xrdp falls back to old RDP security, which
+          # the viewer refuses.
+          sudo adduser xrdp ssl-cert
+          sudo systemctl restart xrdp-sesman xrdp
+          Xvnc :5 -SecurityTypes None -geometry 800x600 -rfbport 5905 -localhost yes &
+          sleep 2
+          {
+            echo "FEROSHELL_TEST_RDP=127.0.0.1:3389 rdptest Secret-pw1"
+            echo "FEROSHELL_TEST_VNC=127.0.0.1:5905"
+            echo "FEROSHELL_TEST_VNC_DISPLAY=:5"
+          } >> "$GITHUB_ENV"
+
+      - name: test
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          if ! cargo test --locked 2>&1 | tee test.log; then
+            msg=$(sed -n '/^failures:/,$p' test.log | grep -vE '^\s*$' | head -n 300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            [ -n "$msg" ] || msg=$(tail -n 100 test.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=viewer test failed (${{ matrix.os }})::${msg}"
+            exit 1
+          fi
+
+      - name: sandbox self-check
+        if: runner.os == 'Linux'
+        run: cargo run --locked --quiet -- --check-sandbox
+
+      - name: audit
+        run: cargo audit --deny warnings
+
+      - name: deny
+        run: cargo deny --locked check
+
   # What one FeroShell process accepts from another (window <-> SSH
   # worker), under libFuzzer. Needs nightly Rust and a C++ compiler, so it
   # runs here only; the fuzz crate is outside the workspace and never part

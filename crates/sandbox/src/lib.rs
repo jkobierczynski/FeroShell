@@ -1,23 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Jurgen Kobierczynski
 
-//! Confining the worker. It needs no files, no network and no other
-//! processes: the window hands it its transport, signs for it and keeps
-//! `known_hosts`. So once its runtime exists, all that is left is reading
+//! Confining FeroShell's helper processes: the SSH worker and the desktop
+//! viewer. Neither needs files, network or other processes: the window
+//! hands the worker its transport, signs for it and keeps `known_hosts`,
+//! and passes the viewer the desktop server's bytes. So once its runtime exists, all that is left is reading
 //! and writing the pipes it already has, memory, threads, timers and
 //! random numbers. Everything else is refused by the kernel.
 //!
 //! Linux: Landlock (no file access, no TCP, no signals or abstract
-//! sockets outside the worker) and a seccomp-bpf allowlist of system calls.
+//! sockets outside the process) and a seccomp-bpf allowlist of system calls.
 //! seccomp is required; Landlock is used as far as the kernel has it.
 //!
 //! macOS: the system sandbox (`sandbox_init`, see `feroshell-seatbelt`)
 //! with a profile that denies everything except signals to itself and
 //! reading a few CPU facts.
 //!
-//! Windows: the window starts the worker in an AppContainer with no
+//! Windows: the window starts the process in an AppContainer with no
 //! capabilities, a job and mitigation policies (`feroshell-appcontainer`);
-//! the worker checks that it is in one and refuses to serve otherwise.
+//! the process checks that it is in one and refuses to serve otherwise.
 
 use std::process::ExitCode;
 
@@ -36,14 +37,14 @@ pub fn apply(off: bool) -> Sandbox {
 
 /// What `--check-sandbox` tries to reach. The window prepares them (a
 /// directory holding a file, and a listening port) before starting the
-/// worker, so each probe is refused by the sandbox and not because there
-/// is nothing there. Run by hand, the worker prepares its own (not
+/// process, so each probe is refused by the sandbox and not because there
+/// is nothing there. Run by hand, the process prepares its own (not
 /// possible on Windows, where it starts sandboxed).
 #[derive(Debug, Default)]
 pub struct Targets {
     pub dir: Option<std::path::PathBuf>,
     pub port: Option<u16>,
-    /// A UDP port of the window: the worker sends it a datagram, and the
+    /// A UDP port of the window: the process sends it a datagram, and the
     /// window reports whether it arrived (it must not).
     pub udp: Option<u16>,
 }
@@ -52,11 +53,11 @@ pub struct Targets {
 pub const PROBE_FILE: &str = "probe.txt";
 
 /// `--check-sandbox`: apply the sandbox, then try what it must block and
-/// what the worker still needs, and print the result. Exit code 0 when
+/// what the process still needs, and print the result. Exit code 0 when
 /// everything is as it should be.
-pub fn check(rt: &tokio::runtime::Runtime, targets: Targets) -> ExitCode {
+pub fn check(rt: &tokio::runtime::Runtime, targets: Targets, who: &str) -> ExitCode {
     println!(
-        "FeroShell SSH worker sandbox ({} {})",
+        "FeroShell {who} sandbox ({} {})",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -111,7 +112,7 @@ pub fn check(rt: &tokio::runtime::Runtime, targets: Targets) -> ExitCode {
     if let Some(udp) = targets.udp {
         probes::send_udp(udp);
     }
-    // What the worker needs must still work.
+    // What the process needs must still work.
     let needs = rt.block_on(async {
         let thread = tokio::task::spawn_blocking(|| 6 * 7).await.ok() == Some(42);
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -247,7 +248,7 @@ mod imp {
     const LANDLOCK: ABI = ABI::V6;
 
     /// No file access of any kind, no TCP, no signals to or abstract
-    /// Unix sockets of processes outside the worker. Best effort: an older
+    /// Unix sockets of processes outside this one. Best effort: an older
     /// kernel enforces what it has, and seccomp covers the rest.
     fn landlock() -> Result<String, landlock::RulesetError> {
         let status = Ruleset::default()
@@ -458,8 +459,7 @@ mod imp {
                 reason: "in an AppContainer but not in its job".to_owned(),
             },
             Ok((false, _)) => Sandbox::Failed {
-                reason: "not started in an AppContainer (FeroShell starts the worker in one)"
-                    .to_owned(),
+                reason: "not started in an AppContainer (FeroShell starts it in one)".to_owned(),
             },
             Err(e) => Sandbox::Failed {
                 reason: e.to_string(),

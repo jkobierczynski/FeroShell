@@ -1,0 +1,90 @@
+# cargo-deny configuration. See https://embarkstudios.github.io/cargo-deny/
+#
+# Policy (docs/PROJECT.md §5): licence allowlist compatible with Apache-2.0,
+# no GPL / LGPL / AGPL, crates.io only, no yanked or vulnerable crates.
+
+[graph]
+# Check the dependency graph for every platform we ship on, not just the host.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# Every ignored advisory needs a comment with the reason and a review date.
+#
+# The desktop viewer only (this file is viewer/'s, not the app's). All come
+# from IronRDP's sspi, which no published version avoids; approved by
+# Jurgen (2026-12-04): they stay in the sandboxed viewer process.
+# Review: 2027-03-01, or when sspi moves on.
+ignore = [
+    # Marvin (RSA timing). The viewer logs in with a password (NTLM in
+    # CredSSP) and only encrypts to the server's public key; the RSA
+    # private-key paths are for smart cards and Kerberos PKINIT, which it
+    # never uses. It also runs without network, so nobody can time it.
+    { id = "RUSTSEC-2023-0071", reason = "no RSA private-key operations in the viewer" },
+    # heapless 0.7 (unsound APIs), through sspi's smart-card support
+    # (winscard, iso7816), which the viewer never calls.
+    { id = "RUSTSEC-2026-0574", reason = "heapless via sspi smart cards, unused" },
+    { id = "RUSTSEC-2026-0575", reason = "heapless via sspi smart cards, unused" },
+    { id = "RUSTSEC-2026-0576", reason = "heapless via sspi smart cards, unused" },
+    { id = "RUSTSEC-2026-0577", reason = "heapless via sspi smart cards, unused" },
+    { id = "RUSTSEC-2026-0578", reason = "heapless via sspi smart cards, unused" },
+    { id = "RUSTSEC-2026-0579", reason = "heapless via sspi smart cards, unused" },
+    { id = "RUSTSEC-2026-0580", reason = "heapless via sspi smart cards, unused" },
+    { id = "RUSTSEC-2026-0581", reason = "heapless via sspi smart cards, unused" },
+    { id = "RUSTSEC-2026-0582", reason = "heapless via sspi smart cards, unused" },
+    # Unmaintained, not vulnerable: atomic-polyfill (heapless's) and
+    # pin-utils (sspi's DNS-SD lookup on macOS, for Kerberos KDCs).
+    { id = "RUSTSEC-2023-0089", reason = "unmaintained only; via sspi" },
+    { id = "RUSTSEC-2026-0441", reason = "unmaintained only; via sspi" },
+]
+
+[licenses]
+version = 2
+# MPL-2.0 is accepted for *unmodified* dependencies only. Any patched or
+# vendored MPL-2.0 code needs Jurgen's approval.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "MPL-2.0",
+    # Approved by Jurgen (phase 2).
+    "BSL-1.0",
+    "CC0-1.0",
+    "Apache-2.0 WITH LLVM-exception",
+]
+confidence-threshold = 0.93
+# The allowlist is a policy, not an inventory; unused entries are fine.
+unused-allowed-license = "allow"
+
+# Font licences are allowed per crate only, never globally (approved by
+# Jurgen, phase 2).
+exceptions = [
+    # egui: built-in fonts (Hack, Ubuntu-Light, Noto Emoji, emoji-icon-font).
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace-internal path dependencies (publish = false) are not wildcards.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# fero-core is our own library, pinned by commit in Cargo.toml.
+allow-git = ["https://github.com/jkobierczynski/fero-core"]

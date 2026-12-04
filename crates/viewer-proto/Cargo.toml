@@ -1,0 +1,16 @@
+[package]
+name = "feroshell-viewer-proto"
+description = "FeroShell: the desktop viewer's pipe protocol, its screen and key translation, shared by the window and the viewer process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# Passwords in the pipe are wiped after use.
+zeroize = "1.9"
+
+[lints]
+workspace = true
