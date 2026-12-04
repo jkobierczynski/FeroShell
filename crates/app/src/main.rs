@@ -16,6 +16,7 @@ mod agent;
 mod agent_fwd;
 mod app;
 mod attention;
+mod batch;
 mod broadcast;
 mod cast;
 mod checksum;

@@ -52,6 +52,12 @@ pub enum Pick {
         snippet: Snippet,
         values: Vec<(u8, String)>,
     },
+    /// Run `snippet` on hosts still to pick (Run on hosts…), with these
+    /// argument values.
+    RunOnHosts {
+        snippet: Snippet,
+        values: Vec<(u8, String)>,
+    },
 }
 
 /// The editor of one script.
@@ -81,6 +87,8 @@ struct Ask {
     id: egui::Id,
     /// The box to focus next frame.
     focus: Option<usize>,
+    /// Run on hosts still to pick, not in the active terminal.
+    on_hosts: bool,
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +133,7 @@ struct List<'a> {
     snippets: &'a [Snippet],
     selected: &'a mut Option<usize>,
     run: &'a mut Option<usize>,
+    run_on: &'a mut Option<usize>,
     edit: &'a mut Option<usize>,
     force_open: bool,
 }
@@ -213,6 +222,10 @@ impl List<'_> {
         r.context_menu(|ui| {
             if ui.button("Run").clicked() {
                 *self.run = Some(i);
+                ui.close();
+            }
+            if ui.button("Run on hosts…").clicked() {
+                *self.run_on = Some(i);
                 ui.close();
             }
             if ui.button("Edit…").clicked() {
@@ -410,7 +423,7 @@ impl Page {
             .iter()
             .find(|s| s.hotkey == Some(n) && s.applies(place))?
             .clone();
-        self.run(s)
+        self.run(s, false)
     }
 
     /// Whether the arguments of a script are being asked.
@@ -428,12 +441,14 @@ impl Page {
     }
 
     /// Runs `snippet` at once, or asks its arguments first.
-    fn run(&mut self, snippet: Snippet) -> Option<Pick> {
+    fn run(&mut self, snippet: Snippet, on_hosts: bool) -> Option<Pick> {
         let args = steps::args(&snippet.lines);
         if args.is_empty() {
-            return Some(Pick::Run {
-                snippet,
-                values: Vec::new(),
+            let values = Vec::new();
+            return Some(if on_hosts {
+                Pick::RunOnHosts { snippet, values }
+            } else {
+                Pick::Run { snippet, values }
             });
         }
         self.ask = Some(Ask {
@@ -441,6 +456,7 @@ impl Page {
             snippet,
             id: egui::Id::unique(("script-args", std::time::Instant::now())),
             focus: Some(0),
+            on_hosts,
         });
         None
     }
@@ -552,6 +568,7 @@ impl Page {
             );
         }
         let mut run = None;
+        let mut run_on = None;
         let mut edit = None;
         let sel = self.selected.filter(|i| shown.contains(i));
         let preview: Vec<&str> = sel
@@ -598,6 +615,7 @@ impl Page {
                     snippets: &self.snippets,
                     selected: &mut self.selected,
                     run: &mut run,
+                    run_on: &mut run_on,
                     edit: &mut edit,
                     // While searching every folder with a match is open.
                     force_open: !self.filter.trim().is_empty(),
@@ -621,6 +639,16 @@ impl Page {
                 .clicked()
             {
                 run = sel;
+            }
+            if ui
+                .add_enabled(sel.is_some(), egui::Button::new("Run on hosts…"))
+                .on_hover_text(
+                    "Run it on saved sessions you pick, a few at a time, without tabs, \
+                     with a report of how each went",
+                )
+                .clicked()
+            {
+                run_on = sel;
             }
             if ui
                 .add_enabled(sel.is_some(), egui::Button::new("Edit…"))
@@ -665,7 +693,12 @@ impl Page {
         if let Some(i) = run
             && let Some(s) = self.snippets.get(i).cloned()
         {
-            pick = self.run(s);
+            pick = self.run(s, false);
+        }
+        if let Some(i) = run_on
+            && let Some(s) = self.snippets.get(i).cloned()
+        {
+            pick = self.run(s, true);
         }
         pick
     }
@@ -881,9 +914,12 @@ impl Page {
             return None;
         }
         let a = self.ask.take()?;
-        Some(Pick::Run {
-            values: a.args.into_iter().map(|(arg, v)| (arg.number, v)).collect(),
-            snippet: a.snippet,
+        let values = a.args.into_iter().map(|(arg, v)| (arg.number, v)).collect();
+        let snippet = a.snippet;
+        Some(if a.on_hosts {
+            Pick::RunOnHosts { snippet, values }
+        } else {
+            Pick::Run { snippet, values }
         })
     }
 }

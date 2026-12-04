@@ -149,6 +149,8 @@ pub struct Settings {
     /// agent started on a connection with the Production theme or a
     /// `production` tag is asked about first.
     pub agent_confirm_production: bool,
+    /// Tools › Scripts › Run on hosts…: hosts connecting at once.
+    pub run_parallel: usize,
     /// Session › Coding agents › Forward web servers they start: an
     /// address on the server's own machine (`http://localhost:5173`)
     /// printed in an agent's pane is forwarded through the connection and
@@ -287,6 +289,7 @@ impl Default for Settings {
             shift_enter: crate::input::ShiftEnter::Enter,
             kitty_keyboard: false,
             agent_confirm_production: true,
+            run_parallel: crate::batch::DEFAULT_PARALLEL,
             agent_web_servers: false,
             offer_web_servers: true,
             agent_log: false,
