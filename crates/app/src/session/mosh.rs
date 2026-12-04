@@ -331,6 +331,11 @@ fn refuse(c: Cmd) {
         Cmd::Exec(_, reply) => {
             let _ = reply.send(Err("not an SSH connection".into()));
         }
+        Cmd::Tunnel(_, _, reply) => {
+            let _ = reply.send(Err(
+                "Mosh has no tunnels: use an SSH profile for a remote desktop".into(),
+            ));
+        }
         _ => {}
     }
 }

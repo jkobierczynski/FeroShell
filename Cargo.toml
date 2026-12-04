@@ -22,6 +22,7 @@ feroshell-mosh = { path = "crates/mosh" }
 feroshell-fido = { path = "crates/fido" }
 feroshell-worker = { path = "crates/worker" }
 feroshell-sandbox = { path = "crates/sandbox" }
+feroshell-viewer-proto = { path = "crates/viewer-proto" }
 feroshell-seatbelt = { path = "crates/seatbelt" }
 feroshell-appcontainer = { path = "crates/appcontainer" }
 feroshell-dragout = { path = "crates/dragout" }

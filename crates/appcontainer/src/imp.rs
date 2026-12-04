@@ -12,10 +12,10 @@ use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{
@@ -464,11 +464,15 @@ fn create(
     child_out: OwnedHandle,
 ) -> io::Result<Process> {
     let sid = container_sid()?;
-    static GRANTED: OnceLock<()> = OnceLock::new();
-    if GRANTED.get().is_none() {
-        // Not fatal: the program may already be open to app packages.
-        let _ = grant_exe(exe, &sid);
-        let _ = GRANTED.set(());
+    // Once per program: the worker and the desktop viewer each need it.
+    static GRANTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    {
+        let mut granted = GRANTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if !granted.iter().any(|p| p == exe) {
+            // Not fatal: the program may already be open to app packages.
+            let _ = grant_exe(exe, &sid);
+            granted.push(exe.to_path_buf());
+        }
     }
     let child_err = inheritable_stderr();
 

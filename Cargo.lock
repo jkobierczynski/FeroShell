@@ -1530,6 +1530,7 @@ dependencies = [
  "feroshell-serial",
  "feroshell-telnet",
  "feroshell-update",
+ "feroshell-viewer-proto",
  "feroshell-worker",
  "feroshell-zmodem",
  "fontique",
