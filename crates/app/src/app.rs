@@ -713,11 +713,12 @@ fn prompt_what(p: &Prompt) -> &'static str {
 /// Whether a connection counts as Production for Session › Coding agents
 /// › Ask before starting on Production: its theme is Production, or its
 /// tag (group), or a part of it between slashes, is `production`.
-fn is_production(theme: &str, tag: &str) -> bool {
+fn is_production(theme: &str, tags: &[String]) -> bool {
     theme.eq_ignore_ascii_case("production")
-        || tag
-            .split(['/', ',', ' '])
-            .any(|t| t.trim().eq_ignore_ascii_case("production"))
+        || tags.iter().any(|tag| {
+            tag.split(['/', ',', ' '])
+                .any(|t| t.trim().eq_ignore_ascii_case("production"))
+        })
 }
 
 /// The options of Session › Coding agents that are on or off.
@@ -1015,6 +1016,7 @@ pub struct App {
     known_hosts_page: crate::known_hosts_ui::Page,
     /// Tools › Security rules.
     security_page: crate::security_ui::Page,
+    theme_rules_page: crate::theme_rules_ui::Page,
     /// Tools › Scripts.
     scripts_page: crate::scripts_ui::Page,
     /// The scripts running in terminals, one per terminal at most.
@@ -1403,6 +1405,7 @@ impl App {
             connlog_page: crate::connlog_ui::Page::default(),
             known_hosts_page: crate::known_hosts_ui::Page::default(),
             security_page: crate::security_ui::Page::default(),
+            theme_rules_page: crate::theme_rules_ui::Page::default(),
             scripts_page: crate::scripts_ui::Page::default(),
             script_runs: Vec::new(),
             run_picker: None,
@@ -1832,7 +1835,7 @@ impl App {
                 let p = &t.profile;
                 s.theme_rules
                     .iter()
-                    .filter(|r| r.matches(&p.name, &p.host, &p.group))
+                    .filter(|r| r.matches(&p.name, &p.host, &crate::security::tags_of(p)))
                     .find_map(|r| r.font.clone())
                     .filter(|f| fonts::installed(f))
             })
@@ -1915,6 +1918,42 @@ impl App {
             zmodem: self.zmodem.clone(),
             security,
         }
+    }
+
+    /// The connection editor for `p`, offering the tags in use.
+    fn editor_for(&self, p: Profile, is_new: bool) -> Editor {
+        let mut e = Editor::new(p, is_new);
+        e.known_tags = crate::tags::all_used(
+            self.profiles
+                .list
+                .profiles
+                .iter()
+                .chain(self.ssh_config.hosts().iter().map(|h| &h.profile)),
+        );
+        e
+    }
+
+    /// The saved connections as the theme rules see them.
+    fn theme_targets(&self) -> Vec<crate::theme_ui::Target> {
+        self.profiles
+            .list
+            .profiles
+            .iter()
+            .chain(self.ssh_config.hosts().iter().map(|h| &h.profile))
+            .map(|p| (p.name.clone(), p.host.clone(), crate::security::tags_of(p)))
+            .collect()
+    }
+
+    /// Tools › Theme rules, over the saved connections.
+    fn show_theme_rules(&mut self, ui: &mut egui::Ui) -> Option<crate::theme_rules_ui::Change> {
+        let all = self.theme_targets();
+        let themes: Vec<String> = crate::theme::Theme::builtin()
+            .iter()
+            .map(|t| t.name.to_string())
+            .chain(self.themes.custom.iter().map(|c| c.theme.name.to_string()))
+            .collect();
+        let rules = self.settings.settings.theme_rules.clone();
+        self.theme_rules_page.show(ui, &rules, &all, &themes)
     }
 
     /// Tools › Security rules, over the saved connections.
@@ -2065,7 +2104,7 @@ impl App {
         let matching: Vec<&crate::theme::ThemeRule> = s
             .theme_rules
             .iter()
-            .filter(|r| r.matches(&p.name, &p.host, &p.group))
+            .filter(|r| r.matches(&p.name, &p.host, &crate::security::tags_of(p)))
             .collect();
         let rule = matching.iter().copied().find(|r| !r.theme.is_empty());
         let tint = matching
@@ -2337,15 +2376,12 @@ impl App {
     /// The theme manager's dialogs: Use in a rule… and Edit colours….
     fn theme_dialogs(&mut self, ctx: &egui::Context) {
         use crate::theme_ui::{self, EditDone};
+        let targets: Vec<theme_ui::Target> = if self.theme_rule.is_some() {
+            self.theme_targets()
+        } else {
+            Vec::new()
+        };
         if let Some(d) = &mut self.theme_rule {
-            let targets: Vec<theme_ui::Target> = self
-                .profiles
-                .list
-                .profiles
-                .iter()
-                .chain(self.ssh_config.hosts().iter().map(|h| &h.profile))
-                .map(|p| (p.name.clone(), p.host.clone(), p.group.clone()))
-                .collect();
             let themes: Vec<String> = crate::theme::Theme::builtin()
                 .iter()
                 .map(|t| t.name.to_string())
@@ -3886,7 +3922,7 @@ impl App {
         {
             let theme = self.theme_of(i);
             let p = &self.tabs[i].profile;
-            if is_production(&theme.name, &p.group) {
+            if is_production(&theme.name, &crate::security::tags_of(p)) {
                 let host = if p.name.is_empty() {
                     p.host.clone()
                 } else {
@@ -4224,7 +4260,7 @@ impl App {
         let production: Vec<String> = ids
             .iter()
             .filter_map(|id| self.profiles.list.get(id))
-            .filter(|p| is_production(&self.profile_theme_name(p), &p.group))
+            .filter(|p| is_production(&self.profile_theme_name(p), &crate::security::tags_of(p)))
             .map(|p| {
                 if p.name.is_empty() {
                     p.host.clone()
@@ -4250,7 +4286,7 @@ impl App {
             .or_else(|| {
                 s.theme_rules
                     .iter()
-                    .filter(|r| r.matches(&p.name, &p.host, &p.group))
+                    .filter(|r| r.matches(&p.name, &p.host, &crate::security::tags_of(p)))
                     .find(|r| !r.theme.is_empty())
                     .map(|r| r.theme.clone())
             })
@@ -5211,6 +5247,7 @@ impl App {
             Command::ShowScripts => Action::ShowPage(Page::Scripts),
             Command::ShowConnectionLog => Action::ShowPage(Page::ConnectionLog),
             Command::ShowThemes => Action::ShowPage(Page::Themes),
+            Command::ShowThemeRules => Action::ShowPage(Page::ThemeRules),
             Command::ShowSecurityRules => Action::ShowPage(Page::SecurityRules),
             Command::ZoomIn => Action::Zoom(1.0),
             Command::ZoomOut => Action::Zoom(-1.0),
@@ -5862,6 +5899,13 @@ impl App {
                     k(Command::ShowThemes),
                     true,
                     Action::ShowPage(Page::Themes),
+                );
+                act(
+                    ui,
+                    "Theme rules",
+                    k(Command::ShowThemeRules),
+                    true,
+                    Action::ShowPage(Page::ThemeRules),
                 );
                 act(ui, "New key file…", None, true, Action::NewKeyFile);
                 act(ui, "New security key…", None, true, Action::NewSecurityKey);
@@ -8734,11 +8778,11 @@ impl App {
                 Action::QuickConnect => self.quick = Some(QuickConnect::default()),
                 Action::NewProfile => {
                     let p = Profile::new("", "", self.default_user.clone());
-                    self.editor = Some(Editor::new(p, true));
+                    self.editor = Some(self.editor_for(p, true));
                 }
                 Action::EditProfile(id) => {
                     if let Some(p) = self.profiles.list.get(&id) {
-                        self.editor = Some(Editor::new(p.clone(), false));
+                        self.editor = Some(self.editor_for(p.clone(), false));
                     }
                 }
                 Action::DuplicateProfile(id) => {
@@ -8746,7 +8790,7 @@ impl App {
                         let mut copy = p.clone();
                         copy.id = Profile::new_id();
                         copy.name = format!("{} (copy)", p.name);
-                        self.editor = Some(Editor::new(copy, true));
+                        self.editor = Some(self.editor_for(copy, true));
                     }
                 }
                 Action::DeleteProfile(id) => self.modal = Some(Modal::ConfirmDelete(id)),
@@ -10174,6 +10218,7 @@ impl eframe::App for App {
                 (Page::ConnectionLog, Command::ShowConnectionLog),
                 (Page::SecurityRules, Command::ShowSecurityRules),
                 (Page::Themes, Command::ShowThemes),
+                (Page::ThemeRules, Command::ShowThemeRules),
                 (Page::Palette, Command::Palette),
             ]
             .into_iter()
@@ -10220,6 +10265,7 @@ impl eframe::App for App {
         let mut script_pick = None;
         let mut theme_pick = None;
         let mut rules_change = None;
+        let mut theme_rules_change = None;
         if self.side_pane_open {
             let paths = self.paths.clone();
             let log_folder = self.log_dir();
@@ -10265,6 +10311,11 @@ impl eframe::App for App {
                 (
                     "side-known-hosts",
                     crate::known_hosts_ui::width().min(ui.available_width() * 0.8),
+                )
+            } else if self.side_pane.page == Page::ThemeRules {
+                (
+                    "side-theme-rules",
+                    crate::theme_rules_ui::width().min(ui.available_width() * 0.8),
                 )
             } else if self.side_pane.page == Page::SecurityRules {
                 // A wide list too (FeroSSH's columns).
@@ -10384,6 +10435,9 @@ impl eframe::App for App {
                     if self.side_pane.page == Page::SecurityRules {
                         rules_change = self.show_security_rules(ui);
                     }
+                    if self.side_pane.page == Page::ThemeRules {
+                        theme_rules_change = self.show_theme_rules(ui);
+                    }
                     if self.side_pane.page == Page::Scripts {
                         let place = self.script_place();
                         script_pick = self.scripts_page.show(ui, &paths.scripts(), place.as_ref());
@@ -10411,6 +10465,11 @@ impl eframe::App for App {
                 });
             if panel_id == "side" {
                 self.settings.settings.side_pane_width = r.response.rect.width().round();
+            }
+            if let Some(c) = theme_rules_change.take() {
+                let crate::theme_rules_ui::Change { rules, note } = c;
+                self.settings.settings.theme_rules = rules;
+                self.toast(note);
             }
             if let Some(c) = rules_change.take() {
                 let crate::security_ui::Change { rules, note } = c;
@@ -10489,7 +10548,7 @@ impl eframe::App for App {
                                 other => Some(other.clone()),
                             })
                             .collect();
-                        self.editor = Some(Editor::new(copy, true));
+                        self.editor = Some(self.editor_for(copy, true));
                     }
                 }
                 None => {}
@@ -10712,11 +10771,16 @@ mod tests {
     #[test]
     fn production_is_theme_or_tag() {
         use super::is_production;
-        assert!(is_production("Production", ""));
-        assert!(is_production("Default", "eu/production"));
-        assert!(is_production("Default", "PRODUCTION"));
-        assert!(!is_production("Default", "preproduction"));
-        assert!(!is_production("Staging", "web"));
+        let t = |t: &str| vec![t.to_owned()];
+        assert!(is_production("Production", &[]));
+        assert!(is_production("Default", &t("eu/production")));
+        assert!(is_production("Default", &t("PRODUCTION")));
+        assert!(is_production(
+            "Default",
+            &["web".into(), "production".into()]
+        ));
+        assert!(!is_production("Default", &t("preproduction")));
+        assert!(!is_production("Staging", &t("web")));
     }
 
     use std::sync::Arc;
