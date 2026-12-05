@@ -100,6 +100,9 @@ pub struct SessionConfig {
     /// The terminal's log (shared with the sessions before and after a
     /// reconnect, so one log covers them all).
     pub log: SessionLog,
+    /// What the security rules forbid on this connection and the jump
+    /// hosts on its way ([`crate::security`]).
+    pub security: crate::security::SessionLimits,
 }
 
 /// A terminal's log and recording, when they are being written.
@@ -380,6 +383,9 @@ pub enum Prompt {
     /// The server started a ZMODEM transfer (`sz` or `rz`); its output
     /// waits until this is answered.
     Zmodem(crate::zmodem::Ask),
+    /// A security rule asks before connecting: the question, naming the
+    /// user, host and port and the way there.
+    ConfirmConnect(String),
 }
 
 /// The user's answer to a [`Prompt`].
@@ -609,6 +615,8 @@ struct Shared {
     title: Mutex<Option<String>>,
     notices: Mutex<Vec<String>>,
     clipboard: Mutex<Option<String>>,
+    /// What the security rules forbid on this connection.
+    limits: Mutex<crate::security::Policy>,
     bell: AtomicBool,
     wake: Wake,
     /// Control mode: the windows, and one terminal per pane.
@@ -681,6 +689,7 @@ impl Shared {
             title: Mutex::new(None),
             notices: Mutex::new(Vec::new()),
             clipboard: Mutex::new(None),
+            limits: Mutex::new(crate::security::Policy::default()),
             bell: AtomicBool::new(false),
             wake,
             tmux: Mutex::new(None),
@@ -899,6 +908,13 @@ impl SessionHandle {
             config.extra_forwards.clone(),
             config.log.clone(),
         );
+        *lock(&shared.limits) = config.security.target;
+        if !config.mark_reconnect && !config.security.lines.is_empty() {
+            let mut term = lock(&terminal);
+            for line in &config.security.lines {
+                term.advance(format!("\x1b[0;90m{line}\x1b[0m\r\n").as_bytes());
+            }
+        }
         {
             let mut logs = lock(&shared.log);
             // The one before it no longer notes anything.
@@ -1232,6 +1248,12 @@ impl SessionHandle {
     #[must_use]
     pub fn take_clipboard(&self) -> Option<String> {
         lock(&self.shared.clipboard).take()
+    }
+
+    /// What the security rules forbid on this connection.
+    #[must_use]
+    pub fn limits(&self) -> crate::security::Policy {
+        *lock(&self.shared.limits)
     }
 
     /// The notifications programs asked for (OSC 9, OSC 777) since the
@@ -2113,7 +2135,15 @@ impl crate::remote::HostKeyAsker for UiHostKeys {
 }
 
 /// Asks the UI keyboard-interactive questions.
-struct UiKbd(Arc<Shared>, Option<Arc<CommandPassword>>);
+struct UiKbd {
+    shared: Arc<Shared>,
+    from_command: Option<Arc<CommandPassword>>,
+    /// A security rule allows keys only: a hidden field asking for a
+    /// password ends the login (a one-time code is still asked).
+    keys_only: bool,
+    /// The login was ended for that.
+    refused: AtomicBool,
+}
 
 impl KbdInteractivePrompter for UiKbd {
     fn respond<'a>(
@@ -2121,6 +2151,15 @@ impl KbdInteractivePrompter for UiKbd {
         request: &'a KbdRequest,
     ) -> BoxFuture<'a, Option<Vec<Zeroizing<String>>>> {
         Box::pin(async move {
+            if self.keys_only
+                && request
+                    .prompts
+                    .iter()
+                    .any(|p| !p.echo && crate::security::is_password_label(&p.prompt))
+            {
+                self.refused.store(true, Ordering::Relaxed);
+                return None;
+            }
             // A lone password prompt takes the password command's password
             // (once: a refused one is not sent again).
             let prompts: Vec<(String, bool)> = request
@@ -2128,14 +2167,14 @@ impl KbdInteractivePrompter for UiKbd {
                 .iter()
                 .map(|p| (p.prompt.clone(), p.echo))
                 .collect();
-            if let Some(c) = &self.1
+            if let Some(c) = &self.from_command
                 && crate::passwordcmd::answers_kbd(&prompts)
                 && let Some(pw) = c.take().await
             {
                 return Some(vec![pw]);
             }
             match self
-                .0
+                .shared
                 .ask(Prompt::KeyboardInteractive(request.clone()))
                 .await
             {
@@ -2215,6 +2254,18 @@ async fn run(
     rows: u16,
 ) -> Result<String, Failure> {
     cfg.profile.validate().map_err(other)?;
+    if cfg.security.ask_first {
+        let question = crate::security::confirm_question(
+            &cfg.profile,
+            cfg.jumps.as_deref().unwrap_or_default(),
+        );
+        if !matches!(
+            shared.ask(Prompt::ConfirmConnect(question)).await,
+            Answer::Allow(true)
+        ) {
+            return Ok("not connected: a security rule asked first, and the answer was no".into());
+        }
+    }
     match cfg.profile.kind {
         Kind::Serial => return direct::serial(&cfg.profile, terminal, shared, cmd).await,
         Kind::Telnet => {
@@ -2940,7 +2991,10 @@ fn feed_terminal(
                 }
             },
             TerminalEvent::Bell => shared.bell.store(true, Ordering::Relaxed),
-            TerminalEvent::ClipboardWrite(s) => *lock(&shared.clipboard) = Some(s),
+            // A security rule may keep the server off the clipboard.
+            TerminalEvent::ClipboardWrite(s) if !lock(&shared.limits).no_clipboard => {
+                *lock(&shared.clipboard) = Some(s);
+            }
             _ => {}
         }
     }
@@ -3440,10 +3494,15 @@ async fn connect_one(
         shared.notice(note);
     }
     shared.set_status(Status::Authenticating);
+    let limits = cfg.security.route.login(&profile.id);
     authenticate(
         &session,
         profile,
-        cfg.offer_keychain,
+        Keychain {
+            read: !limits.no_saved_password,
+            offer: cfg.offer_keychain && !limits.no_saved_password,
+        },
+        limits.keys_only,
         &cfg.password_approvals,
         secrets,
         shared,
@@ -3484,17 +3543,41 @@ fn remaining(r: &AuthResult) -> &[AuthMethod] {
     }
 }
 
+/// Whether a login may use the keychain: read a saved passphrase, and
+/// offer to save one. A security rule (`save_password = false`) turns
+/// both off.
+#[derive(Clone, Copy, Debug)]
+struct Keychain {
+    read: bool,
+    offer: bool,
+}
+
+/// Why a keys-only login ended at a password.
+const KEYS_ONLY: &str = "a security rule allows keys only on this connection, and the \
+                         server asked for a password; use a key, the agent or a security key";
+
+#[allow(clippy::too_many_lines)]
 async fn authenticate(
     session: &Session,
     profile: &Profile,
-    offer_keychain: bool,
+    keychain: Keychain,
+    keys_only: bool,
     password_approvals: &crate::proxycmd::Approvals,
     secrets: &Arc<dyn Secrets>,
     shared: &Arc<Shared>,
 ) -> Result<(), Failure> {
     let mut notes = Vec::new();
     let pref = &profile.auth;
-    let from_command = CommandPassword::new(profile, password_approvals, shared);
+    // Keys only: no password from a password command either.
+    let from_command = if keys_only {
+        None
+    } else {
+        CommandPassword::new(profile, password_approvals, shared)
+    };
+    if keys_only && *pref == AuthPreference::Password {
+        notes
+            .push("a security rule allows keys only, so the password login was skipped".to_owned());
+    }
     let mut result = match pref {
         AuthPreference::Agent => match session.authenticate_agent(Arc::new(SystemAgent)).await {
             Ok(r) => r,
@@ -3504,13 +3587,14 @@ async fn authenticate(
             }
         },
         AuthPreference::KeyFile { path } => {
-            key_file(session, path, offer_keychain, secrets, shared).await?
+            key_file(session, path, keychain, secrets, shared).await?
         }
+        AuthPreference::Password if keys_only => session.auth_methods().await.map_err(other)?,
         AuthPreference::Password => {
             password(session, profile, from_command.as_ref(), shared).await?
         }
         AuthPreference::KeyboardInteractive => {
-            keyboard(session, from_command.clone(), shared).await?
+            keyboard(session, from_command.clone(), keys_only, shared).await?
         }
         _ => session.auth_methods().await.map_err(other)?,
     };
@@ -3520,11 +3604,12 @@ async fn authenticate(
         && remaining(&result).contains(&AuthMethod::KeyboardInteractive)
         && *pref != AuthPreference::KeyboardInteractive
     {
-        result = keyboard(session, from_command.clone(), shared).await?;
+        result = keyboard(session, from_command.clone(), keys_only, shared).await?;
     }
     if !result.is_success()
         && remaining(&result).contains(&AuthMethod::Password)
         && *pref != AuthPreference::Password
+        && !keys_only
     {
         result = password(session, profile, from_command.as_ref(), shared).await?;
     }
@@ -3536,6 +3621,9 @@ async fn authenticate(
         .map(|m| format!("{m:?}").to_lowercase())
         .collect();
     let mut msg = "authentication failed".to_owned();
+    if keys_only && remaining(&result).contains(&AuthMethod::Password) {
+        notes.push("a security rule allows keys only, so no password was asked".to_owned());
+    }
     if !notes.is_empty() {
         msg.push_str(&format!(" ({})", notes.join("; ")));
     }
@@ -3784,9 +3872,16 @@ async fn password(
 async fn keyboard(
     session: &Session,
     from_command: Option<Arc<CommandPassword>>,
+    keys_only: bool,
     shared: &Arc<Shared>,
 ) -> Result<AuthResult, Failure> {
-    let prompter: Arc<dyn KbdInteractivePrompter> = Arc::new(UiKbd(shared.clone(), from_command));
+    let ui = Arc::new(UiKbd {
+        shared: shared.clone(),
+        from_command,
+        keys_only,
+        refused: AtomicBool::new(false),
+    });
+    let prompter: Arc<dyn KbdInteractivePrompter> = ui.clone();
     let mut last = None;
     for _ in 0..ATTEMPTS {
         let r = match session
@@ -3794,6 +3889,11 @@ async fn keyboard(
             .await
         {
             Ok(r) => r,
+            Err(RemoteError::Remote(ErrorInfo::AuthCancelled))
+                if ui.refused.load(Ordering::Relaxed) =>
+            {
+                return Err(Failure::Other(KEYS_ONLY.into()));
+            }
             Err(RemoteError::Remote(ErrorInfo::AuthCancelled)) => return Err(cancelled()),
             Err(e) => return Err(other(e)),
         };
@@ -3819,7 +3919,7 @@ async fn keychain<T: Send + 'static>(
 async fn key_file(
     session: &Session,
     path: &str,
-    offer_keychain: bool,
+    use_keychain: Keychain,
     secrets: &Arc<dyn Secrets>,
     shared: &Arc<Shared>,
 ) -> Result<AuthResult, Failure> {
@@ -3839,7 +3939,7 @@ async fn key_file(
         let mut saved_failed = false;
         // Only offer "remember" if the keychain answered.
         let mut keychain_ok = false;
-        if let Some(id) = id.clone() {
+        if let Some(id) = id.clone().filter(|_| use_keychain.read) {
             match keychain(secrets, move |s| s.get(&id)).await {
                 Ok(Some(saved)) => {
                     keychain_ok = true;
@@ -3862,7 +3962,7 @@ async fn key_file(
                     key_path: path.to_owned(),
                     fingerprint: info.fingerprint.clone(),
                     retry: attempt > 0 || saved_failed,
-                    can_remember: offer_keychain && keychain_ok && id.is_some(),
+                    can_remember: use_keychain.offer && keychain_ok && id.is_some(),
                 })
                 .await;
             attempt += 1;
@@ -3870,7 +3970,7 @@ async fn key_file(
                 return Err(cancelled());
             };
             if let Ok(k) = decode_private_key(&text, Some(&value)) {
-                if let (true, Some(id)) = (remember, id.clone()) {
+                if let (true, true, Some(id)) = (remember, use_keychain.offer, id.clone()) {
                     let v = value.clone();
                     match keychain(secrets, move |s| s.set(&id, &v)).await {
                         Ok(()) => shared.notice("passphrase saved in the keychain".into()),
@@ -4302,7 +4402,12 @@ mod tests {
                 return;
             };
             let c = CommandPassword::new(&profile, &approvals, &shared);
-            assert!(keyboard(&session, c, &shared).await.unwrap().is_success());
+            assert!(
+                keyboard(&session, c, false, &shared)
+                    .await
+                    .unwrap()
+                    .is_success()
+            );
             assert!(lock(&asked).is_empty());
         }
 

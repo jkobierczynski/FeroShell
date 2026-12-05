@@ -177,6 +177,9 @@ pub struct Settings {
     pub theme: String,
     /// Themes by host or tag; the first match wins.
     pub theme_rules: Vec<crate::theme::ThemeRule>,
+    /// Security rules: limits by tag, folder or host pattern. Each one
+    /// that matches adds its limits; none takes one away.
+    pub security_rules: Vec<crate::security::SecurityRule>,
     /// Colour keywords (errors, warnings, IP addresses, own rules).
     pub highlight: bool,
     /// The keyword rules; earlier ones win where matches overlap.
@@ -301,6 +304,7 @@ impl Default for Settings {
             find_regex: false,
             theme: crate::theme::DEFAULT.into(),
             theme_rules: crate::theme::ThemeRule::defaults(),
+            security_rules: Vec::new(),
             highlight: true,
             highlight_rules: crate::highlight::HighlightRule::defaults(),
             session_themes: std::collections::BTreeMap::new(),

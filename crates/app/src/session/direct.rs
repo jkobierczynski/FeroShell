@@ -237,6 +237,7 @@ mod tests {
             escape: Some(b'~'),
             log: SessionLog::default(),
             zmodem: Arc::new(AtomicBool::new(false)),
+            security: crate::security::SessionLimits::default(),
         }
     }
 

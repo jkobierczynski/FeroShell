@@ -28,7 +28,7 @@ pub enum RailItem {
 
 /// The tools, top to bottom; the command palette sits at the bottom, above
 /// the pin (FeroSSH's order). Settings is a menu, as in FeroSSH.
-const TOP: [Page; 9] = [
+const TOP: [Page; 10] = [
     Page::Sessions,
     Page::Live,
     Page::Files,
@@ -37,6 +37,7 @@ const TOP: [Page; 9] = [
     Page::KnownHosts,
     Page::ConnectionLog,
     Page::Logs,
+    Page::SecurityRules,
     Page::Themes,
 ];
 
@@ -53,6 +54,7 @@ impl RailItem {
             RailItem::Tool(Page::Palette) => "Command palette",
             RailItem::Tool(Page::ConnectionLog) => "Connection log",
             RailItem::Tool(Page::KnownHosts) => "Known hosts",
+            RailItem::Tool(Page::SecurityRules) => "Security rules",
             RailItem::Tool(Page::Scripts) => "Scripts",
             RailItem::Tool(Page::Logs) => "Logs and recordings",
             RailItem::Tool(Page::Themes) => "Theme manager",
@@ -249,6 +251,27 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
                 p.add(egui::Shape::line(pts, s));
             }
         }
+        // A padlock (FeroSSH's Lock glyph for the security rules): a
+        // shackle over a body with a keyhole.
+        RailItem::Tool(Page::SecurityRules) => {
+            let pts: Vec<Pos2> = (0..=12)
+                .map(|k| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
+                    at(0.5, 0.35) + egui::vec2(t.cos(), t.sin()) * w * 0.25
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, s));
+            p.line_segment([at(0.25, 0.35), at(0.25, 0.48)], s);
+            p.line_segment([at(0.75, 0.35), at(0.75, 0.48)], s);
+            p.rect_stroke(
+                egui::Rect::from_min_max(at(0.1, 0.48), at(0.9, 1.0)),
+                w * 0.06,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            p.circle_filled(at(0.5, 0.7), w * 0.07, s.color);
+        }
         // Code: `</>`, FeroSSH's icon for its scripts.
         RailItem::Tool(Page::Scripts) => {
             p.add(egui::Shape::line(
@@ -334,14 +357,15 @@ mod tests {
                 RailItem::Tool(Page::KnownHosts),
                 RailItem::Tool(Page::ConnectionLog),
                 RailItem::Tool(Page::Logs),
+                RailItem::Tool(Page::SecurityRules),
                 RailItem::Tool(Page::Themes),
                 RailItem::Pin,
                 RailItem::Tool(Page::Palette),
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
-        assert_eq!(l[9].1.max.y, 596.0, "the pin is lowest");
-        assert!(l[10].1.max.y < l[9].1.min.y);
+        assert_eq!(l[10].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[11].1.max.y < l[10].1.min.y);
     }
 
     #[test]
