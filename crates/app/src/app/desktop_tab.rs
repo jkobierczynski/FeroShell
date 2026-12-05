@@ -972,7 +972,10 @@ mod tests {
     fn a_program_line_splits_into_words() {
         let s = |l: &str| split_program(l);
         assert_eq!(s("xterm -e top").unwrap(), ["xterm", "-e", "top"]);
-        assert_eq!(s("  gimp  'a b.png' \"\"").unwrap(), ["gimp", "a b.png", ""]);
+        assert_eq!(
+            s("  gimp  'a b.png' \"\"").unwrap(),
+            ["gimp", "a b.png", ""]
+        );
         assert_eq!(s("a\"b c\"d").unwrap(), ["ab cd"]);
         assert_eq!(s("   "), None);
         assert_eq!(s("xterm 'oops"), None);
