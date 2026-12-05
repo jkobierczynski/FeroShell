@@ -90,6 +90,8 @@ fn session(protocol: Protocol) -> Session {
         fixed: false,
         clipboard: (true, true),
         pins: None,
+        program: Vec::new(),
+        agents: Vec::new(),
     }
 }
 

@@ -12,7 +12,7 @@
 //! clipboard (Ctrl+V gives the desktop this PC's clipboard and pastes it;
 //! what is copied there lands on this PC's clipboard).
 
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -48,6 +48,9 @@ pub(super) struct DesktopTab {
     /// A saved desktop waiting for the connection under it: what to
     /// start once it is up.
     pending: Option<Pending>,
+    /// A remote app: the end of its agent's error output, said when it
+    /// ends.
+    stderr: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 /// A saved desktop's start, held until its connection is up.
@@ -76,6 +79,8 @@ pub(super) struct DesktopAsk {
     host: String,
     port: String,
     user: String,
+    /// A remote app: the command line to run on the host.
+    program: String,
 }
 
 impl DesktopTab {
@@ -408,6 +413,84 @@ fn start_desktop(
     Ok(rx)
 }
 
+/// Opens an exec channel for FeroStream's agent on `session` and starts
+/// the viewer on it, as [`start_desktop`] does for a desktop.
+fn start_app(
+    ctx: &egui::Context,
+    runtime: &tokio::runtime::Runtime,
+    session: &SessionHandle,
+    start: Session,
+    command: String,
+    stderr: &Arc<Mutex<Vec<u8>>>,
+) -> std::io::Result<mpsc::Receiver<Result<Desktop, String>>> {
+    let channel = session.open_exec(command);
+    let rt = runtime.handle().clone();
+    let notify = ctx.clone();
+    let stderr = Arc::clone(stderr);
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("app-start".into())
+        .spawn(move || {
+            let r = (|| {
+                let channel = rt
+                    .block_on(channel)
+                    .map_err(|_| "the connection closed".to_owned())?
+                    .map_err(|e| format!("could not run the agent: {e}"))?;
+                let tunnel = Tunnel::from_channel(channel, &rt, stderr);
+                let close = Arc::clone(&tunnel.close);
+                let viewer = desktop::start_viewer(&rt).map_err(|e| {
+                    close();
+                    e.to_string()
+                })?;
+                let wake = notify.clone();
+                Desktop::start(tunnel, start, viewer, move || wake.request_repaint())
+                    .map_err(|e| e.to_string())
+            })();
+            let _ = tx.send(r);
+            notify.request_repaint();
+        })?;
+    Ok(rx)
+}
+
+/// A remote app's command line as words: split at spaces, `"..."` and
+/// `'...'` keeping spaces in a word. `None` when empty, unbalanced, or
+/// beyond what FeroStream takes.
+fn split_program(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for c in line.chars() {
+        match (quote, c) {
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                started = true;
+            }
+            (Some(q), c) if c == q => quote = None,
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (_, c) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(word);
+    }
+    let fits = !words.is_empty()
+        && words.len() <= feroshell_viewer_proto::pipe::MAX_ARGS
+        && words.iter().all(|w| !w.contains('\0'));
+    fits.then_some(words)
+}
+
 /// The desktop part of a saved RDP or VNC profile's tab, `session`
 /// being the connection under it: started once that is up.
 pub(super) fn saved_desktop(
@@ -456,6 +539,8 @@ pub(super) fn saved_desktop(
         fixed: false,
         clipboard: (true, true),
         pins,
+        program: Vec::new(),
+        agents: Vec::new(),
     };
     DesktopTab {
         keys: session.desktop_keys(),
@@ -467,6 +552,7 @@ pub(super) fn saved_desktop(
         size: None,
         label,
         pending: Some(Pending { start, host, port }),
+        stderr: None,
     }
 }
 
@@ -487,10 +573,11 @@ impl App {
             host: "localhost".into(),
             port: match protocol {
                 Protocol::Rdp => "3389",
-                Protocol::Vnc => "5900",
+                Protocol::Vnc | Protocol::Stream => "5900",
             }
             .into(),
             user: t.profile.user.clone(),
+            program: "xterm".into(),
         });
     }
 
@@ -502,19 +589,35 @@ impl App {
         let mut done = None;
         let modal = egui::Modal::new(egui::Id::unique("open-desktop")).show(ctx, |ui| {
             ui.set_width(400.0);
-            ui.heading("Open remote desktop");
-            ui.weak(
+            let app = ask.protocol == Protocol::Stream;
+            ui.heading(if app {
+                "Run remote app"
+            } else {
+                "Open remote desktop"
+            });
+            ui.weak(if app {
+                "A program on this pane's SSH server, on a private X display there \
+                 (FeroStream): its windows show in a tab here. The agent is copied \
+                 to ~/.local/bin on the host when it is not there."
+            } else {
                 "Through this pane's SSH connection: the desktop server as the SSH \
-                 server reaches it. Nothing listens on this PC.",
-            );
+                 server reaches it. Nothing listens on this PC."
+            });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut ask.protocol, Protocol::Rdp, "RDP");
                 ui.selectable_value(&mut ask.protocol, Protocol::Vnc, "VNC");
+                ui.selectable_value(&mut ask.protocol, Protocol::Stream, "App");
             });
             egui::Grid::new("open-desktop-grid")
                 .num_columns(2)
                 .show(ui, |ui| {
+                    if ask.protocol == Protocol::Stream {
+                        ui.label("Program");
+                        ui.add(egui::TextEdit::singleline(&mut ask.program).desired_width(260.0));
+                        ui.end_row();
+                        return;
+                    }
                     ui.label("Host");
                     ui.add(egui::TextEdit::singleline(&mut ask.host).desired_width(260.0));
                     ui.end_row();
@@ -528,7 +631,11 @@ impl App {
                     }
                 });
             let port = ask.port.trim().parse::<u16>().ok().filter(|p| *p > 0);
-            let ok = port.is_some() && !ask.host.trim().is_empty();
+            let ok = if ask.protocol == Protocol::Stream {
+                split_program(&ask.program).is_some()
+            } else {
+                port.is_some() && !ask.host.trim().is_empty()
+            };
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -546,6 +653,12 @@ impl App {
         match done {
             Some(true) => {
                 if let Some(ask) = self.desktop_ask.take() {
+                    if ask.protocol == Protocol::Stream {
+                        if let Some(argv) = split_program(&ask.program) {
+                            self.open_app(ctx, ask.from, argv);
+                        }
+                        return;
+                    }
                     let port = ask.port.trim().parse().unwrap_or(0);
                     self.open_desktop(
                         ctx,
@@ -581,6 +694,7 @@ impl App {
         let kind = match protocol {
             Protocol::Rdp => "RDP",
             Protocol::Vnc => "VNC",
+            Protocol::Stream => "App",
         };
         let label = format!("{kind} on {host}:{port} via {via}");
         let title = if matches!(host, "localhost" | "127.0.0.1" | "::1") {
@@ -615,6 +729,8 @@ impl App {
             fixed: false,
             clipboard: (true, true),
             pins,
+            program: Vec::new(),
+            agents: Vec::new(),
         };
         let rx = match start_desktop(ctx, &self.runtime, &t.session, start, host, port) {
             Ok(rx) => rx,
@@ -623,6 +739,23 @@ impl App {
                 return;
             }
         };
+        self.push_desktop_tab(i, session, keys, title, label, rx, None);
+    }
+
+    /// Adds a desktop tab next to pane `i`'s, its connection's settings
+    /// kept, and shows it.
+    #[allow(clippy::too_many_arguments)]
+    fn push_desktop_tab(
+        &mut self,
+        i: usize,
+        session: SessionHandle,
+        keys: TextKeys,
+        title: String,
+        label: String,
+        rx: mpsc::Receiver<Result<Desktop, String>>,
+        stderr: Option<Arc<Mutex<Vec<u8>>>>,
+    ) {
+        let t = &self.tabs[i];
         let mut profile = t.profile.clone();
         profile.auto_reconnect = false;
         let (font_size, theme, font) = (t.font_size, t.theme.clone(), t.font.clone());
@@ -658,6 +791,7 @@ impl App {
                 size: None,
                 label,
                 pending: None,
+                stderr,
             })),
             find: None,
             name: Some(title),
@@ -669,6 +803,67 @@ impl App {
             .insert(tab.group, super::Layout::single(tab.id));
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Runs `argv` as a remote app on pane `from`'s SSH server.
+    fn open_app(&mut self, ctx: &egui::Context, from: u64, argv: Vec<String>) {
+        let Some(i) = self.tab_index(from) else {
+            return;
+        };
+        let t = &self.tabs[i];
+        let via = t.profile.destination();
+        let shown = argv.join(" ");
+        let label = format!("App {shown} on {via}");
+        let name = argv
+            .first()
+            .and_then(|p| p.rsplit('/').next())
+            .unwrap_or("app")
+            .to_owned();
+        let title = format!("{name} {}", t.profile.host);
+        let wake = ctx.clone();
+        let (session, keys) = SessionHandle::text(
+            &title,
+            &label,
+            fero_core::term::TerminalSettings::default(),
+            80,
+            24,
+            move || wake.request_repaint(),
+        );
+        say(
+            &session,
+            &format!("\x1b[0;90mStarting the remote app: {label}…\x1b[0m\n"),
+        );
+        let agents = desktop::agent_files();
+        if agents.is_empty() {
+            say(
+                &session,
+                "\x1b[0;90mNo FeroStream agent next to FeroShell: the host's own \
+                 ferostream-agent is used.\x1b[0m\n",
+            );
+        }
+        let command = desktop::agent_command(&agents);
+        let start = Session {
+            protocol: Protocol::Stream,
+            width: 1280,
+            height: 800,
+            layout: 0x409,
+            user: String::new(),
+            password: None,
+            fixed: false,
+            clipboard: (true, true),
+            pins: None,
+            program: argv,
+            agents,
+        };
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let rx = match start_app(ctx, &self.runtime, &t.session, start, command, &stderr) {
+            Ok(rx) => rx,
+            Err(e) => {
+                self.toast(format!("Could not start the remote app: {e}"));
+                return;
+            }
+        };
+        self.push_desktop_tab(i, session, keys, title, label, rx, Some(stderr));
     }
 
     /// Each frame: desktops that finished starting, what they have to
@@ -738,6 +933,16 @@ impl App {
                     Update::Bell => t.activity = true,
                     Update::Ask(p) => say(&t.session, &p),
                     Update::Ended(why) => {
+                        let errors = dt.stderr.as_ref().map(|e| {
+                            String::from_utf8_lossy(
+                                &e.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+                            )
+                            .trim()
+                            .to_owned()
+                        });
+                        if let Some(e) = errors.filter(|e| !e.is_empty()) {
+                            say(&t.session, &format!("\n\x1b[0;90m{e}\x1b[0m"));
+                        }
                         say(&t.session, &format!("\n\x1b[0;31m{why}\x1b[0m\n"));
                         t.session.set_text_status("Ended");
                         dt.texture = None;
@@ -756,5 +961,23 @@ impl App {
         for n in toasts {
             self.toast(n);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_program;
+
+    #[test]
+    fn a_program_line_splits_into_words() {
+        let s = |l: &str| split_program(l);
+        assert_eq!(s("xterm -e top").unwrap(), ["xterm", "-e", "top"]);
+        assert_eq!(
+            s("  gimp  'a b.png' \"\"").unwrap(),
+            ["gimp", "a b.png", ""]
+        );
+        assert_eq!(s("a\"b c\"d").unwrap(), ["ab cd"]);
+        assert_eq!(s("   "), None);
+        assert_eq!(s("xterm 'oops"), None);
     }
 }

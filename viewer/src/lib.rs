@@ -37,6 +37,8 @@ pub use feroshell_viewer_proto::{MAX_PIXELS, MAX_SIDE, framebuffer, keysym, pipe
 pub mod rdp;
 #[cfg(feature = "rdp")]
 mod rdp_guard;
+#[cfg(feature = "stream")]
+pub mod stream;
 pub mod viewer;
 #[cfg(feature = "vnc")]
 pub mod vnc;

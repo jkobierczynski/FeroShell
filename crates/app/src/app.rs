@@ -6076,6 +6076,14 @@ impl App {
                         ssh_tab,
                         Action::AskDesktop(crate::desktop::Protocol::Vnc),
                     );
+                    ui.separator();
+                    act(
+                        ui,
+                        "Run remote app…",
+                        None,
+                        ssh_tab,
+                        Action::AskDesktop(crate::desktop::Protocol::Stream),
+                    );
                 });
                 // A shell tab (not a recording, file transfer only, serial
                 // console or Telnet): attached to tmux or not.

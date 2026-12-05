@@ -23,6 +23,8 @@ feroshell-fido = { path = "crates/fido" }
 feroshell-worker = { path = "crates/worker" }
 feroshell-sandbox = { path = "crates/sandbox" }
 feroshell-viewer-proto = { path = "crates/viewer-proto" }
+# Remote apps (phase 25): our own FeroStream, pinned by commit.
+ferostream-client = { git = "https://github.com/jkobierczynski/FeroStream", rev = "cf38a7d0774b48ce8e52e08acea662141b00e445" }
 feroshell-seatbelt = { path = "crates/seatbelt" }
 feroshell-appcontainer = { path = "crates/appcontainer" }
 feroshell-dragout = { path = "crates/dragout" }

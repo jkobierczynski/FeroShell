@@ -721,6 +721,9 @@ dependencies = [
  "feroshell-ipc",
  "feroshell-sandbox",
  "feroshell-viewer-proto",
+ "ferostream-client",
+ "ferostream-proto",
+ "font8x8",
  "ironrdp-blocking",
  "ironrdp-cliprdr",
  "ironrdp-connector",
@@ -745,6 +748,24 @@ name = "feroshell-viewer-proto"
 version = "0.3.0"
 dependencies = [
  "zeroize",
+]
+
+[[package]]
+name = "ferostream-client"
+version = "0.2.0"
+source = "git+https://github.com/jkobierczynski/FeroStream?rev=cf38a7d0774b48ce8e52e08acea662141b00e445#cf38a7d0774b48ce8e52e08acea662141b00e445"
+dependencies = [
+ "ferostream-proto",
+ "windows",
+]
+
+[[package]]
+name = "ferostream-proto"
+version = "0.2.0"
+source = "git+https://github.com/jkobierczynski/FeroStream?rev=cf38a7d0774b48ce8e52e08acea662141b00e445#cf38a7d0774b48ce8e52e08acea662141b00e445"
+dependencies = [
+ "lz4_flex",
+ "miniz_oxide 0.9.1",
 ]
 
 [[package]]
@@ -785,6 +806,12 @@ dependencies = [
  "libz-sys",
  "miniz_oxide 0.9.1",
 ]
+
+[[package]]
+name = "font8x8"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
 name = "form_urlencoded"
@@ -1469,6 +1496,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "md-5"

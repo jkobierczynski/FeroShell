@@ -35,6 +35,7 @@ pub use feroshell_viewer_proto::pipe::Protocol;
 use feroshell_viewer_proto::pipe::{
     FromViewer, MAX_NET, Secret, ToViewer, encode_wiped, read_frame, write_frame,
 };
+use ferostream_client::transport::AgentFile;
 use zeroize::Zeroizing;
 
 pub mod keys;
@@ -275,6 +276,117 @@ impl Tunnel {
     }
 }
 
+impl Tunnel {
+    /// A command's exec channel (a remote app's agent): its output is
+    /// the stream, its input what is written. The end of its error output
+    /// is kept in `stderr`, to say why it ended.
+    pub fn from_channel(
+        channel: crate::remote::Channel,
+        rt: &tokio::runtime::Handle,
+        stderr: Arc<Mutex<Vec<u8>>>,
+    ) -> Self {
+        use fero_core::ssh::ChannelEvent;
+        /// The end of the error output kept.
+        const KEEP: usize = 4096;
+        let (mut rd, wr) = channel.split();
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stopped = Arc::clone(&stop);
+        rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stopped.notified() => return,
+                    e = rd.next_event() => match e {
+                        None | Some(ChannelEvent::Eof) => return,
+                        Some(ChannelEvent::Data(d)) => {
+                            if in_tx.send(d).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some(ChannelEvent::ExtendedData { data, .. }) => {
+                            let mut kept = stderr.lock().unwrap_or_else(PoisonError::into_inner);
+                            kept.extend_from_slice(&data);
+                            let extra = kept.len().saturating_sub(KEEP);
+                            kept.drain(..extra);
+                        }
+                        Some(_) => {}
+                    },
+                }
+            }
+        });
+        let stopped = Arc::clone(&stop);
+        rt.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stopped.notified() => break,
+                    chunk = out_rx.recv() => match chunk {
+                        Some(c) => {
+                            if wr.write(&c).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                }
+            }
+            let _ = wr.close().await;
+        });
+        Self {
+            reader: Box::new(ChunkReader {
+                rx: in_rx,
+                left: Vec::new(),
+                at: 0,
+            }),
+            writer: Box::new(ChunkWriter(out_tx)),
+            close: Arc::new(move || {
+                stop.notify_waiters();
+                stop.notify_one();
+            }),
+        }
+    }
+}
+
+/// The agent binaries offered to remote apps' hosts: next to this
+/// program, as FeroStream ships them (`ferostream-agent` for x86-64,
+/// `ferostream-agent-<arch>` for others), or in `FEROSTREAM_AGENT_DIR`.
+#[must_use]
+pub fn agent_files() -> Vec<AgentFile> {
+    let dir = std::env::var_os("FEROSTREAM_AGENT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+        });
+    dir.map(|d| ferostream_client::transport::find_agent_files(&d))
+        .unwrap_or_default()
+}
+
+/// The command that starts the agent on the host: as a new session, the
+/// agent copied over first when the host lacks this one.
+#[must_use]
+pub fn agent_command(files: &[AgentFile]) -> String {
+    use ferostream_client::transport::{AttachTo, Place, remote_command};
+    remote_command(files, &AttachTo::New, &Place::default())
+}
+
+/// The agent for `arch`, as the host's command asked for it: read again
+/// and checked against what the command was told.
+fn agent_bytes(files: &[AgentFile], arch: &str) -> Result<Vec<u8>, String> {
+    let f = files.iter().find(|f| f.arch == arch).ok_or_else(|| {
+        format!("The host asked for a FeroStream agent for {arch}, which FeroShell does not have.")
+    })?;
+    let data = std::fs::read(&f.path).map_err(|e| format!("{}: {e}", f.path.display()))?;
+    if data.len() as u64 != f.size || ferostream_client::transport::cksum(&data) != f.crc {
+        return Err(format!(
+            "{} changed while the remote app started; try again.",
+            f.path.display()
+        ));
+    }
+    Ok(data)
+}
+
 // --------------------------------------------------------------- the viewer
 
 /// The viewer process's pipe and what keeps it running (dropping it ends
@@ -513,6 +625,10 @@ pub struct Session {
     pub clipboard: (bool, bool),
     /// Where an RDP desktop's certificate is pinned.
     pub pins: Option<PinStore>,
+    /// A remote app: the program and its arguments (empty: `xterm`).
+    pub program: Vec<String>,
+    /// A remote app: the agents the host may ask to have copied over.
+    pub agents: Vec<AgentFile>,
 }
 
 /// Everything but the password.
@@ -527,7 +643,8 @@ impl std::fmt::Debug for Session {
             .field("fixed", &self.fixed)
             .field("clipboard", &self.clipboard)
             .field("pins", &self.pins)
-            .finish()
+            .field("program", &self.program)
+            .finish_non_exhaustive()
     }
 }
 
@@ -781,6 +898,10 @@ impl Desktop {
         }
         let (to_host, from_host) = session.clipboard;
         let _ = tx.send(ToViewer::ClipboardRules { to_host, from_host });
+        if session.protocol == Protocol::Stream {
+            let _ = tx.send(ToViewer::Program(session.program.clone()));
+        }
+        let agents = session.agents;
 
         // Window and tunnel to viewer.
         let ended = events.clone();
@@ -860,6 +981,16 @@ impl Desktop {
                             }
                         }
                         FromViewer::Failed(why) => break why,
+                        // The host wants the agent: it goes on the same
+                        // stream, before the agent's own output starts.
+                        FromViewer::Upload(arch) => match agent_bytes(&agents, &arch) {
+                            Ok(data) => {
+                                if net_out.write_all(&data).is_err() {
+                                    break "The remote app's connection closed.".to_owned();
+                                }
+                            }
+                            Err(why) => break why,
+                        },
                         other => {
                             if events.send(FromThreads::Viewer(other)).is_err() {
                                 return;
@@ -1025,6 +1156,7 @@ impl Desktop {
                         self.phase = Phase::User(String::new());
                         out.push(Update::Ask(self.user_prompt()));
                     }
+                    Protocol::Stream => {}
                 },
                 Ok(Applied::Other(_)) => {}
                 Err(why) => self.end(why, &mut out),
@@ -1102,7 +1234,7 @@ impl Desktop {
         });
         match self.protocol {
             Protocol::Rdp => true,
-            Protocol::Vnc => keysym::special(vk, extended, scan).is_some(),
+            Protocol::Vnc | Protocol::Stream => keysym::special(vk, extended, scan).is_some(),
         }
     }
 
@@ -1146,7 +1278,7 @@ impl Desktop {
                 None
             }
             _ => {
-                if self.running() && self.protocol == Protocol::Vnc {
+                if self.running() && self.protocol != Protocol::Rdp {
                     self.send(ToViewer::Char(c));
                 }
                 None

@@ -90,6 +90,8 @@ pub fn run(mut input: impl Read + Send + 'static, mut output: impl Write) -> io:
         Protocol::Vnc => vnc_session(input, output, (width, height)),
         #[cfg(feature = "rdp")]
         Protocol::Rdp => crate::rdp::session(input, output, (width, height), layout, user),
+        #[cfg(feature = "stream")]
+        Protocol::Stream => crate::stream::session(input, output, (width, height)),
         #[allow(unreachable_patterns)]
         other => {
             let _: Protocol = other;
@@ -193,7 +195,10 @@ fn vnc_session(
             ToViewer::ClipboardRules { to_host, from_host } => {
                 client.clipboard_rules(to_host, from_host);
             }
-            ToViewer::Start { .. } | ToViewer::User(_) | ToViewer::PinnedFingerprint(_) => {}
+            ToViewer::Start { .. }
+            | ToViewer::User(_)
+            | ToViewer::PinnedFingerprint(_)
+            | ToViewer::Program(_) => {}
         }
         flush(&mut client, &mut output)?;
         if client.failed() {
