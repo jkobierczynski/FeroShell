@@ -63,6 +63,8 @@ mod render;
 mod script_run;
 mod scripts_ui;
 mod seal;
+mod security;
+mod security_ui;
 mod selection;
 mod session;
 mod sessions;

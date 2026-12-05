@@ -30,6 +30,9 @@ pub enum Page {
     ConnectionLog,
     /// Known hosts: the host keys trusted (drawn by the app).
     KnownHosts,
+    /// Security rules: limits for connections by host, tag or folder
+    /// (drawn by the app).
+    SecurityRules,
     /// Scripts: the script library (drawn by the app).
     Scripts,
     /// Logs and recordings in the log folder.
@@ -143,6 +146,7 @@ impl SidePane {
                     Page::Settings => "Settings",
                     Page::ConnectionLog => "Connection log",
                     Page::KnownHosts => "Known hosts",
+                    Page::SecurityRules => "Security rules",
                     Page::Scripts => "Scripts",
                     Page::Logs => "Logs and recordings",
                     Page::Palette => "Command palette",
@@ -161,6 +165,7 @@ impl SidePane {
                 ui.selectable_value(&mut self.page, Page::Scripts, "Scripts");
                 ui.selectable_value(&mut self.page, Page::ConnectionLog, "Connection log");
                 ui.selectable_value(&mut self.page, Page::Logs, "Logs");
+                ui.selectable_value(&mut self.page, Page::SecurityRules, "Security rules");
                 ui.selectable_value(&mut self.page, Page::Themes, "Themes");
             });
             ui.separator();
@@ -171,6 +176,7 @@ impl SidePane {
             | Page::Files
             | Page::Forwards
             | Page::KnownHosts
+            | Page::SecurityRules
             | Page::Scripts
             | Page::ConnectionLog
             | Page::Themes

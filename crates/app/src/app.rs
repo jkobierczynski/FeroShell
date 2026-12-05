@@ -705,6 +705,7 @@ fn prompt_what(p: &Prompt) -> &'static str {
         Prompt::SecurityKeyPin { .. } => "a security key PIN",
         Prompt::SecurityKeyTouch { .. } => "a touch of the security key",
         Prompt::ProxyPassword { .. } => "the proxy's password",
+        Prompt::ConfirmConnect(_) => "a yes to connect (a security rule asks first)",
         Prompt::AgentSign(_) | Prompt::Zmodem(_) => "an answer",
     }
 }
@@ -1012,6 +1013,8 @@ pub struct App {
     connlog: crate::connlog::Store,
     connlog_page: crate::connlog_ui::Page,
     known_hosts_page: crate::known_hosts_ui::Page,
+    /// Tools › Security rules.
+    security_page: crate::security_ui::Page,
     /// Tools › Scripts.
     scripts_page: crate::scripts_ui::Page,
     /// The scripts running in terminals, one per terminal at most.
@@ -1399,6 +1402,7 @@ impl App {
             connlog: crate::connlog::Store::persisted(startup.persist.clone()),
             connlog_page: crate::connlog_ui::Page::default(),
             known_hosts_page: crate::known_hosts_ui::Page::default(),
+            security_page: crate::security_ui::Page::default(),
             scripts_page: crate::scripts_ui::Page::default(),
             script_runs: Vec::new(),
             run_picker: None,
@@ -1547,15 +1551,17 @@ impl App {
     }
 
     /// Start logging `session` (a terminal of session `name`).
-    fn start_log(&mut self, session: &SessionHandle, name: &str) {
-        let msg = match self.open_sink(name, self.log_kind()) {
+    /// Start the log of `session`; whether it could be opened.
+    fn start_log(&mut self, session: &SessionHandle, name: &str) -> bool {
+        let (msg, ok) = match self.open_sink(name, self.log_kind()) {
             Ok((sink, msg)) => {
                 session.set_log(Some(sink));
-                msg
+                (msg, true)
             }
-            Err(msg) => msg,
+            Err(msg) => (msg, false),
         };
         self.toast(msg);
+        ok
     }
 
     /// Start or stop the log or the recording of terminal `id`.
@@ -1565,6 +1571,13 @@ impl App {
         };
         if self.tabs[i].local() {
             self.toast("A recording being played or a diff tab is not logged");
+            return;
+        }
+        if which == LogSlot::Log
+            && self.tabs[i].session.limits().log_session
+            && self.tabs[i].session.log_path().is_some()
+        {
+            self.toast("A security rule keeps this session logged; the log cannot be turned off");
             return;
         }
         if let Some(path) = self.tabs[i].session.set_file(which, None) {
@@ -1873,13 +1886,18 @@ impl App {
             .ssh_config
             .route_list(&profile, &self.profiles.list)
             .and_then(|list| list.jump_chain(&profile).map_err(|e| e.to_string()));
+        let mut profile = profile;
+        let security = self.security_limits(&profile, jumps.as_deref().unwrap_or_default());
+        // What the rules forbid, whatever the connection itself says.
+        profile.forward_agent &= !security.target.no_agent_forwarding;
+        profile.log_session |= security.target.log_session;
         SessionConfig {
             jumps,
             profile,
             known_hosts: self.paths.known_hosts.clone(),
             terminal: TerminalSettings::default()
                 .with_scrollback_lines(s.scrollback_lines)
-                .with_clipboard_write(s.allow_clipboard_write)
+                .with_clipboard_write(s.allow_clipboard_write && !security.target.no_clipboard)
                 .with_title_change(s.allow_title_change)
                 .with_kitty_keyboard(s.kitty_keyboard),
             // Portable: only the vault on the stick can keep them.
@@ -1888,13 +1906,51 @@ impl App {
             extra_forwards: Vec::new(),
             mark_reconnect: false,
             start_dir: None,
-            share: s.share_connections,
+            // A keys-only login is never another pane's (password) one.
+            share: s.share_connections && !security.route.any_keys_only(),
             proxy_approvals: self.proxy_approvals.clone(),
             password_approvals: self.password_approvals.clone(),
             escape: crate::escape::parse_escape_char(&s.escape_char).unwrap_or(Some(b'~')),
             log: SessionLog::default(),
             zmodem: self.zmodem.clone(),
+            security,
         }
+    }
+
+    /// Tools › Security rules, over the saved connections.
+    fn show_security_rules(&mut self, ui: &mut egui::Ui) -> Option<crate::security_ui::Change> {
+        let all: Vec<crate::security::Known> = self
+            .profiles
+            .list
+            .profiles
+            .iter()
+            .chain(self.ssh_config.hosts().iter().map(|h| &h.profile))
+            .map(crate::security::Known::of)
+            .collect();
+        let rules = self.settings.settings.security_rules.clone();
+        self.security_page.show(ui, &rules, &all)
+    }
+
+    /// What the security rules mean for connecting to `profile` through
+    /// `jumps`.
+    fn security_limits(
+        &self,
+        profile: &Profile,
+        jumps: &[Profile],
+    ) -> crate::security::SessionLimits {
+        let rules = &self.settings.settings.security_rules;
+        if rules.is_empty() {
+            return crate::security::SessionLimits::default();
+        }
+        let saved: Vec<Profile> = self
+            .profiles
+            .list
+            .profiles
+            .iter()
+            .chain(self.ssh_config.hosts().iter().map(|h| &h.profile))
+            .cloned()
+            .collect();
+        crate::security::for_route(rules, profile, jumps, &saved)
     }
 
     fn start_session(
@@ -1920,6 +1976,9 @@ impl App {
             .unwrap_or_default();
         // A retry after a failed attempt adds no second marker.
         config.mark_reconnect = reuse.is_some_and(SessionHandle::was_connected);
+        // A rule's question comes before a new connection, not before a
+        // reconnect of one already allowed.
+        config.security.ask_first = config.security.any.confirm_connect && reuse.is_none();
         // One log goes on through reconnects.
         if let Some(r) = reuse {
             config.log = r.log_arc();
@@ -2391,10 +2450,20 @@ impl App {
         start_dir: Option<String>,
     ) -> Tab {
         let session = self.start_session(ctx, profile.clone(), None, start_dir);
+        let forced = session.limits().log_session;
         if !profile.kind.is_desktop()
-            && (profile.log_session || self.settings.settings.log_all_sessions)
+            && (profile.log_session || forced || self.settings.settings.log_all_sessions)
+            && !self.start_log(&session, &profile.name)
+            && forced
         {
-            self.start_log(&session, &profile.name);
+            // A security rule wants a log, and none could be opened:
+            // nothing happens on the connection.
+            session.disconnect();
+            self.toast(format!(
+                "{} was disconnected: a security rule wants its session logged, \
+                 and the log could not be opened",
+                profile.name
+            ));
         }
         let desktop = profile.kind.is_desktop().then(|| {
             Box::new(desktop_tab::saved_desktop(
@@ -5142,6 +5211,7 @@ impl App {
             Command::ShowScripts => Action::ShowPage(Page::Scripts),
             Command::ShowConnectionLog => Action::ShowPage(Page::ConnectionLog),
             Command::ShowThemes => Action::ShowPage(Page::Themes),
+            Command::ShowSecurityRules => Action::ShowPage(Page::SecurityRules),
             Command::ZoomIn => Action::Zoom(1.0),
             Command::ZoomOut => Action::Zoom(-1.0),
             Command::ZoomReset => Action::ZoomReset,
@@ -5778,6 +5848,13 @@ impl App {
                     None,
                     true,
                     Action::OpenScriptsFolder,
+                );
+                act(
+                    ui,
+                    "Security rules",
+                    k(Command::ShowSecurityRules),
+                    true,
+                    Action::ShowPage(Page::SecurityRules),
                 );
                 act(
                     ui,
@@ -10075,7 +10152,16 @@ impl eframe::App for App {
         for (i, (which, e)) in failed {
             let path = self.tabs[i].session.set_file(which, None);
             let path = path.map(|p| p.display().to_string()).unwrap_or_default();
-            self.toast(format!("Logging stopped, cannot write {path}: {e}"));
+            if which == LogSlot::Log && self.tabs[i].session.limits().log_session {
+                // A session a rule keeps logged does not go on unlogged.
+                self.tabs[i].session.disconnect();
+                self.toast(format!(
+                    "Disconnected: a security rule keeps this session logged, and {path} \
+                     cannot be written: {e}"
+                ));
+            } else {
+                self.toast(format!("Logging stopped, cannot write {path}: {e}"));
+            }
         }
         if self.settings.settings.tools_rail {
             let keys = [
@@ -10086,6 +10172,7 @@ impl eframe::App for App {
                 (Page::Scripts, Command::ShowScripts),
                 (Page::KnownHosts, Command::ShowKnownHosts),
                 (Page::ConnectionLog, Command::ShowConnectionLog),
+                (Page::SecurityRules, Command::ShowSecurityRules),
                 (Page::Themes, Command::ShowThemes),
                 (Page::Palette, Command::Palette),
             ]
@@ -10132,6 +10219,7 @@ impl eframe::App for App {
         let mut connlog_pick = None;
         let mut script_pick = None;
         let mut theme_pick = None;
+        let mut rules_change = None;
         if self.side_pane_open {
             let paths = self.paths.clone();
             let log_folder = self.log_dir();
@@ -10177,6 +10265,12 @@ impl eframe::App for App {
                 (
                     "side-known-hosts",
                     crate::known_hosts_ui::width().min(ui.available_width() * 0.8),
+                )
+            } else if self.side_pane.page == Page::SecurityRules {
+                // A wide list too (FeroSSH's columns).
+                (
+                    "side-security-rules",
+                    crate::security_ui::width().min(ui.available_width() * 0.8),
                 )
             } else if wide {
                 let table: f32 = crate::connlog::Column::ALL.iter().map(|c| c.width()).sum();
@@ -10287,6 +10381,9 @@ impl eframe::App for App {
                     if self.side_pane.page == Page::Themes {
                         theme_pick = self.show_theme_manager(ui);
                     }
+                    if self.side_pane.page == Page::SecurityRules {
+                        rules_change = self.show_security_rules(ui);
+                    }
                     if self.side_pane.page == Page::Scripts {
                         let place = self.script_place();
                         script_pick = self.scripts_page.show(ui, &paths.scripts(), place.as_ref());
@@ -10314,6 +10411,11 @@ impl eframe::App for App {
                 });
             if panel_id == "side" {
                 self.settings.settings.side_pane_width = r.response.rect.width().round();
+            }
+            if let Some(c) = rules_change.take() {
+                let crate::security_ui::Change { rules, note } = c;
+                self.settings.settings.security_rules = rules;
+                self.toast(note);
             }
             if let Some(p) = connlog_pick.take() {
                 self.connlog_pick(p);

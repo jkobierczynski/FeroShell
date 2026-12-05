@@ -66,6 +66,9 @@ keybindings if you want them.
   - seccomp and Landlock on Linux
   - `sandbox_init` on macOS
   - an AppContainer on Windows
+- Security rules by host, tag or folder: keys only, no saved
+  passphrases, no agent forwarding, no clipboard writes from the server,
+  ask before connecting, always log the session.
 - Modern cryptography only.
 - No telemetry.
 - An optional master password encrypts the saved connections and settings.

@@ -457,6 +457,18 @@ pub fn prompt(
                     answer = Some(Answer::Cancel);
                 }
             }
+            Prompt::ConfirmConnect(question) => {
+                ui.heading("Connect?");
+                ui.add_space(4.0);
+                ui.label(question);
+                // No Enter shortcut: connecting must be a deliberate click.
+                let (ok, cancel) = buttons(ui, "Connect", true);
+                if ok {
+                    answer = Some(Answer::Allow(true));
+                } else if cancel {
+                    answer = Some(Answer::Allow(false));
+                }
+            }
         }
     });
     if answer.is_none() && modal.should_close() {
