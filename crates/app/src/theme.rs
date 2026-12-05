@@ -257,9 +257,10 @@ impl ThemeRule {
     }
 
     /// Whether this rule is for a session called `name` on `host` with
-    /// tag `tag` (empty: none). A matching `!pattern` rules a host out.
+    /// `tags` (any case; see [`crate::security::tags_of`]). A matching
+    /// `!pattern` rules a host out.
     #[must_use]
-    pub fn matches(&self, name: &str, host: &str, tag: &str) -> bool {
+    pub fn matches(&self, name: &str, host: &str, tags: &[String]) -> bool {
         let names = [name, host];
         let mut by_host = false;
         for p in self
@@ -277,12 +278,15 @@ impl ThemeRule {
                 None => by_host |= names.iter().any(|n| !n.is_empty() && match_pattern(n, p)),
             }
         }
-        let by_tag = !tag.is_empty()
-            && self
-                .tags
-                .iter()
-                .map(|t| t.trim())
-                .any(|t| !t.is_empty() && match_pattern(tag, t));
+        let by_tag = self
+            .tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .any(|p| {
+                tags.iter()
+                    .any(|t| !t.trim().is_empty() && match_pattern(&t.trim().to_lowercase(), &p))
+            });
         by_host || by_tag
     }
 
@@ -319,7 +323,11 @@ pub fn rule_for<'a>(
     host: &str,
     tag: &str,
 ) -> Option<&'a ThemeRule> {
-    rules.iter().find(|r| r.matches(name, host, tag))
+    let tags: Vec<String> = Some(tag.to_owned())
+        .filter(|t| !t.is_empty())
+        .into_iter()
+        .collect();
+    rules.iter().find(|r| r.matches(name, host, &tags))
 }
 
 /// The example written to a new themes folder (`.txt`, so it is not
@@ -1419,11 +1427,18 @@ mod tests {
             tint: Tint::None,
             font: None,
         };
-        assert!(r.matches("db", "db.prod.example.com", ""));
-        assert!(r.matches("DB.PROD.EXAMPLE.COM", "10.0.0.1", ""));
-        assert!(!r.matches("sandbox", "sandbox.prod.example.com", "production"));
-        assert!(r.matches("x", "x.lan", "production"));
-        assert!(!r.matches("x", "x.lan", ""));
+        assert!(r.matches("db", "db.prod.example.com", &[]));
+        assert!(r.matches("DB.PROD.EXAMPLE.COM", "10.0.0.1", &[]));
+        assert!(!r.matches(
+            "sandbox",
+            "sandbox.prod.example.com",
+            &["production".into()]
+        ));
+        assert!(r.matches("x", "x.lan", &["production".into()]));
+        assert!(!r.matches("x", "x.lan", &[]));
+        // Any of its tags, in any case.
+        assert!(r.matches("x", "x.lan", &["lab".into(), "PRODUCTION".into()]));
+        assert!(!r.matches("x", "x.lan", &["lab".into()]));
         let rules = ThemeRule::defaults();
         assert_eq!(
             rule_for(&rules, "a", "a", "staging").unwrap().theme,

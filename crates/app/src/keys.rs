@@ -82,6 +82,7 @@ pub enum Command {
     ShowScripts,
     ShowConnectionLog,
     ShowThemes,
+    ShowThemeRules,
     ShowSettings,
     ZoomIn,
     ZoomOut,
@@ -165,6 +166,7 @@ impl Command {
         Command::ShowLogs,
         Command::ShowSecurityRules,
         Command::ShowThemes,
+        Command::ShowThemeRules,
         Command::Palette,
         Command::ToggleSidePane,
         // Window
@@ -266,6 +268,7 @@ impl Command {
             Command::ShowLogs => ("show-logs", "Logs and recordings", "Tools"),
             Command::ShowSecurityRules => ("show-security-rules", "Security rules", "Tools"),
             Command::ShowThemes => ("show-theme-manager", "Theme manager", "Tools"),
+            Command::ShowThemeRules => ("show-theme-rules", "Theme rules", "Tools"),
             Command::Palette => ("command-palette", "Command palette", "Tools"),
             Command::ToggleSidePane => ("side-pane", "Show or hide the tools", "Tools"),
             Command::DuplicateTab => ("duplicate-tab", "New tab", "Window"),

@@ -41,6 +41,9 @@ pub enum Page {
     Palette,
     /// The theme manager: themes and fonts (drawn by the app).
     Themes,
+    /// Theme rules: a look for connections by tag or host (drawn by the
+    /// app).
+    ThemeRules,
 }
 
 /// Something the user asked for in the side pane.
@@ -151,6 +154,7 @@ impl SidePane {
                     Page::Logs => "Logs and recordings",
                     Page::Palette => "Command palette",
                     Page::Themes => "Theme manager",
+                    Page::ThemeRules => "Theme rules",
                 },
                 count,
             );
@@ -167,6 +171,7 @@ impl SidePane {
                 ui.selectable_value(&mut self.page, Page::Logs, "Logs");
                 ui.selectable_value(&mut self.page, Page::SecurityRules, "Security rules");
                 ui.selectable_value(&mut self.page, Page::Themes, "Themes");
+                ui.selectable_value(&mut self.page, Page::ThemeRules, "Theme rules");
             });
             ui.separator();
         }
@@ -180,6 +185,7 @@ impl SidePane {
             | Page::Scripts
             | Page::ConnectionLog
             | Page::Themes
+            | Page::ThemeRules
             | Page::Palette => None,
             Page::Logs => self.logs_page(ui, files.log_folder),
             Page::Settings => {
@@ -389,6 +395,12 @@ impl SidePane {
             }
             sub.push_str("via ProxyCommand");
         }
+        if !p.tags.is_empty() {
+            if !sub.is_empty() {
+                sub.push_str(" · ");
+            }
+            sub.push_str(&crate::tags::shown(&p.tags));
+        }
         if h.blocked.is_some() && p.proxy_command.is_empty() {
             ui.colored_label(
                 crate::ui_colours::on(ui, egui::Color32::from_rgb(0xe0, 0x60, 0x50)),
@@ -406,16 +418,10 @@ impl SidePane {
         ssh_hosts: &[SshConfigHost],
     ) -> Option<PaneAction> {
         let mut action = None;
-        crate::toolpane::search(ui, &mut self.filter, "Search connections");
+        crate::toolpane::search(ui, &mut self.filter, "Search connections (#tag for a tag)");
         ui.add_space(4.0);
         let filter = self.filter.trim().to_lowercase();
-        let matches = |p: &Profile| {
-            filter.is_empty()
-                || p.name.to_lowercase().contains(&filter)
-                || p.host.to_lowercase().contains(&filter)
-                || p.user.to_lowercase().contains(&filter)
-                || p.group.to_lowercase().contains(&filter)
-        };
+        let matches = |p: &Profile| connection_matches(p, &filter);
         let mut open_group = None;
         crate::toolpane::list(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -504,6 +510,12 @@ impl SidePane {
                                     "{n} forward{}",
                                     if n == 1 { "" } else { "s" }
                                 ));
+                            }
+                            if !p.tags.is_empty() {
+                                if !sub.is_empty() {
+                                    sub.push_str(" · ");
+                                }
+                                sub.push_str(&crate::tags::shown(&p.tags));
                             }
                             if !sub.is_empty() {
                                 ui.weak(RichText::new(sub).small());
@@ -1033,5 +1045,36 @@ fn size_text(bytes: u64) -> String {
         format!("{:.1} KB", b / 1024.0)
     } else {
         format!("{:.1} MB", b / 1024.0 / 1024.0)
+    }
+}
+
+/// Whether connection `p` passes the search `filter` (lower case): every
+/// word in its name, host, user, group or tags; `#tag` needs that tag.
+fn connection_matches(p: &Profile, filter: &str) -> bool {
+    filter.split_whitespace().all(|w| {
+        if w.starts_with('#') {
+            return crate::tags::search_hit(&p.tags, w);
+        }
+        [&p.name, &p.host, &p.user, &p.group]
+            .iter()
+            .any(|f| f.to_lowercase().contains(w))
+            || crate::tags::search_hit(&p.tags, w)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_search_finds_connections_by_tag() {
+        let mut p = Profile::new("web", "web.example", "me");
+        p.tags = vec!["Production".into(), "eu".into()];
+        assert!(connection_matches(&p, ""));
+        assert!(connection_matches(&p, "#production"));
+        assert!(connection_matches(&p, "web #eu"));
+        assert!(connection_matches(&p, "prod"));
+        assert!(!connection_matches(&p, "#prod"));
+        assert!(!connection_matches(&p, "web #lab"));
     }
 }

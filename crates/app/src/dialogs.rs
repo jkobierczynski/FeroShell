@@ -680,6 +680,13 @@ pub struct Editor {
     speed: String,
     /// The serial ports found, listed when the port menu first opens.
     ports: Option<Vec<String>>,
+    /// The tags as typed.
+    tags: String,
+    /// The tags the other connections use, offered while typing.
+    pub known_tags: Vec<String>,
+    /// Whether the suggestions are up: while the tags are typed, and
+    /// through the click on one (which takes the focus first).
+    tags_offered: bool,
 }
 
 /// What the editor wants done.
@@ -706,7 +713,9 @@ impl Editor {
             AuthPreference::KeyFile { path } => path.clone(),
             _ => String::new(),
         };
+        let tags = crate::tags::text(&profile.tags);
         Self {
+            tags,
             proxy: profile
                 .proxy
                 .as_ref()
@@ -724,6 +733,8 @@ impl Editor {
             jump_destination: String::new(),
             add_forward: AddForward::default(),
             ports: None,
+            known_tags: Vec::new(),
+            tags_offered: false,
         }
     }
 
@@ -742,6 +753,7 @@ impl Editor {
                 })?;
             p.host = p.host.trim().to_owned();
             p.group = p.group.trim().to_owned();
+            p.tags = crate::tags::parse(&self.tags)?;
             if p.name.trim().is_empty() {
                 p.name = p.host.clone();
             }
@@ -762,6 +774,7 @@ impl Editor {
         p.host = p.host.trim().to_owned();
         p.user = p.user.trim().to_owned();
         p.group = p.group.trim().to_owned();
+        p.tags = crate::tags::parse(&self.tags)?;
         p.tmux_session = p.tmux_session.trim().to_owned();
         p.mosh_server = p.mosh_server.trim().to_owned();
         p.proxy = match self.proxy.trim() {
@@ -939,6 +952,34 @@ impl Editor {
                         ui.end_row();
                         ui.label("Group");
                         ui.add(wide(&mut self.profile.group, "optional folder"));
+                        ui.end_row();
+                        ui.label("Tags").on_hover_text(
+                            "Words for finding this connection (#web in the search) and for \
+                             the theme and security rules, which also see the group as a tag",
+                        );
+                        ui.vertical(|ui| {
+                            let r = ui.add(wide(&mut self.tags, "production web eu"));
+                            let clicking = ui.input(|i| {
+                                i.pointer.any_down() || i.pointer.any_released()
+                            });
+                            self.tags_offered = r.has_focus() || (self.tags_offered && clicking);
+                            let offer =
+                                crate::tags::suggest(&self.tags, &self.known_tags, 6);
+                            if self.tags_offered && !offer.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for t in offer {
+                                        // Clicking a suggestion completes the word.
+                                        if ui.small_button(format!("#{t}")).clicked() {
+                                            self.tags = crate::tags::complete(&self.tags, t);
+                                            r.request_focus();
+                                        }
+                                    }
+                                });
+                            }
+                            if let Err(e) = crate::tags::parse(&self.tags) {
+                                ui.colored_label(crate::ui_colours::on(ui, WARN), e);
+                            }
+                        });
                         ui.end_row();
                         // The explanation is on the label: a tooltip on the
                         // combo box closes its list as soon as it shows.
