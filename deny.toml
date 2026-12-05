@@ -61,4 +61,8 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # fero-core is our own library, pinned by commit in Cargo.toml.
-allow-git = ["https://github.com/jkobierczynski/fero-core"]
+allow-git = [
+    "https://github.com/jkobierczynski/fero-core",
+    # FeroStream (remote apps), our own too, pinned by commit.
+    "https://github.com/jkobierczynski/FeroStream",
+]

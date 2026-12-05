@@ -71,6 +71,8 @@ feroshell-worker.workspace = true
 # The desktop viewer's pipe protocol and screen (phase 24): the viewer
 # process itself is the separate `viewer` workspace.
 feroshell-viewer-proto.workspace = true
+# Remote apps: the command that starts (and installs) the agent on the host.
+ferostream-client.workspace = true
 # Already in the tree through fero-core (same features): signs logins for
 # the worker with a key it never sees.
 russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }

@@ -1533,6 +1533,7 @@ dependencies = [
  "feroshell-viewer-proto",
  "feroshell-worker",
  "feroshell-zmodem",
+ "ferostream-client",
  "fontique",
  "getrandom 0.4.3",
  "jiff",
@@ -1698,6 +1699,24 @@ dependencies = [
 [[package]]
 name = "feroshell-zmodem"
 version = "0.3.0"
+
+[[package]]
+name = "ferostream-client"
+version = "0.2.0"
+source = "git+https://github.com/jkobierczynski/FeroStream?rev=cf38a7d0774b48ce8e52e08acea662141b00e445#cf38a7d0774b48ce8e52e08acea662141b00e445"
+dependencies = [
+ "ferostream-proto",
+ "windows",
+]
+
+[[package]]
+name = "ferostream-proto"
+version = "0.2.0"
+source = "git+https://github.com/jkobierczynski/FeroStream?rev=cf38a7d0774b48ce8e52e08acea662141b00e445#cf38a7d0774b48ce8e52e08acea662141b00e445"
+dependencies = [
+ "lz4_flex",
+ "miniz_oxide 0.9.1",
+]
 
 [[package]]
 name = "ff"
@@ -2527,6 +2546,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "md5"

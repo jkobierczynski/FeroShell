@@ -39,7 +39,9 @@ name = "feroshell-viewer"
 path = "src/main.rs"
 
 [features]
-default = ["vnc", "rdp"]
+default = ["vnc", "rdp", "stream"]
+# Remote apps: FeroStream's client side (phase 25).
+stream = ["dep:ferostream-client", "dep:ferostream-proto", "dep:font8x8"]
 # The VNC (RFB) client.
 vnc = ["dep:des", "dep:miniz_oxide"]
 # The RDP client, on IronRDP, with TLS from rustls on ring.
@@ -91,6 +93,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # The certificate's SHA-256, pinned on first use (already in the exe).
 sha2 = { version = "0.11", optional = true }
 x509-cert = { version = "0.3", default-features = false, features = ["std"], optional = true }
+# Remote apps: FeroStream's protocol and the client parts that read it
+# (our own, pinned by commit), and a bitmap font for window titles.
+ferostream-proto = { git = "https://github.com/jkobierczynski/FeroStream", rev = "cf38a7d0774b48ce8e52e08acea662141b00e445", optional = true }
+ferostream-client = { git = "https://github.com/jkobierczynski/FeroStream", rev = "cf38a7d0774b48ce8e52e08acea662141b00e445", optional = true }
+font8x8 = { version = "0.3", default-features = false, optional = true }
 
 [lints]
 workspace = true

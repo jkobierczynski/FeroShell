@@ -57,7 +57,16 @@ pub const MAX_CLIP: usize = 1024 * 1024;
 pub enum Protocol {
     Vnc,
     Rdp,
+    /// A remote app: FeroStream's agent runs a program on a private X
+    /// display (Xvfb) on the SSH host and sends its windows, which the
+    /// viewer lays out on a desktop of the pane's size (phase 25).
+    Stream,
 }
+
+/// Most program arguments of a remote app (as FeroStream allows).
+pub const MAX_ARGS: usize = 256;
+/// Longest machine kind the viewer passes on (`uname -m`).
+const MAX_ARCH: usize = 32;
 
 /// Window to viewer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +124,9 @@ pub enum ToViewer {
     /// time: a server with another one is not logged in to. Sent before
     /// [`ToViewer::Password`]; none means this is the first time.
     PinnedFingerprint([u8; 32]),
+    /// A remote app's program and its arguments, right after
+    /// [`ToViewer::Start`]; never through a shell.
+    Program(Vec<String>),
 }
 
 /// Viewer to window.
@@ -153,6 +165,10 @@ pub enum FromViewer {
     /// handshake is done and before the login starts: the window keeps it
     /// as the pin for the next time.
     Fingerprint([u8; 32]),
+    /// A remote app's host asks for FeroStream's agent for this machine
+    /// kind (`uname -m`): the window sends that file, untouched, if it has
+    /// one, and nothing else.
+    Upload(String),
 }
 
 /// Writes one frame. The body is not copied, so a password in it leaves
@@ -344,6 +360,7 @@ impl ToViewer {
                 v.push(match protocol {
                     Protocol::Vnc => 0,
                     Protocol::Rdp => 1,
+                    Protocol::Stream => 2,
                 });
                 v.extend(width.to_le_bytes());
                 v.extend(height.to_le_bytes());
@@ -375,6 +392,17 @@ impl ToViewer {
                 v.push(13);
                 v.extend(sha);
             }
+            ToViewer::Program(argv) => {
+                v.push(14);
+                v.extend(
+                    u16::try_from(argv.len().min(MAX_ARGS))
+                        .unwrap_or(0)
+                        .to_le_bytes(),
+                );
+                for a in argv.iter().take(MAX_ARGS) {
+                    put_string(&mut v, a);
+                }
+            }
         }
         v
     }
@@ -400,6 +428,7 @@ impl ToViewer {
                 let protocol = match f.u8()? {
                     0 => Protocol::Vnc,
                     1 => Protocol::Rdp,
+                    2 => Protocol::Stream,
                     _ => return None,
                 };
                 let (width, height) = (f.u16()?, f.u16()?);
@@ -430,6 +459,17 @@ impl ToViewer {
                 from_host: f.flag()?,
             },
             13 => ToViewer::PinnedFingerprint(f.take(32)?.try_into().ok()?),
+            14 => {
+                let n = usize::from(f.u16()?);
+                if n > MAX_ARGS {
+                    return None;
+                }
+                let mut argv = Vec::with_capacity(n);
+                for _ in 0..n {
+                    argv.push(f.string(MAX_USER)?);
+                }
+                ToViewer::Program(argv)
+            }
             _ => return None,
         };
         f.end()?;
@@ -502,6 +542,10 @@ impl FromViewer {
                 v.push(11);
                 v.extend(sha);
             }
+            FromViewer::Upload(arch) => {
+                v.push(12);
+                put_string(&mut v, arch);
+            }
         }
         v
     }
@@ -554,6 +598,17 @@ impl FromViewer {
             9 => FromViewer::Clipboard(f.clip()?),
             10 => FromViewer::NoPassword,
             11 => FromViewer::Fingerprint(f.take(32)?.try_into().ok()?),
+            12 => {
+                let arch = f.string(MAX_ARCH)?;
+                let ok = !arch.is_empty()
+                    && arch
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if !ok {
+                    return None;
+                }
+                FromViewer::Upload(arch)
+            }
             _ => return None,
         };
         f.end()?;
@@ -593,6 +648,8 @@ mod tests {
             ToViewer::Char('é'),
             ToViewer::User("jurgen".into()),
             ToViewer::Release,
+            ToViewer::Program(vec!["xterm".into(), "-e".into(), "top".into()]),
+            ToViewer::Program(Vec::new()),
             ToViewer::Resize {
                 width: 1920,
                 height: 1080,
@@ -645,6 +702,7 @@ mod tests {
             FromViewer::NeedPassword,
             FromViewer::NoPassword,
             FromViewer::Failed("no".into()),
+            FromViewer::Upload("x86_64".into()),
             FromViewer::Clipboard("line\nnext".into()),
             FromViewer::Fingerprint([9; 32]),
         ] {
@@ -655,6 +713,14 @@ mod tests {
     #[test]
     fn bad_frames_are_refused() {
         assert_eq!(FromViewer::decode(&[]), None);
+        // An agent request for no machine kind, or a path.
+        assert_eq!(FromViewer::decode(&[12, 0, 0]), None);
+        assert_eq!(
+            FromViewer::decode(&[12, 4, 0, b'.', b'.', b'/', b'x']),
+            None
+        );
+        // More program arguments than allowed.
+        assert_eq!(ToViewer::decode(&[14, 0xff, 0xff]), None);
         assert_eq!(FromViewer::decode(&[99]), None);
         // A certificate hash a byte short, or a byte long.
         assert_eq!(
