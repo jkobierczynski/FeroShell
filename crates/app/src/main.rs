@@ -40,6 +40,7 @@ mod fonts;
 mod forwards;
 mod highlight;
 mod history_store;
+mod hostkey_replace;
 mod input;
 mod keyfile;
 mod keygen;

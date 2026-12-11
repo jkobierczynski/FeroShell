@@ -238,6 +238,7 @@ mod tests {
             log: SessionLog::default(),
             zmodem: Arc::new(AtomicBool::new(false)),
             security: crate::security::SessionLimits::default(),
+            trust_host_key: None,
         }
     }
 

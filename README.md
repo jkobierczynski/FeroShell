@@ -35,7 +35,8 @@ packages for Linux (x86_64), macOS (universal) and Windows (x86_64).
 - SSH login with a key, the agent, a password or keyboard-interactive.
 - FIDO2 security keys, through FeroShell's own pure-Rust CTAP2 client.
 - Strict host key checks, including `@cert-authority`, `@revoked` and host
-  certificates.
+  certificates. Session › Replace host key… for a key you know changed (asks
+  twice).
 - Hosts from `~/.ssh/config`.
 - Jump hosts (ProxyJump), each hop checked and logged in on its own.
 - SOCKS 5 and HTTP proxies, and automatic reconnect.

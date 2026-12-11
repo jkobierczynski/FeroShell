@@ -490,6 +490,8 @@ pub enum FailedChoice {
     Reconnect,
     /// Close the tab.
     Close,
+    /// Session › Replace host key… (a changed host key only).
+    ReplaceKey,
 }
 
 /// The panel shown in place of a terminal that ended badly. Changed and
@@ -529,7 +531,8 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                     ui.add_space(8.0);
                     ui.label(
                         "Only if you have confirmed the new key with the server's administrator: \
-                         remove the old entry, then reconnect to review and accept the new key.",
+                         Replace host key… (also in the Session menu) forgets the old key and \
+                         logs in with this one, or remove the old entry yourself:",
                     );
                     ui.add(
                         egui::Label::new(
@@ -569,6 +572,11 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                 }
                 if ui.button("Close tab").clicked() {
                     choice = Some(FailedChoice::Close);
+                }
+                if matches!(failure, Failure::HostKeyChanged { .. })
+                    && ui.button("Replace host key…").clicked()
+                {
+                    choice = Some(FailedChoice::ReplaceKey);
                 }
             });
         });

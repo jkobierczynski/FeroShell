@@ -103,6 +103,30 @@ pub struct SessionConfig {
     /// What the security rules forbid on this connection and the jump
     /// hosts on its way ([`crate::security`]).
     pub security: crate::security::SessionLimits,
+    /// Session › Replace host key…: the key the user agreed to for this
+    /// host and port (its fingerprint), trusted without asking again.
+    pub trust_host_key: Option<TrustedKey>,
+}
+
+/// A new host key the user already agreed to (Replace host key…).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedKey {
+    /// The host as connected to.
+    pub host: String,
+    /// Its port.
+    pub port: u16,
+    /// `SHA256:…`, as shown when the user agreed.
+    pub fingerprint: String,
+}
+
+impl TrustedKey {
+    /// Whether `key` is the one agreed to.
+    #[must_use]
+    pub fn covers(&self, key: &UnknownHostKey) -> bool {
+        key.port == self.port
+            && key.host.eq_ignore_ascii_case(&self.host)
+            && key.fingerprint == self.fingerprint
+    }
 }
 
 /// A terminal's log and recording, when they are being written.
@@ -2117,7 +2141,7 @@ impl crate::agent_fwd::Asker for Shared {
 }
 
 /// Asks the UI about unknown host keys.
-struct UiHostKeys(Arc<Shared>);
+struct UiHostKeys(Arc<Shared>, Option<TrustedKey>);
 
 impl crate::remote::HostKeyAsker for UiHostKeys {
     fn confirm_unknown<'a>(
@@ -2126,6 +2150,10 @@ impl crate::remote::HostKeyAsker for UiHostKeys {
         dns: &'a DnsVerdict,
     ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
+            // Agreed to twice with Replace host key…: the very same key.
+            if self.1.as_ref().is_some_and(|t| t.covers(key)) {
+                return true;
+            }
             matches!(
                 self.0.ask(Prompt::HostKey(key.clone(), dns.clone())).await,
                 Answer::HostKey(true)
@@ -3408,7 +3436,7 @@ async fn connect_one(
     shared: &Arc<Shared>,
 ) -> Result<Session, Failure> {
     let options = profile.connect_options();
-    let policy = Arc::new(UiHostKeys(shared.clone()));
+    let policy = Arc::new(UiHostKeys(shared.clone(), cfg.trust_host_key.clone()));
     // Each connection (each hop) runs in its own worker process; a hop
     // after the first gets its transport through the one before.
     let mut command_errors = None;
@@ -4223,7 +4251,7 @@ mod tests {
                     &Profile::new("web", "pw.test", "alice").connect_options(),
                     Transport::Ready(Arc::new(Mutex::new(Some((stream, Vec::new()))))),
                     &known_hosts,
-                    Arc::new(UiHostKeys(shared)),
+                    Arc::new(UiHostKeys(shared, None)),
                     crate::remote::HostKeyChecks {
                         update_host_keys: false,
                         verify_dns: VerifyDns::No,
