@@ -569,6 +569,36 @@ Control mode is in since phase 5 (windows as tabs, panes as splits, reattach). S
 - **26a done (branch `hermes/phase26a-security-rules`): security rules, as FeroSSH's.** `[[security_rules]]` in `settings.toml`: connections matched by host pattern (`!` rules one out; a typed address gets the rules of a saved connection to the same machine), tag or folder (a saved connection's group, or a `~/.ssh/config` host's `# folder:`; a folder covers the folders inside it) get limits whatever their own settings say: keys only (no password from a dialog, a password command or a keyboard-interactive password field; one-time codes still asked), no saved passphrases (the keychain is neither read nor offered), no agent forwarding, no clipboard writes from the server (OSC 52, and the remote desktop's host-to-local clipboard), ask before connecting (user, host, port and the way there; not on a reconnect), and always log the session (a log that cannot be opened or written disconnects; the log cannot be turned off). Rules only tighten; values that would loosen set nothing, and keys not understood are kept, written back, marked ⚠ and named in the pane, but not applied. Each jump host gets its own rules (keys only per login; any keys-only login turns connection sharing off). The pane starts with a grey line naming the limits. Tools › Security rules (the rail's padlock, the palette): the rules with what they match, their limits and the saved connections they cover; search (`-word`, `nothing`), sort by column, New rule…, Edit… (Enter, double click), Delete… (Del, asks, naming who loses the limits); dropping a limit in an edit says so. Tested live on the test sshd: the question, the pane line, a key login, and a password login refused under keys only.
 - **26b done (branch `hermes/phase26b-tags-theme-rules`, on 26a): tags and Tools › Theme rules, as FeroSSH's.** A connection has tags (`tags = [...]` in `profiles.toml`, fero-core `hermes/profile-tags`; a `~/.ssh/config` host gets its `Tag`): typed in the connection editor as words (spaces or commas, a leading `#` dropped, each once whatever its case, at most 32 tags of 64 characters), with the tags of the other connections offered as you type (a click completes the word). The Connections list shows them (`#web #eu`) and its search finds them (`#web` needs the tag, `*` as in the rules; a plain word also matches part of a tag). Theme and security rules see a connection's tags as well as its group. Tools › Theme rules (rail, palette, Tools menu): the rules in the order they are tried, what each matches, its look (theme, tint, font) and the saved connections it covers; a rule that covers nothing is greyed and one whose every connection an earlier rule already decides is marked red, both counted under the list. Search (`-word`, `nothing`, `hidden`), sort by column, New rule…, Edit… (Enter, double click; the Theme manager's rule form, saving in place), Move up/Move down (Alt+Up/Down), Delete… (asks, naming who loses the look).
 
+**Phases 27 to 31: what is still missing from FeroSSH (compared 2026-12-11)**
+
+Compared with FeroSSH's README and checked in FeroShell's code. Windows-only features stay in 11.4.
+
+- **Phase 27: smallest gaps first (asked 2026-12-11).**
+  - 27a, Replace host key: Session › Replace host key… for a host whose key changed. Asks twice, names the old and new fingerprints, removes only that host's lines (hashed ones too) and trusts the new key on the next login. The changed-key warning itself still cannot be bypassed. S
+  - 27b, SSH tunnels only: a connection type that logs in, starts its forwards and opens no shell, like `ssh -N`. Also `SessionType none` in `~/.ssh/config` and `-N` on the command line. The tab shows the forwards and their state; reconnects as a shell tab does. Needs fero-core `Kind::Tunnels`. S
+  - 27c, Local shell: a terminal on this PC (`feroshell --local [command]`, File › New local shell, the connection type *Local shell*). The pty lives in the window (`openpty` and the login shell on Linux and macOS, ConPTY on Windows), with no worker since nothing comes from the network. Logs, themes, splits, broadcast, scripts and workspaces work as for SSH tabs, and splits start in the shell's folder (OSC 7). M
+- **Phase 28: forwarding and workspaces.**
+  - 28a, Server-side SOCKS (`-R 1080` on its own, OpenSSH 7.6 style), parsed in the worker as the local SOCKS forward is. S
+  - 28b, Workspace extras: panes that log in by themselves (a password asked once is kept in the vault), and a script or command per pane after login (asked before the first run), as FeroSSH's workspaces. M
+  - 28c, Import scripts from Windows Terminal, SecureCRT button bars, MobaXterm macros and text files (file formats only, no Windows registry needed). S
+- **Phase 29: remote desktops and apps, the rest.**
+  - 29a, Virtual desktop (Xvfb): Xvfb and x11vnc started over SSH with their own cookie and a one-time password on stdin, shown through the tunnel in the VNC viewer. Also as a saved connection type (*Virtual desktop (Xvfb)*). Desktop size per connection: follows the pane, or fixed. M
+  - 29b, Remote apps: reattach after a dropped connection, saved remote-app connections, and `ferostream-agent` in the release packages. M
+- **Phase 30: terminal and notifications.**
+  - Mosh local echo prediction: typing shows at once on slow links, underlined until the server confirms it; never for hidden text.
+  - Answer OSC 10/11 colour queries (fero-core terminal).
+  - URLs wrapped across lines, and the folder of an `sftp://` link.
+  - Highlighting across wrapped rows, and per-host rule sets.
+  - Theme rule tint of any colour and strength (`Tint ffb000 40`).
+  - Clicking a notification brings its tab forward; an agent's yes/no question answered from the notification (typed only if the same question still shows).
+  - A notification when a long command finishes (OSC 133).
+  - Splits in tmux start in the pane's folder; Files opens at the start folder when the shell reports none.
+  - To check first, then build if missing: Side pane on the right, a confirmation for a multi-line paste while broadcast is on, Recycle Bin for Local deletes in File transfer, Ctrl+D favourites.
+  - M overall.
+- **Phase 31: sign-in.**
+  - 31a, Kerberos (GSSAPI, `gssapi-with-mic`) on all platforms, through the system's GSSAPI (MIT/Heimdal on Linux and macOS, SSPI on Windows), in the window: the worker only passes the tokens on. With `GSSAPIDelegateCredentials`. The server must prove its key first. L
+  - 31b, Security keys: resident keys, and a test with real hardware on each platform. M
+
 ### 11.4 Not planned (and why)
 - **WinRM, Kerberos via Windows SSPI, Windows Hello keys, Credential Manager-specific features, imports from PuTTY/WinSCP/MobaXterm/mRemoteNG/SecureCRT, standby hotkey:** Windows-specific. Kerberos (GSSAPI) on all platforms can come later if asked.
 - **Virtual desktops:** non-goal in §3. (The RDP and VNC viewers are now phase 24.)
