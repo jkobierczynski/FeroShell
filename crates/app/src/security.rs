@@ -588,8 +588,8 @@ pub fn start_line(policy: &Policy, from: &[String], odd: &[String]) -> Option<St
 }
 
 /// A connection as the rules see it, owning what a [`Subject`] borrows.
-/// FeroShell's connections have one tag, their group, which is also
-/// their folder (as the theme rules read it).
+/// A connection's tags are its own (a `~/.ssh/config` host's `Tag`) and,
+/// as before tags existed, its group; the group is also its folder.
 #[derive(Clone, Debug, Default)]
 pub struct Known {
     pub name: String,
@@ -606,11 +606,7 @@ impl Known {
         Known {
             name: profile.name.clone(),
             host: profile.host.clone(),
-            tags: if group.is_empty() {
-                Vec::new()
-            } else {
-                vec![group.to_owned()]
-            },
+            tags: tags_of(profile),
             folder: (!group.is_empty()).then(|| group.to_owned()),
         }
     }
@@ -626,6 +622,24 @@ impl Known {
             folder: self.folder.as_deref(),
         }
     }
+}
+
+/// The tags the rules see on `profile`: its own, then its group, each
+/// once whatever its case.
+#[must_use]
+pub fn tags_of(profile: &Profile) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in profile
+        .tags
+        .iter()
+        .map(|t| t.trim())
+        .chain(std::iter::once(profile.group.trim()))
+    {
+        if !t.is_empty() && !out.iter().any(|o| o.to_lowercase() == t.to_lowercase()) {
+            out.push(t.to_owned());
+        }
+    }
+    out
 }
 
 /// What the rules mean for one connection and the jump hosts on its way.

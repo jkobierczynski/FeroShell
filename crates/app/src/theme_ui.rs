@@ -621,9 +621,25 @@ pub fn preview(ui: &mut egui::Ui, theme: Option<Theme>, family: egui::FontFamily
     }
 }
 
-/// Use in a rule…: what the form holds.
+/// What the rule form is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Purpose {
+    /// Theme manager › Use in a rule…: a rule added after the others.
+    #[default]
+    UseIn,
+    /// Tools › Theme rules › New rule….
+    New,
+    /// Tools › Theme rules › Edit… of the rule at this place.
+    Edit(usize),
+}
+
+/// Use in a rule…, New rule… and Edit…: what the form holds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RuleDraft {
+    pub purpose: Purpose,
+    /// Whether the form has been drawn: the Enter that opened it does not
+    /// also save it.
+    pub drawn: bool,
     /// The theme it gives (empty: keeps the theme).
     pub theme: String,
     /// The font it gives.
@@ -642,6 +658,29 @@ impl RuleDraft {
         Self {
             theme: row.theme().unwrap_or_default().to_owned(),
             font: row.font().map(str::to_owned),
+            ..Self::default()
+        }
+    }
+
+    /// A form for rule `index`, `rule`.
+    #[must_use]
+    pub fn edit(index: usize, rule: &ThemeRule) -> Self {
+        Self {
+            purpose: Purpose::Edit(index),
+            drawn: false,
+            theme: rule.theme.clone(),
+            font: rule.font.clone(),
+            tags: rule.tags.join(" "),
+            hosts: rule.hosts.join(" "),
+            tint: rule.tint,
+        }
+    }
+
+    /// A form for a new rule.
+    #[must_use]
+    pub fn new_rule() -> Self {
+        Self {
+            purpose: Purpose::New,
             ..Self::default()
         }
     }
@@ -672,8 +711,8 @@ impl RuleDraft {
 }
 
 /// A saved session or ssh_config host, as rules see it: name, host name
-/// and tag (its group or folder).
-pub type Target = (String, String, String);
+/// and tags (its own and its group; see [`crate::security::tags_of`]).
+pub type Target = (String, String, Vec<String>);
 
 /// The sessions `rule` gives its look to, by name, sorted.
 #[must_use]
@@ -714,10 +753,14 @@ pub fn rule_dialog(
     let mut done = None;
     let modal = egui::Modal::new(egui::Id::unique("theme-rule")).show(ctx, |ui| {
         ui.set_width(440.0);
-        ui.heading("Use in a rule");
+        ui.heading(match d.purpose {
+            Purpose::UseIn => "Use in a rule".to_owned(),
+            Purpose::New => "New theme rule".to_owned(),
+            Purpose::Edit(i) => format!("Theme rule {}", i + 1),
+        });
         ui.weak(
-            "Connections with one of these tags (a saved session's group or an \
-             ssh_config host's folder) or a host name matching a pattern \
+            "Connections with one of these tags (their own tags and their group; any \
+             case, * as a wildcard) or a host name matching a pattern \
              (*.prod.example.com, !sandbox) open with this look.",
         );
         ui.add_space(6.0);
@@ -789,12 +832,24 @@ pub fn rule_dialog(
                 ui.weak(e);
             }
         }
-        ui.weak("It goes after your other rules; Settings › Theme orders them.");
-        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.weak(match d.purpose {
+            Purpose::Edit(_) => {
+                "The first rule that sets a theme, font or tint wins; Move up \
+                                 and Move down order them."
+            }
+            _ => "It goes after your other rules; Tools › Theme rules orders them.",
+        });
+        let enter = d.drawn && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        d.drawn = true;
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let ok = rule.is_ok();
-            if ui.add_enabled(ok, egui::Button::new("Add rule")).clicked() || (ok && enter) {
+            let label = if matches!(d.purpose, Purpose::Edit(_)) {
+                "Save"
+            } else {
+                "Add rule"
+            };
+            if ui.add_enabled(ok, egui::Button::new(label)).clicked() || (ok && enter) {
                 done = Some(rule.clone().ok());
             }
             if ui.button("Cancel").clicked() {
@@ -1312,9 +1367,9 @@ mod tests {
         d.font = None;
         assert_eq!(d.rule().unwrap_err(), "Set a theme, a font or a tint.");
         let targets: Vec<Target> = vec![
-            ("pi".into(), "pi.lan".into(), "Lab".into()),
-            ("web".into(), "web.example.com".into(), String::new()),
-            ("db1".into(), "db1".into(), "db".into()),
+            ("pi".into(), "pi.lan".into(), vec!["Lab".into()]),
+            ("web".into(), "web.example.com".into(), Vec::new()),
+            ("db1".into(), "db1".into(), vec!["eu".into(), "db".into()]),
         ];
         let rule = ThemeRule {
             tags: vec!["lab".into(), "db".into()],

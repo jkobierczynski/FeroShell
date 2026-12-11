@@ -11,11 +11,11 @@ authors = ["Jurgen Kobierczynski"]
 repository = "https://github.com/jkobierczynski/FeroShell"
 
 [workspace.dependencies]
-# Pinned to a fero-core commit: hermes/desktop-kinds, on hermes/mosh, on hermes/kitty-keyboard, on hermes/tmux-agents
+# Pinned to a fero-core commit: hermes/profile-tags, on hermes/desktop-kinds, on hermes/mosh, on hermes/kitty-keyboard, on hermes/tmux-agents
 # (on hermes/input-line, hermes/tmux-share, hermes/no-wrap, hermes/tmux-keys,
 # hermes/tmux-native, hermes/transports and hermes/tmux-sessions),
 # awaiting review; back to main once merged.
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "377610e8e6187d6af95ca4473253a67a5854121e" }
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "93a4a90e9f577bf2f0217eb513ba5dc0ea2b5c57" }
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
 feroshell-mosh = { path = "crates/mosh" }

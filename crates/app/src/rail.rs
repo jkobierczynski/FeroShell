@@ -28,7 +28,7 @@ pub enum RailItem {
 
 /// The tools, top to bottom; the command palette sits at the bottom, above
 /// the pin (FeroSSH's order). Settings is a menu, as in FeroSSH.
-const TOP: [Page; 10] = [
+const TOP: [Page; 11] = [
     Page::Sessions,
     Page::Live,
     Page::Files,
@@ -39,6 +39,7 @@ const TOP: [Page; 10] = [
     Page::Logs,
     Page::SecurityRules,
     Page::Themes,
+    Page::ThemeRules,
 ];
 
 impl RailItem {
@@ -58,6 +59,7 @@ impl RailItem {
             RailItem::Tool(Page::Scripts) => "Scripts",
             RailItem::Tool(Page::Logs) => "Logs and recordings",
             RailItem::Tool(Page::Themes) => "Theme manager",
+            RailItem::Tool(Page::ThemeRules) => "Theme rules",
             RailItem::Pin if pinned => "Tools stay open (click: a click in a terminal closes them)",
             RailItem::Pin => "Tools close after use (click: keep them open)",
         }
@@ -293,6 +295,20 @@ fn icon(p: &egui::Painter, r: Rect, item: RailItem, c: Color32, pinned: bool) {
         }
         // A painter's palette (FeroSSH's Color glyph): a round board with
         // a thumb hole and four dots of paint.
+        // Rules: three lines, each after a swatch.
+        RailItem::Tool(Page::ThemeRules) => {
+            for (k, y) in [0.22, 0.5, 0.78].into_iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let filled = k != 1;
+                let sw = egui::Rect::from_center_size(at(0.18, y), egui::vec2(w * 0.2, w * 0.2));
+                if filled {
+                    p.rect_filled(sw, w * 0.03, s.color);
+                } else {
+                    p.rect_stroke(sw, w * 0.03, s, egui::StrokeKind::Middle);
+                }
+                p.line_segment([at(0.4, y), at(0.95, y)], s);
+            }
+        }
         RailItem::Tool(Page::Themes) => {
             let centre = at(0.5, 0.5);
             let radius = w.min(h) * 0.48;
@@ -359,13 +375,14 @@ mod tests {
                 RailItem::Tool(Page::Logs),
                 RailItem::Tool(Page::SecurityRules),
                 RailItem::Tool(Page::Themes),
+                RailItem::Tool(Page::ThemeRules),
                 RailItem::Pin,
                 RailItem::Tool(Page::Palette),
             ]
         );
         assert_eq!(l[0].1.min, pos2(4.0, 4.0));
-        assert_eq!(l[10].1.max.y, 596.0, "the pin is lowest");
-        assert!(l[11].1.max.y < l[10].1.min.y);
+        assert_eq!(l[11].1.max.y, 596.0, "the pin is lowest");
+        assert!(l[12].1.max.y < l[11].1.min.y);
     }
 
     #[test]

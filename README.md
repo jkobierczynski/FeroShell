@@ -69,6 +69,8 @@ keybindings if you want them.
 - Security rules by host, tag or folder: keys only, no saved
   passphrases, no agent forwarding, no clipboard writes from the server,
   ask before connecting, always log the session.
+- Tags on connections, for the search and for theme rules (a theme, tint
+  or font by tag or host pattern) in Tools › Theme rules.
 - Modern cryptography only.
 - No telemetry.
 - An optional master password encrypts the saved connections and settings.
