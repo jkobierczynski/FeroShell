@@ -998,7 +998,9 @@ impl Editor {
                                      SFTP file transfer only: logs in without asking for a shell, \
                                      for accounts that can only move files (ForceCommand \
                                      internal-sftp, chrooted upload users). File transfer opens \
-                                     on the host. Serial console: a terminal on a COM port or \
+                                     on the host. SSH tunnels only: logs in and runs the \
+                                     forwards below, with no shell (ssh -N); Port forwards shows \
+                                     them. Serial console: a terminal on a COM port or \
                                      /dev/tty device of this computer. Telnet: for old network \
                                      gear and console servers; not encrypted. Remote desktop \
                                      (RDP) and VNC desktop: the desktop in a tab, directly or \
@@ -1014,6 +1016,7 @@ impl Editor {
                                         Kind::Terminal,
                                         Kind::Mosh,
                                         Kind::Sftp,
+                                        Kind::Tunnels,
                                         Kind::Rdp,
                                         Kind::Vnc,
                                         Kind::Serial,
@@ -1339,6 +1342,7 @@ impl QuickConnect {
 fn kind_label(kind: fero_core::config::Kind) -> &'static str {
     match kind {
         fero_core::config::Kind::Sftp => "SFTP file transfer only",
+        fero_core::config::Kind::Tunnels => "SSH tunnels only",
         fero_core::config::Kind::Serial => "Serial console",
         fero_core::config::Kind::Telnet => "Telnet (not encrypted)",
         fero_core::config::Kind::Mosh => "Mosh terminal (SSH, then UDP)",

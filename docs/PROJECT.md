@@ -575,7 +575,7 @@ Compared with FeroSSH's README and checked in FeroShell's code. Windows-only fea
 
 - **Phase 27: smallest gaps first (asked 2026-12-11).**
   - 27a, Replace host key (done): Session › Replace host key… for a host whose key changed. Asks twice, names the old and new fingerprints, removes only that host's lines (hashed ones too) and trusts the new key on the next login. The changed-key warning itself still cannot be bypassed. S
-  - 27b, SSH tunnels only: a connection type that logs in, starts its forwards and opens no shell, like `ssh -N`. Also `SessionType none` in `~/.ssh/config` and `-N` on the command line. The tab shows the forwards and their state; reconnects as a shell tab does. Needs fero-core `Kind::Tunnels`. S
+  - 27b, SSH tunnels only (done): a connection type that logs in, starts its forwards and opens no shell, like `ssh -N`. Also `SessionType none` in `~/.ssh/config` and `-N` on the command line. The tab shows the forwards and their state; reconnects as a shell tab does. Needs fero-core `Kind::Tunnels`. S
   - 27c, Local shell: a terminal on this PC (`feroshell --local [command]`, File › New local shell, the connection type *Local shell*). The pty lives in the window (`openpty` and the login shell on Linux and macOS, ConPTY on Windows), with no worker since nothing comes from the network. Logs, themes, splits, broadcast, scripts and workspaces work as for SSH tabs, and splits start in the shell's folder (OSC 7). M
 - **Phase 28: forwarding and workspaces.**
   - 28a, Server-side SOCKS (`-R 1080` on its own, OpenSSH 7.6 style), parsed in the worker as the local SOCKS forward is. S

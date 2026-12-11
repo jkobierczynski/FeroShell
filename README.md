@@ -41,7 +41,8 @@ packages for Linux (x86_64), macOS (universal) and Windows (x86_64).
 - Jump hosts (ProxyJump), each hop checked and logged in on its own.
 - SOCKS 5 and HTTP proxies, and automatic reconnect.
 - Port forwarding (local, remote and SOCKS), agent forwarding and X11
-  forwarding.
+  forwarding. "SSH tunnels only" connections (`-N`, `SessionType none`) run
+  just the forwards.
 - Mosh (logs in with SSH, then runs over UDP through sleep and roaming),
   serial consoles and Telnet.
 - `ssh://` and `sftp://` links in the browser open in FeroShell (optional,

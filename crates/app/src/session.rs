@@ -2340,7 +2340,7 @@ async fn run(
         )
         .await;
     }
-    if cfg.profile.kind == Kind::Sftp {
+    if matches!(cfg.profile.kind, Kind::Sftp | Kind::Tunnels) {
         return files_only(cfg, terminal, shared, cmd, session, lease, shared_conn).await;
     }
 
@@ -2735,6 +2735,34 @@ fn connected_summary(session: &Session, shared: &Shared, shared_conn: bool) -> S
 /// (an account limited to `internal-sftp` would end the connection with
 /// it). The tab says so; SFTP and exec channels and the profile's forwards
 /// are served until the tab closes or the connection drops.
+/// What a tunnels-only tab shows: where it is logged in and its forwards
+/// (their state is in the Forwards pane).
+fn tunnels_text(p: &Profile, extra: &[Forward]) -> String {
+    let mut text = format!(
+        "\x1b[?25l\r\n  SSH tunnels only: no shell on {}@{}.\r\n",
+        terminal_safe(&p.user),
+        terminal_safe(&p.host)
+    );
+    let all: Vec<_> = p.forwards.iter().chain(extra).collect();
+    if all.is_empty() {
+        text.push_str("  No forwards yet: add them in Port forwards.\r\n");
+    } else {
+        text.push_str("  Forwards (their state is in Port forwards):\r\n");
+        for f in all {
+            text.push_str("    ");
+            text.push_str(&terminal_safe(&f.to_string()));
+            text.push_str("\r\n");
+        }
+    }
+    text.push_str("  Close the tab to log out and stop them.\r\n");
+    text
+}
+
+/// `s` without control characters, for text written to the terminal.
+fn terminal_safe(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 async fn files_only(
     cfg: &SessionConfig,
     terminal: &Mutex<Terminal>,
@@ -2745,12 +2773,20 @@ async fn files_only(
     shared_conn: bool,
 ) -> Result<String, Failure> {
     let summary = connected_summary(&session, shared, shared_conn);
-    shared.set_status(Status::Connected(format!("file transfer only · {summary}")));
     let p = &cfg.profile;
-    let text = format!(
-        "\x1b[?25l\r\n  File transfer only: no shell on {}@{}.\r\n  The files are in File transfer. Close the tab to log out.\r\n",
-        p.user, p.host
-    );
+    // SSH tunnels only (`ssh -N`): the server may run commands, there is
+    // just no shell in the tab.
+    let tunnels = p.kind == Kind::Tunnels;
+    let text = if tunnels {
+        shared.set_status(Status::Connected(format!("tunnels only · {summary}")));
+        tunnels_text(p, &cfg.extra_forwards)
+    } else {
+        shared.set_status(Status::Connected(format!("file transfer only · {summary}")));
+        format!(
+            "\x1b[?25l\r\n  File transfer only: no shell on {}@{}.\r\n  The files are in File transfer. Close the tab to log out.\r\n",
+            p.user, p.host
+        )
+    };
     feed_terminal(terminal, shared, text.as_bytes(), None);
     (shared.wake)();
     let mut forwarder = Forwarder::new(
@@ -2785,6 +2821,13 @@ async fn files_only(
                         .map_err(|e| e.to_string());
                     let _ = reply.send(r);
                     (shared.wake)();
+                }
+                Some(Cmd::Exec(command, reply)) if tunnels => {
+                    let r = session
+                        .open_exec(&command, None)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(r);
                 }
                 // `internal-sftp` takes an exec channel for its own and
                 // never answers: say no at once.
@@ -4118,6 +4161,20 @@ impl crate::agent::SecurityKeyUi for UiSecurityKey {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tunnels_only_tab_lists_its_forwards() {
+        let mut p = Profile::new("web", "web.example", "me");
+        let empty = tunnels_text(&p, &[]);
+        assert!(empty.contains("me@web.example"), "{empty}");
+        assert!(empty.contains("No forwards yet"));
+        use fero_core::forward::ForwardKind;
+        p.forwards = vec![Forward::parse(ForwardKind::Local, "8080:db:80").unwrap()];
+        p.user = "me\x1b[2J".into();
+        let t = tunnels_text(&p, &[Forward::parse(ForwardKind::Dynamic, "1080").unwrap()]);
+        assert!(!t.contains("\x1b[2J"), "{t:?}");
+        assert!(t.contains("8080") && t.contains("1080"), "{t}");
+    }
+
     use super::*;
 
     #[test]

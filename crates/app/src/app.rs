@@ -53,6 +53,8 @@ pub struct Start {
     pub destination: Option<String>,
     /// Open this workspace at start (`--workspace NAME`).
     pub workspace: Option<String>,
+    /// `-N`: the destination's forwards only, no shell.
+    pub tunnels_only: bool,
 }
 
 impl Start {
@@ -67,9 +69,14 @@ impl Start {
         let default_user = feroshell_platform::user_name().unwrap_or_else(|| "user".into());
         let home = feroshell_platform::home_dir().unwrap_or_default();
         let ssh_config = SshConfig::load(paths.ssh_config.clone(), &home, &default_user);
-        let connect = self
-            .destination
-            .map(|d| resolve_destination(&d, &profiles.0, &ssh_config, &default_user));
+        let tunnels_only = self.tunnels_only;
+        let connect = self.destination.map(|d| {
+            let mut p = resolve_destination(&d, &profiles.0, &ssh_config, &default_user);
+            if tunnels_only {
+                tunnels_only_profile(&mut p);
+            }
+            p
+        });
         Startup {
             paths,
             persist,
@@ -2645,6 +2652,7 @@ impl App {
     /// the folder of the `sftp://` address it was named after, if any.
     fn open_tab_in(&mut self, ctx: &egui::Context, profile: Profile, start_dir: Option<String>) {
         let files_only = profile.kind == fero_core::config::Kind::Sftp;
+        let tunnels = profile.kind == fero_core::config::Kind::Tunnels;
         let folder = files_only
             .then(|| crate::links::sftp_path(&profile.name))
             .flatten();
@@ -2658,6 +2666,9 @@ impl App {
                 self.files.open_at(id, f);
             }
             self.actions.push(Action::ShowFiles);
+        }
+        if tunnels {
+            self.actions.push(Action::ShowForwards);
         }
     }
 
@@ -10820,6 +10831,18 @@ pub fn resolve_destination(
     p
 }
 
+/// `feroshell -N`: an SSH connection made tunnels only (a desktop, serial
+/// or Telnet one stays as it is: it has no SSH forwards).
+pub fn tunnels_only_profile(p: &mut Profile) {
+    use fero_core::config::Kind;
+    if matches!(p.kind, Kind::Terminal | Kind::Sftp) {
+        p.kind = Kind::Tunnels;
+        if !p.name.ends_with(" (tunnels)") {
+            p.name.push_str(" (tunnels)");
+        }
+    }
+}
+
 /// An `sftp://[user@]host[:port][/folder]` address as a file-transfer-only
 /// profile: the host found as `ssh user@host` would (a saved session of
 /// that name, `~/.ssh/config`), named after the address, so that the
@@ -10983,5 +11006,18 @@ mod tests {
         assert_eq!((p.kind, p.host.as_str()), (Kind::Sftp, "box"));
         let p = resolve_destination("me@box", &store, &hosts, "me");
         assert_eq!(p.kind, Kind::Terminal);
+    }
+
+    #[test]
+    fn dash_n_makes_ssh_connections_tunnels_only() {
+        let mut p = Profile::new("web", "web.example", "me");
+        tunnels_only_profile(&mut p);
+        assert_eq!((p.kind, p.name.as_str()), (Kind::Tunnels, "web (tunnels)"));
+        tunnels_only_profile(&mut p);
+        assert_eq!(p.name, "web (tunnels)");
+        let mut d = Profile::new("desk", "desk.example", "me");
+        d.kind = Kind::Rdp;
+        tunnels_only_profile(&mut d);
+        assert_eq!(d.kind, Kind::Rdp);
     }
 }

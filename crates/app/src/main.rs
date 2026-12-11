@@ -97,12 +97,13 @@ mod zmodem;
 
 use eframe::egui;
 
-const USAGE: &str = "usage: feroshell [--no-sandbox] [SESSION-NAME | [user@]host[:port]]
+const USAGE: &str = "usage: feroshell [--no-sandbox] [-N] [SESSION-NAME | [user@]host[:port]]
        feroshell [--no-sandbox] --workspace NAME
        feroshell --check-sandbox
 
 A host is looked up in ~/.ssh/config, as ssh does.
 
+  -N               SSH tunnels only: the connection's forwards, no shell
   --workspace NAME open a saved workspace (Window › Workspaces)
   --check-sandbox  show how SSH connections are confined on this system
   --no-sandbox     run SSH connections without their sandbox
@@ -115,6 +116,7 @@ const ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-256.rgba");
 fn main() -> eframe::Result {
     let mut destination = None;
     let mut workspace = None;
+    let mut tunnels_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -138,6 +140,7 @@ fn main() -> eframe::Result {
                 std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
             }
             "--no-sandbox" => remote::disable_sandbox(),
+            "-N" => tunnels_only = true,
             // What follows is the destination even if it starts with a
             // dash: an `ssh://` link from the system is passed this way.
             "--" => {
@@ -188,6 +191,7 @@ fn main() -> eframe::Result {
     let start = app::Start {
         destination,
         workspace,
+        tunnels_only,
     };
     eframe::run_native(
         "FeroShell",
