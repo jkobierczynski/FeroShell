@@ -15,7 +15,7 @@ repository = "https://github.com/jkobierczynski/FeroShell"
 # (on hermes/input-line, hermes/tmux-share, hermes/no-wrap, hermes/tmux-keys,
 # hermes/tmux-native, hermes/transports and hermes/tmux-sessions),
 # awaiting review; back to main once merged.
-fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "429a6cdc8cfb83e57ef361a5ff7b906e0756856c" }
+fero-core = { git = "https://github.com/jkobierczynski/fero-core", rev = "57d0621efb40d8d7a39d75d28ff6671313eb897e" }
 feroshell-platform = { path = "crates/platform" }
 feroshell-ipc = { path = "crates/ipc" }
 feroshell-mosh = { path = "crates/mosh" }
