@@ -97,8 +97,11 @@ fn cmd_runs_on_a_pseudo_console() {
         rows: 24,
         ..Spawn::default()
     });
-    pty.write(b"echo %TERM%x\r\nexit 3\r\n".to_vec());
+    // Enter is a bare CR, as a terminal sends it; an LF would reach cmd
+    // as Ctrl+J.
+    pty.write(b"echo %TERM%x\r".to_vec());
     until(&rx, "xterm-256colorx");
+    pty.write(b"exit 3\r".to_vec());
     let (_, how) = until(&rx, "\u{0}never");
     assert_eq!(how.as_deref(), Some("exit code 3"));
 }
