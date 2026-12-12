@@ -8,8 +8,11 @@
 //! SOCKS forwards listen here (on loopback unless the forward says
 //! otherwise) and open a tunnel from the server per connection; remote
 //! forwards ask the server to listen and connect each of its connections
-//! to the target from here. Progress is published as [`ForwardInfo`]s for
-//! the UI.
+//! to the target from here. A remote SOCKS forward (`-R port`) is a remote
+//! forward whose connections each name their target: the worker reads the
+//! SOCKS request (it comes from the server), and this side connects and
+//! tells it whether that worked. Progress is published as
+//! [`ForwardInfo`]s for the UI.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -21,6 +24,7 @@ use eframe::egui::{self, Color32, RichText};
 use fero_core::forward::{Forward, ForwardKind, pump, socks_accept};
 use fero_core::traits::Connector;
 use feroshell_platform::TcpConnector;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
@@ -372,20 +376,21 @@ async fn serve_local(
         .map_err(|e| e.to_string())
 }
 
-/// Remote forwards: the server listens.
+/// Remote forwards, SOCKS ones too: the server listens.
 async fn run_remote(
     ctx: &Ctx,
     forward: &Forward,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), String> {
     let (addr, port) = forward.listen();
-    let Some((host, target_port)) = forward.target() else {
+    let socks = forward.is_socks();
+    let fixed = forward.target().map(|(h, p)| (h.to_owned(), p));
+    if fixed.is_none() && !socks {
         return Err("a remote forward needs a target".into());
-    };
-    let host = host.to_owned();
+    }
     let mut remote = ctx
         .session
-        .request_remote_forward(addr, port)
+        .request_remote_forward(addr, port, socks)
         .await
         .map_err(|e| e.to_string())?;
     let shown = if addr.contains(':') {
@@ -404,16 +409,23 @@ async fn run_remote(
             }
             conn = remote.accept() => {
                 let Some(mut conn) = conn else { return Ok(()) };
+                // A SOCKS connection without a target is dropped; the
+                // worker then refuses its client.
+                let Some((host, target_port)) = fixed.clone().or_else(|| conn.target.take()) else {
+                    continue;
+                };
                 if !ctx.opened() {
                     continue;
                 }
                 let ctx = ctx.clone();
-                let host = host.clone();
                 tokio::spawn(async move {
                     let r = async {
-                        let mut target = TcpConnector
-                            .connect(&host, target_port)
-                            .await
+                        let target = TcpConnector.connect(&host, target_port).await;
+                        if socks {
+                            // Tell the worker, which answers the client.
+                            let _ = conn.stream.write_u8(u8::from(target.is_ok())).await;
+                        }
+                        let mut target = target
                             .map_err(|e| format!("could not connect to {host}:{target_port}: {e}"))?;
                         pump(&mut conn.stream, &mut target).await.map_err(|e| e.to_string())
                     }
@@ -472,7 +484,7 @@ impl AddForward {
                     }
                 });
             let hint = match self.kind {
-                ForwardKind::Remote => "9000:localhost:3000",
+                ForwardKind::Remote => "9000:localhost:3000 or 1080",
                 ForwardKind::Dynamic => "1080",
                 _ => "8080:db.internal:5432",
             };
@@ -495,7 +507,8 @@ impl AddForward {
         ui.weak(match self.kind {
             ForwardKind::Local => "[address:]port:host:port: listen here, connect from the server",
             ForwardKind::Remote => {
-                "[address:]port:host:port: the server listens, connect from here"
+                "[address:]port:host:port: the server listens, connect from here; \
+                 [address:]port alone: a SOCKS proxy on the server, out from here"
             }
             ForwardKind::Dynamic => {
                 "[address:]port: a SOCKS proxy here, connections go out from the server"

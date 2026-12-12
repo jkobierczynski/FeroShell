@@ -435,11 +435,16 @@ pub enum Message {
         originator_port: u16,
     },
     /// Have the server listen; connections come as [`Message::Incoming`].
+    /// With `socks`, a SOCKS proxy on the server (`ssh -R port`): the
+    /// worker reads each connection's SOCKS request and hands it on with
+    /// its target; the window then writes one byte on the stream, 1 if it
+    /// reached the target and 0 if not, before anything else.
     RemoteForward {
         req: u32,
         fwd: u32,
         address: String,
         port: u16,
+        socks: bool,
     },
     CancelRemoteForward {
         req: u32,
@@ -528,12 +533,14 @@ pub enum Message {
         chan: u32,
         originator: String,
     },
-    /// A connection to remote forward `fwd`, as stream `chan`.
+    /// A connection to remote forward `fwd`, as stream `chan`. For a SOCKS
+    /// forward, the host and port its client asked for.
     Incoming {
         chan: u32,
         fwd: u32,
         originator: String,
         originator_port: u16,
+        target: Option<(String, u16)>,
     },
     /// The SSH connection ended.
     Ended {
@@ -1277,12 +1284,14 @@ impl Message {
                 fwd,
                 address,
                 port,
+                socks,
             } => {
                 w.u8(8);
                 w.u32(*req);
                 w.u32(*fwd);
                 w.str(address);
                 w.u16(*port);
+                w.bool(*socks);
             }
             M::CancelRemoteForward { req, fwd } => {
                 w.u8(9);
@@ -1416,12 +1425,17 @@ impl Message {
                 fwd,
                 originator,
                 originator_port,
+                target,
             } => {
                 w.u8(46);
                 w.u32(*chan);
                 w.u32(*fwd);
                 w.str(originator);
                 w.u16(*originator_port);
+                w.opt(target.as_ref(), |w, (host, port)| {
+                    w.str(host);
+                    w.u16(*port);
+                });
             }
             M::Ended { end } => {
                 w.u8(47);
@@ -1535,6 +1549,7 @@ impl Message {
                 fwd: r.u32()?,
                 address: r.str()?,
                 port: r.u16()?,
+                socks: r.bool()?,
             },
             9 => M::CancelRemoteForward {
                 req: r.u32()?,
@@ -1620,6 +1635,7 @@ impl Message {
                 fwd: r.u32()?,
                 originator: r.str()?,
                 originator_port: r.u16()?,
+                target: r.opt(|r| Ok((r.str()?, r.u16()?)))?,
             },
             47 => M::Ended {
                 end: r_end(&mut r)?,

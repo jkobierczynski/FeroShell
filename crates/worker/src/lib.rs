@@ -35,7 +35,7 @@ use feroshell_ipc::{
     AuthMethod, AuthResult, DnsVerdict, Entry, EntryKind, ErrorInfo, IoKind, Message, Negotiated,
     Pty, Reply, Sandbox, SftpErrorKind, SftpOp, Side, VerifyDns,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{RwLock, mpsc, oneshot};
 use zeroize::Zeroizing;
 
@@ -251,7 +251,8 @@ async fn handle(w: &Arc<Worker>, mux: &Mux, ib: Inbound) {
             fwd,
             address,
             port,
-        } => remote_forward(w, mux, req, fwd, &address, port).await,
+            socks,
+        } => remote_forward(w, mux, req, fwd, &address, port, socks).await,
         Message::CancelRemoteForward { req, fwd } => {
             if let Some(stop) = lock(&w.forwards).remove(&fwd) {
                 let _ = stop.send(());
@@ -867,7 +868,26 @@ async fn open_shell(
     // Dropping the stream sends Close.
 }
 
-async fn remote_forward(w: &Arc<Worker>, mux: &Mux, req: u32, fwd: u32, address: &str, port: u16) {
+/// How long a client of a remote SOCKS forward may take to say where it
+/// wants to go.
+const SOCKS_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the window may take to reach a SOCKS client's target.
+const SOCKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// SOCKS clients of one remote forward still saying where they go; more
+/// are closed at once.
+const MAX_SOCKS_PENDING: usize = 64;
+
+async fn remote_forward(
+    w: &Arc<Worker>,
+    mux: &Mux,
+    req: u32,
+    fwd: u32,
+    address: &str,
+    port: u16,
+    socks: bool,
+) {
     let g = w.session.read().await;
     let r = match g.as_ref() {
         None => Err(not_connected()),
@@ -884,6 +904,7 @@ async fn remote_forward(w: &Arc<Worker>, mux: &Mux, req: u32, fwd: u32, address:
     let (stop_tx, mut stop) = oneshot::channel();
     lock(&w.forwards).insert(fwd, stop_tx);
     let _ = mux.reply(req, Reply::Port(remote.port()));
+    let pending = Arc::new(tokio::sync::Semaphore::new(MAX_SOCKS_PENDING));
     loop {
         tokio::select! {
             _ = &mut stop => {
@@ -894,12 +915,20 @@ async fn remote_forward(w: &Arc<Worker>, mux: &Mux, req: u32, fwd: u32, address:
             }
             conn = remote.accept() => {
                 let Some(mut conn) = conn else { break };
+                if socks {
+                    // Dropping a connection over the limit closes it.
+                    if let Ok(permit) = pending.clone().try_acquire_owned() {
+                        tokio::spawn(serve_socks(mux.clone(), fwd, conn, permit));
+                    }
+                    continue;
+                }
                 let stream = mux.open_stream();
                 let msg = Message::Incoming {
                     chan: stream.id(),
                     fwd,
                     originator: conn.originator_address.clone(),
                     originator_port: conn.originator_port,
+                    target: None,
                 };
                 if mux.send(&msg).is_err() {
                     break;
@@ -912,6 +941,47 @@ async fn remote_forward(w: &Arc<Worker>, mux: &Mux, req: u32, fwd: u32, address:
         }
     }
     lock(&w.forwards).remove(&fwd);
+}
+
+/// One connection to a remote SOCKS forward. Its request is read here,
+/// in the sandbox, since it comes from the server; the window gets only
+/// the host and port, connects, and says with one byte whether it could.
+async fn serve_socks(
+    mux: Mux,
+    fwd: u32,
+    mut conn: fero_core::ssh::ForwardedConnection,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let request = tokio::time::timeout(
+        SOCKS_TIMEOUT,
+        fero_core::forward::socks_accept(&mut conn.stream),
+    )
+    .await;
+    drop(permit);
+    // Not SOCKS, not CONNECT, or too slow: refused where the protocol
+    // has a refusal, and closed.
+    let Ok(Ok(request)) = request else { return };
+    let stream = mux.open_stream();
+    let msg = Message::Incoming {
+        chan: stream.id(),
+        fwd,
+        originator: conn.originator_address.clone(),
+        originator_port: conn.originator_port,
+        target: Some((request.host.clone(), request.port)),
+    };
+    if mux.send(&msg).is_err() {
+        let _ = request.reply(&mut conn.stream, false).await;
+        return;
+    }
+    let mut io = stream.into_io();
+    let reached = matches!(
+        tokio::time::timeout(SOCKS_CONNECT_TIMEOUT, io.read_u8()).await,
+        Ok(Ok(1))
+    );
+    let _ = request.reply(&mut conn.stream, reached).await;
+    if reached {
+        let _ = fero_core::forward::pump(&mut io, &mut conn.stream).await;
+    }
 }
 
 // ----------------------------------------------------------------- SFTP

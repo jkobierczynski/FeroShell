@@ -713,6 +713,7 @@ mod tests {
                 fwd: 1,
                 originator: "127.0.0.1".into(),
                 originator_port: 1,
+                target: None,
             },
         ];
         for m in make {

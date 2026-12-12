@@ -460,6 +460,79 @@ async fn agent_shell_tunnel(
         text.contains("no identities") && text.contains("rc=1"),
         "{text}"
     );
+
+    socks_remote_forward(mux, inbound, port, log).await;
+}
+
+/// `-R port`: the server listens, the worker reads each connection's SOCKS
+/// request and the window gets it with its target.
+#[cfg(unix)]
+async fn socks_remote_forward(
+    mux: &Mux,
+    inbound: &mut mpsc::UnboundedReceiver<Inbound>,
+    port: u16,
+    log: &dyn Fn() -> String,
+) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let r = mux
+        .request(|req| Message::RemoteForward {
+            req,
+            fwd: 7,
+            address: "127.0.0.1".into(),
+            port: 0,
+            socks: true,
+        })
+        .await
+        .unwrap();
+    let Reply::Port(listen) = r else {
+        panic!("remote forward: {r:?}\n{}", log())
+    };
+    assert_ne!(listen, 0);
+
+    // A SOCKS5 client on the server side, asking for the server's SSH port.
+    let client = tokio::spawn(async move {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", listen))
+            .await
+            .unwrap();
+        s.write_all(&[5, 1, 0]).await.unwrap();
+        let mut hello = [0u8; 2];
+        s.read_exact(&mut hello).await.unwrap();
+        assert_eq!(hello, [5, 0]);
+        let mut connect = vec![5, 1, 0, 3, 9];
+        connect.extend(b"127.0.0.1");
+        connect.extend(port.to_be_bytes());
+        s.write_all(&connect).await.unwrap();
+        let mut head = [0u8; 10];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(head[..2], [5, 0], "SOCKS reply {head:?}");
+        let mut banner = [0u8; 8];
+        s.read_exact(&mut banner).await.unwrap();
+        banner
+    });
+
+    // The window: the connection arrives with its target, which it reaches.
+    let Inbound { msg, stream } = next(inbound).await;
+    let Message::Incoming { fwd, target, .. } = msg else {
+        panic!("unexpected {msg:?}")
+    };
+    assert_eq!(fwd, 7);
+    assert_eq!(target, Some(("127.0.0.1".into(), port)));
+    let mut io = stream.unwrap().into_io();
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    io.write_u8(1).await.unwrap();
+    tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut io, &mut tcp).await;
+    });
+    let banner = tokio::time::timeout(WAIT, client).await.unwrap().unwrap();
+    assert_eq!(&banner, b"SSH-2.0-");
+
+    let r = mux
+        .request(|req| Message::CancelRemoteForward { req, fwd: 7 })
+        .await
+        .unwrap();
+    assert_eq!(r, Reply::Done, "{}", log());
 }
 
 /// `xauth`, which sshd needs for X11 forwarding.

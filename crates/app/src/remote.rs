@@ -819,11 +819,20 @@ async fn dispatch(mux: Mux, state: Arc<State>, mut inbound: mpsc::UnboundedRecei
                     tokio::spawn(crate::x11::serve(stream.into_io(), x));
                 }
             }
-            Message::Incoming { fwd, .. } => {
+            Message::Incoming { fwd, target, .. } => {
                 let tx = lock(&st.forwards).get(&fwd).cloned();
-                if let (Some(tx), Some(stream)) = (tx, stream) {
+                // A SOCKS target the worker read from the server: checked
+                // again here. A bad one drops the stream, which the worker
+                // reads as a refusal.
+                let target = match target {
+                    None => Some(None),
+                    Some((host, port)) if socks_target_ok(&host, port) => Some(Some((host, port))),
+                    Some(_) => None,
+                };
+                if let (Some(tx), Some(stream), Some(target)) = (tx, stream, target) {
                     let _ = tx.send(Forwarded {
                         stream: stream.into_io(),
+                        target,
                     });
                 }
             }
@@ -1293,11 +1302,19 @@ impl Remote {
         }
     }
 
-    /// Have the server listen on `address:port` (0: any port).
+    /// Have the server listen on `address:port` (0: any port). With
+    /// `socks`, as a SOCKS proxy: each connection comes with its target,
+    /// and the caller writes one byte on it first, 1 if it reached the
+    /// target and 0 if not.
     ///
     /// # Errors
     /// The server refused (`ForwardRefused`), or the worker failed.
-    pub async fn request_remote_forward(&self, address: &str, port: u16) -> Result<RemoteForward> {
+    pub async fn request_remote_forward(
+        &self,
+        address: &str,
+        port: u16,
+        socks: bool,
+    ) -> Result<RemoteForward> {
         let fwd = self.id();
         let (tx, rx) = mpsc::unbounded_channel();
         lock(&self.state.forwards).insert(fwd, tx);
@@ -1308,6 +1325,7 @@ impl Remote {
                 fwd,
                 address: address.to_owned(),
                 port,
+                socks,
             })
             .await;
         match r {
@@ -1482,6 +1500,18 @@ impl ChannelWriter {
 #[derive(Debug)]
 pub struct Forwarded {
     pub stream: DuplexStream,
+    /// For a SOCKS forward, where its client wants to go.
+    pub target: Option<(String, u16)>,
+}
+
+/// A host and port a SOCKS client on the server asked for: a name or an
+/// address of at most 255 bytes without spaces or control characters, and
+/// a port.
+fn socks_target_ok(host: &str, port: u16) -> bool {
+    port != 0
+        && !host.is_empty()
+        && host.len() <= 255
+        && !host.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A port the server listens on for us.
