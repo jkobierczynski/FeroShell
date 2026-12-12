@@ -748,6 +748,16 @@ impl Editor {
 
     fn collect(&mut self) -> Result<Profile, String> {
         let mut p = self.profile.clone();
+        if p.kind == fero_core::config::Kind::Local {
+            p.host = p.host.trim().to_owned();
+            p.group = p.group.trim().to_owned();
+            p.tags = crate::tags::parse(&self.tags)?;
+            if p.name.trim().is_empty() {
+                p.name = p.destination();
+            }
+            p.validate().map_err(|e| e.to_string())?;
+            return Ok(p);
+        }
         if p.kind == fero_core::config::Kind::Serial {
             p.serial.speed = self
                 .speed
@@ -1000,7 +1010,8 @@ impl Editor {
                                      internal-sftp, chrooted upload users). File transfer opens \
                                      on the host. SSH tunnels only: logs in and runs the \
                                      forwards below, with no shell (ssh -N); Port forwards shows \
-                                     them. Serial console: a terminal on a COM port or \
+                                     them. Local shell: a terminal on this computer, your login \
+                                     shell or a program you name. Serial console: a terminal on a COM port or \
                                      /dev/tty device of this computer. Telnet: for old network \
                                      gear and console servers; not encrypted. Remote desktop \
                                      (RDP) and VNC desktop: the desktop in a tab, directly or \
@@ -1014,6 +1025,7 @@ impl Editor {
                                     let before = self.profile.kind;
                                     for k in [
                                         Kind::Terminal,
+                                        Kind::Local,
                                         Kind::Mosh,
                                         Kind::Sftp,
                                         Kind::Tunnels,
@@ -1028,7 +1040,7 @@ impl Editor {
                                     // another port was typed.
                                     let after = self.profile.kind;
                                     if before != after
-                                        && after != Kind::Serial
+                                        && !matches!(after, Kind::Serial | Kind::Local)
                                         && self.port.trim() == before.default_port().to_string()
                                     {
                                         self.port = after.default_port().to_string();
@@ -1039,6 +1051,15 @@ impl Editor {
                         ui.end_row();
                         if self.profile.kind == fero_core::config::Kind::Serial {
                             self.serial_rows(ui);
+                            return;
+                        }
+                        if self.profile.kind == fero_core::config::Kind::Local {
+                            ui.label("Program").on_hover_text(
+                                "A command line the shell runs (wsl -d Ubuntu, htop, python3); \
+                                 empty for your login shell",
+                            );
+                            ui.add(wide(&mut self.profile.host, "empty: your login shell"));
+                            ui.end_row();
                             return;
                         }
                         ui.label("Host");
@@ -1343,6 +1364,7 @@ fn kind_label(kind: fero_core::config::Kind) -> &'static str {
     match kind {
         fero_core::config::Kind::Sftp => "SFTP file transfer only",
         fero_core::config::Kind::Tunnels => "SSH tunnels only",
+        fero_core::config::Kind::Local => "Local shell (this computer)",
         fero_core::config::Kind::Serial => "Serial console",
         fero_core::config::Kind::Telnet => "Telnet (not encrypted)",
         fero_core::config::Kind::Mosh => "Mosh terminal (SSH, then UDP)",
@@ -1468,6 +1490,11 @@ impl Editor {
             ui.checkbox(
                 &mut self.profile.auto_reconnect,
                 "Reconnect automatically when the connection drops",
+            );
+        } else if self.profile.kind == fero_core::config::Kind::Local {
+            ui.weak(
+                "Runs on this computer as you, not in a sandbox: there is no connection. \
+                 No ~ escapes here.",
             );
         } else {
             ui.weak(

@@ -55,6 +55,9 @@ pub struct Start {
     pub workspace: Option<String>,
     /// `-N`: the destination's forwards only, no shell.
     pub tunnels_only: bool,
+    /// `--local [command]`: a local shell (the command, if any) instead
+    /// of a destination.
+    pub local: Option<String>,
 }
 
 impl Start {
@@ -70,12 +73,17 @@ impl Start {
         let home = feroshell_platform::home_dir().unwrap_or_default();
         let ssh_config = SshConfig::load(paths.ssh_config.clone(), &home, &default_user);
         let tunnels_only = self.tunnels_only;
-        let connect = self.destination.map(|d| {
-            let mut p = resolve_destination(&d, &profiles.0, &ssh_config, &default_user);
-            if tunnels_only {
-                tunnels_only_profile(&mut p);
-            }
-            p
+        let local = self
+            .local
+            .map(|c| local_shell_profile(Some(c.as_str()).filter(|c| !c.is_empty())));
+        let connect = local.or_else(|| {
+            self.destination.map(|d| {
+                let mut p = resolve_destination(&d, &profiles.0, &ssh_config, &default_user);
+                if tunnels_only {
+                    tunnels_only_profile(&mut p);
+                }
+                p
+            })
         });
         Startup {
             paths,
@@ -900,6 +908,8 @@ enum Action {
     /// Settings › Custom themes › Save this look as a theme….
     SaveTheme,
     QuickConnect,
+    /// File › Open local shell.
+    OpenLocalShell,
     NewProfile,
     EditProfile(String),
     DuplicateProfile(String),
@@ -5217,6 +5227,7 @@ impl App {
         let split = self.active_is_split();
         Some(match cmd {
             Command::QuickConnect => Action::QuickConnect,
+            Command::OpenLocalShell => Action::OpenLocalShell,
             Command::NewProfile => Action::NewProfile,
             Command::Reconnect => Action::Reconnect(id?),
             Command::Disconnect => Action::Disconnect(id?),
@@ -5549,6 +5560,13 @@ impl App {
                     k(Command::QuickConnect),
                     true,
                     Action::QuickConnect,
+                );
+                act(
+                    ui,
+                    "Open local shell",
+                    k(Command::OpenLocalShell),
+                    true,
+                    Action::OpenLocalShell,
                 );
                 act(
                     ui,
@@ -8902,6 +8920,16 @@ impl App {
         for a in actions {
             match a {
                 Action::QuickConnect => self.quick = Some(QuickConnect::default()),
+                Action::OpenLocalShell => {
+                    // From a local shell, in the folder it reported last.
+                    let cwd = self
+                        .tabs
+                        .get(self.active)
+                        .filter(|t| t.profile.kind == fero_core::config::Kind::Local)
+                        .and_then(|t| t.session.cwd(None))
+                        .map(|c| c.path);
+                    self.open_tab_in(ctx, local_shell_profile(None), cwd);
+                }
                 Action::NewProfile => {
                     let p = Profile::new("", "", self.default_user.clone());
                     self.editor = Some(self.editor_for(p, true));
@@ -10831,6 +10859,19 @@ pub fn resolve_destination(
     p
 }
 
+/// A local shell (`--local [command]`, File › Open local shell): the login
+/// shell, or `command` run by it.
+#[must_use]
+pub fn local_shell_profile(command: Option<&str>) -> Profile {
+    let command = command.map(str::trim).filter(|c| !c.is_empty());
+    let mut p = Profile::new("Local shell", command.unwrap_or_default(), "");
+    p.kind = fero_core::config::Kind::Local;
+    if let Some(c) = command {
+        p.name = format!("Local: {c}");
+    }
+    p
+}
+
 /// `feroshell -N`: an SSH connection made tunnels only (a desktop, serial
 /// or Telnet one stays as it is: it has no SSH forwards).
 pub fn tunnels_only_profile(p: &mut Profile) {
@@ -11015,6 +11056,14 @@ mod tests {
         assert_eq!((p.kind, p.name.as_str()), (Kind::Tunnels, "web (tunnels)"));
         tunnels_only_profile(&mut p);
         assert_eq!(p.name, "web (tunnels)");
+        let l = local_shell_profile(Some("  htop "));
+        assert_eq!(
+            (l.kind, l.host.as_str(), l.name.as_str()),
+            (Kind::Local, "htop", "Local: htop")
+        );
+        assert_eq!(l.validate(), Ok(()));
+        let l = local_shell_profile(Some(""));
+        assert_eq!((l.host.as_str(), l.name.as_str()), ("", "Local shell"));
         let mut d = Profile::new("desk", "desk.example", "me");
         d.kind = Kind::Rdp;
         tunnels_only_profile(&mut d);

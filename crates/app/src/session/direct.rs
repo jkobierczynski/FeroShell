@@ -2,7 +2,7 @@
 // Copyright 2026 Jurgen Kobierczynski
 
 //! Terminals that are not SSH: a serial console and a Telnet connection
-//! (Phase 20). Same tab, terminal, logging and escapes as an SSH shell;
+//! (Phase 20), and a shell on this computer (phase 27c). Same tab, terminal, logging and escapes as an SSH shell;
 //! no worker, since neither needs the SSH protocol (the worker's sandbox
 //! has no device access, and Telnet is a socket and a small,
 //! fuzzed option parser in `feroshell-telnet`).
@@ -70,6 +70,75 @@ pub(super) async fn serial(
                 Some(Cmd::HangUp) => return Ok("closed with File › Disconnect".into()),
                 None => return Ok("the port was closed".into()),
                 // A serial line has no window size; the rest are SSH's.
+                Some(c) => refuse(c),
+            },
+        }
+    }
+}
+
+/// A shell on this computer (phase 27c) until it exits or the tab closes.
+/// `start_dir` is where a split of another local shell starts.
+pub(super) async fn local(
+    profile: &fero_core::config::Profile,
+    terminal: &Mutex<Terminal>,
+    shared: &std::sync::Arc<Shared>,
+    mut cmd: mpsc::UnboundedReceiver<Cmd>,
+    start_dir: Option<String>,
+    cols: u16,
+    rows: u16,
+) -> Result<String, Failure> {
+    let (cols, rows) = {
+        let t = lock(terminal);
+        (
+            u16::try_from(t.cols()).unwrap_or(cols),
+            u16::try_from(t.rows()).unwrap_or(rows),
+        )
+    };
+    let command = Some(profile.host.trim().to_owned()).filter(|c| !c.is_empty());
+    let (tx, mut rx) = mpsc::unbounded_channel::<feroshell_pty::Output>();
+    let wake = shared.wake.clone();
+    let pty = feroshell_pty::Pty::spawn(
+        &feroshell_pty::Spawn {
+            command,
+            dir: start_dir,
+            cols,
+            rows,
+            env: Vec::new(),
+        },
+        move |o| {
+            let ok = tx.send(o).is_ok();
+            wake();
+            ok
+        },
+    )
+    .map_err(|e| Failure::Other(format!("could not start the local shell: {e}")))?;
+    shared.set_status(Status::Connected(format!("local · {}", pty.program())));
+    note(shared, &format!("local shell: {}", pty.program()));
+    loop {
+        tokio::select! {
+            o = rx.recv() => match o {
+                Some(feroshell_pty::Output::Data(d)) => {
+                    let replies = feed_terminal(terminal, shared, &d, None);
+                    if !replies.is_empty() {
+                        pty.write(replies);
+                    }
+                    (shared.wake)();
+                }
+                Some(feroshell_pty::Output::Exited(how)) => {
+                    // Output still on its way comes first.
+                    while let Ok(feroshell_pty::Output::Data(d)) = rx.try_recv() {
+                        feed_terminal(terminal, shared, &d, None);
+                    }
+                    return Ok(format!("the shell exited ({how})"));
+                }
+                None => return Ok("the shell ended".into()),
+            },
+            c = cmd.recv() => match c {
+                Some(Cmd::Input(b)) => pty.write(b),
+                Some(Cmd::Resize(c, r, _, _)) => pty.resize(c, r),
+                Some(Cmd::Disconnect) => return Ok("closed with the escape sequence".into()),
+                Some(Cmd::HangUp) => return Ok("closed with File › Disconnect".into()),
+                None => return Ok("the tab was closed".into()),
                 Some(c) => refuse(c),
             },
         }

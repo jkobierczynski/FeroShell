@@ -950,7 +950,8 @@ impl SessionHandle {
             }
         }
         // A desktop's prompts take passwords: no `~` escapes in them.
-        let escape = if config.profile.kind.is_desktop() {
+        // Nor in a local shell (as FeroSSH): no connection to control.
+        let escape = if config.profile.kind.is_desktop() || config.profile.kind == Kind::Local {
             None
         } else {
             config.escape
@@ -2296,6 +2297,18 @@ async fn run(
     }
     match cfg.profile.kind {
         Kind::Serial => return direct::serial(&cfg.profile, terminal, shared, cmd).await,
+        Kind::Local => {
+            return direct::local(
+                &cfg.profile,
+                terminal,
+                shared,
+                cmd,
+                cfg.start_dir.clone(),
+                cols,
+                rows,
+            )
+            .await;
+        }
         Kind::Telnet => {
             return direct::telnet(&cfg.profile, terminal, shared, cmd, cols, rows).await;
         }

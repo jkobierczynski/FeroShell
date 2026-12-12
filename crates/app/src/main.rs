@@ -99,11 +99,13 @@ use eframe::egui;
 
 const USAGE: &str = "usage: feroshell [--no-sandbox] [-N] [SESSION-NAME | [user@]host[:port]]
        feroshell [--no-sandbox] --workspace NAME
+       feroshell --local [COMMAND...]
        feroshell --check-sandbox
 
 A host is looked up in ~/.ssh/config, as ssh does.
 
   -N               SSH tunnels only: the connection's forwards, no shell
+  --local [COMMAND] a shell on this computer (or COMMAND, run by the shell)
   --workspace NAME open a saved workspace (Window › Workspaces)
   --check-sandbox  show how SSH connections are confined on this system
   --no-sandbox     run SSH connections without their sandbox
@@ -117,6 +119,7 @@ fn main() -> eframe::Result {
     let mut destination = None;
     let mut workspace = None;
     let mut tunnels_only = false;
+    let mut local = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -141,6 +144,12 @@ fn main() -> eframe::Result {
             }
             "--no-sandbox" => remote::disable_sandbox(),
             "-N" => tunnels_only = true,
+            // The rest of the line is the command, as FeroSSH's
+            // `--local wsl -d Ubuntu`.
+            "--local" | "-l" => {
+                local = Some(args.by_ref().collect::<Vec<_>>().join(" "));
+                break;
+            }
             // What follows is the destination even if it starts with a
             // dash: an `ssh://` link from the system is passed this way.
             "--" => {
@@ -192,6 +201,7 @@ fn main() -> eframe::Result {
         destination,
         workspace,
         tunnels_only,
+        local,
     };
     eframe::run_native(
         "FeroShell",

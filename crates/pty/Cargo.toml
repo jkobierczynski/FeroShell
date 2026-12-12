@@ -1,0 +1,31 @@
+[package]
+name = "feroshell-pty"
+description = "FeroShell: a local shell on a pseudo-terminal (openpty on Unix, ConPTY on Windows)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[target.'cfg(unix)'.dependencies]
+# Already in the tree (worker, tokio, serial): openpty, ioctl, setsid.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Already in the tree (dragout, serial); the pseudo console, pipe and
+# process features, as FeroSSH's local shell uses.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

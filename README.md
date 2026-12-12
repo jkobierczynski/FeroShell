@@ -43,6 +43,8 @@ packages for Linux (x86_64), macOS (universal) and Windows (x86_64).
 - Port forwarding (local, remote and SOCKS), agent forwarding and X11
   forwarding. "SSH tunnels only" connections (`-N`, `SessionType none`) run
   just the forwards.
+- Local shell: a terminal on this computer (File › Open local shell, `feroshell
+  --local [command]`), with `openpty` on Linux and macOS and ConPTY on Windows.
 - Mosh (logs in with SSH, then runs over UDP through sleep and roaming),
   serial consoles and Telnet.
 - `ssh://` and `sftp://` links in the browser open in FeroShell (optional,
