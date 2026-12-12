@@ -18,6 +18,7 @@ use eframe::egui::{self, Key};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Command {
     QuickConnect,
+    OpenLocalShell,
     NewProfile,
     Reconnect,
     Disconnect,
@@ -121,6 +122,7 @@ impl Command {
     pub const ALL: &'static [Command] = &[
         // File
         Command::QuickConnect,
+        Command::OpenLocalShell,
         Command::NewProfile,
         Command::Reconnect,
         Command::Disconnect,
@@ -220,6 +222,7 @@ impl Command {
     pub fn info(self) -> CommandInfo {
         let (id, title, menu) = match self {
             Command::QuickConnect => ("quick-connect", "Connect to…", "File"),
+            Command::OpenLocalShell => ("local-shell", "Open local shell", "File"),
             Command::NewProfile => ("new-session", "New saved session…", "File"),
             Command::Reconnect => ("reconnect", "Reconnect", "File"),
             Command::Disconnect => ("disconnect", "Disconnect", "File"),

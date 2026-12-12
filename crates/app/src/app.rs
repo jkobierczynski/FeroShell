@@ -53,6 +53,11 @@ pub struct Start {
     pub destination: Option<String>,
     /// Open this workspace at start (`--workspace NAME`).
     pub workspace: Option<String>,
+    /// `-N`: the destination's forwards only, no shell.
+    pub tunnels_only: bool,
+    /// `--local [command]`: a local shell (the command, if any) instead
+    /// of a destination.
+    pub local: Option<String>,
 }
 
 impl Start {
@@ -67,9 +72,19 @@ impl Start {
         let default_user = feroshell_platform::user_name().unwrap_or_else(|| "user".into());
         let home = feroshell_platform::home_dir().unwrap_or_default();
         let ssh_config = SshConfig::load(paths.ssh_config.clone(), &home, &default_user);
-        let connect = self
-            .destination
-            .map(|d| resolve_destination(&d, &profiles.0, &ssh_config, &default_user));
+        let tunnels_only = self.tunnels_only;
+        let local = self
+            .local
+            .map(|c| local_shell_profile(Some(c.as_str()).filter(|c| !c.is_empty())));
+        let connect = local.or_else(|| {
+            self.destination.map(|d| {
+                let mut p = resolve_destination(&d, &profiles.0, &ssh_config, &default_user);
+                if tunnels_only {
+                    tunnels_only_profile(&mut p);
+                }
+                p
+            })
+        });
         Startup {
             paths,
             persist,
@@ -681,6 +696,18 @@ enum ShellCmd {
     CopyLastOutput,
 }
 
+/// Session › Replace host key…: what the blocked login showed.
+struct ReplaceKey {
+    tab: u64,
+    /// `host` or `[host]:port`.
+    host: String,
+    presented: String,
+    expected: Vec<String>,
+    known_hosts: std::path::PathBuf,
+    /// The first question was answered yes.
+    sure: bool,
+}
+
 /// The ways Session › Coding agents starts an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AgentStart {
@@ -881,6 +908,8 @@ enum Action {
     /// Settings › Custom themes › Save this look as a theme….
     SaveTheme,
     QuickConnect,
+    /// File › Open local shell.
+    OpenLocalShell,
     NewProfile,
     EditProfile(String),
     DuplicateProfile(String),
@@ -916,6 +945,8 @@ enum Action {
     Disconnect(u64),
     /// File › Reconnect automatically, on or off.
     ToggleAutoReconnect,
+    /// Session › Replace host key… (after a host key change).
+    ReplaceHostKey(u64),
     /// Skip the wait of an automatic reconnect.
     RetryNow(u64),
     /// Stop reconnecting by itself.
@@ -1099,6 +1130,10 @@ pub struct App {
     desktop_ask: Option<desktop_tab::DesktopAsk>,
     /// Save this look as a theme…: the name typed.
     save_theme: Option<String>,
+    /// Session › Replace host key…, while its two questions are up.
+    replace_key: Option<ReplaceKey>,
+    /// The key agreed to there, for that tab's next login.
+    trust_next: Option<(u64, crate::session::TrustedKey)>,
     /// Tools › Theme manager.
     theme_page: crate::theme_ui::Page,
     /// Theme manager › Use in a rule…: the form.
@@ -1449,6 +1484,8 @@ impl App {
             save_workspace: None,
             desktop_ask: None,
             save_theme: None,
+            replace_key: None,
+            trust_next: None,
             theme_page: crate::theme_ui::Page::default(),
             theme_rule: None,
             colour_edit: None,
@@ -1917,6 +1954,80 @@ impl App {
             log: SessionLog::default(),
             zmodem: self.zmodem.clone(),
             security,
+            trust_host_key: None,
+        }
+    }
+
+    /// Replace host key…: two questions, then the old keys go and the tab
+    /// logs in again trusting the key that was shown.
+    fn replace_key_dialog(&mut self, ctx: &egui::Context) {
+        let Some(r) = &mut self.replace_key else {
+            return;
+        };
+        let mut done = None;
+        let modal =
+            egui::Modal::new(egui::Id::unique(("replace-key", r.tab, r.sure))).show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.heading(if r.sure {
+                    "Are you sure?"
+                } else {
+                    "Replace host key"
+                });
+                let text = if r.sure {
+                    crate::hostkey_replace::second_question(&r.host, &r.presented)
+                } else {
+                    crate::hostkey_replace::first_question(&r.host, &r.presented, &r.expected)
+                };
+                ui.add(egui::Label::new(text).wrap().selectable(true));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let label = if r.sure {
+                        "Replace and reconnect"
+                    } else {
+                        "Replace…"
+                    };
+                    if ui
+                        .button(RichText::new(label).color(crate::ui_colours::on(ui, LOST)))
+                        .clicked()
+                    {
+                        done = Some(true);
+                    }
+                    // The safe choice has the focus: Enter does not replace.
+                    let cancel = ui.button("Cancel");
+                    if !ui.memory(|m| m.focused().is_some()) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+        if modal.should_close() && done.is_none() {
+            done = Some(false);
+        }
+        match done {
+            Some(true) if !r.sure => r.sure = true,
+            Some(true) => {
+                let r = self.replace_key.take().expect("open");
+                let (host, port) = crate::hostkey_replace::parse_token(&r.host);
+                match crate::hostkey_replace::forget_in_file(&r.known_hosts, &host, port) {
+                    Ok(plan) => {
+                        self.toast(crate::hostkey_replace::done_note(&r.host, &plan));
+                        self.trust_next = Some((
+                            r.tab,
+                            crate::session::TrustedKey {
+                                host,
+                                port,
+                                fingerprint: r.presented,
+                            },
+                        ));
+                        self.actions.push(Action::Reconnect(r.tab));
+                    }
+                    Err(e) => self.toast(format!("The host key was not replaced: {e}")),
+                }
+            }
+            Some(false) => self.replace_key = None,
+            None => {}
         }
     }
 
@@ -1998,10 +2109,12 @@ impl App {
         profile: Profile,
         reuse: Option<&SessionHandle>,
         start_dir: Option<String>,
+        trust_host_key: Option<crate::session::TrustedKey>,
     ) -> SessionHandle {
         let wake_ctx = ctx.clone();
         let (cols, rows) = reuse.map_or((80, 24), SessionHandle::size);
         let mut config = self.session_config(profile);
+        config.trust_host_key = trust_host_key;
         // A reconnect starts in the folder the shell was in.
         config.start_dir = start_dir.or_else(|| reuse.and_then(|r| r.cwd(None)).map(|c| c.path));
         // A tmux session attached by hand is reattached the same way; one
@@ -2485,7 +2598,7 @@ impl App {
         group: Option<u64>,
         start_dir: Option<String>,
     ) -> Tab {
-        let session = self.start_session(ctx, profile.clone(), None, start_dir);
+        let session = self.start_session(ctx, profile.clone(), None, start_dir, None);
         let forced = session.limits().log_session;
         if !profile.kind.is_desktop()
             && (profile.log_session || forced || self.settings.settings.log_all_sessions)
@@ -2549,6 +2662,7 @@ impl App {
     /// the folder of the `sftp://` address it was named after, if any.
     fn open_tab_in(&mut self, ctx: &egui::Context, profile: Profile, start_dir: Option<String>) {
         let files_only = profile.kind == fero_core::config::Kind::Sftp;
+        let tunnels = profile.kind == fero_core::config::Kind::Tunnels;
         let folder = files_only
             .then(|| crate::links::sftp_path(&profile.name))
             .flatten();
@@ -2562,6 +2676,9 @@ impl App {
                 self.files.open_at(id, f);
             }
             self.actions.push(Action::ShowFiles);
+        }
+        if tunnels {
+            self.actions.push(Action::ShowForwards);
         }
     }
 
@@ -5110,6 +5227,7 @@ impl App {
         let split = self.active_is_split();
         Some(match cmd {
             Command::QuickConnect => Action::QuickConnect,
+            Command::OpenLocalShell => Action::OpenLocalShell,
             Command::NewProfile => Action::NewProfile,
             Command::Reconnect => Action::Reconnect(id?),
             Command::Disconnect => Action::Disconnect(id?),
@@ -5420,6 +5538,13 @@ impl App {
                     ui.close();
                 }
             };
+        // A login blocked by a changed host key.
+        let key_changed = self.tabs.get(self.active).is_some_and(|t| {
+            matches!(
+                t.session.status(),
+                Status::Failed(Failure::HostKeyChanged { .. })
+            )
+        });
         // Connected (or reconnecting): something to disconnect.
         let can_disconnect = self
             .tabs
@@ -5435,6 +5560,13 @@ impl App {
                     k(Command::QuickConnect),
                     true,
                     Action::QuickConnect,
+                );
+                act(
+                    ui,
+                    "Open local shell",
+                    k(Command::OpenLocalShell),
+                    true,
+                    Action::OpenLocalShell,
                 );
                 act(
                     ui,
@@ -6133,6 +6265,14 @@ impl App {
                 );
             });
             ui.menu_button("Session", |ui| {
+                act(
+                    ui,
+                    "Replace host key…",
+                    None,
+                    key_changed,
+                    Action::ReplaceHostKey(id),
+                );
+                ui.separator();
                 ui.menu_button("Logs and recordings", |ui| {
                     let mut b = egui::Button::selectable(logging, "Log to file");
                     if let Some(s) = k(Command::ToggleLog) {
@@ -7596,6 +7736,9 @@ impl App {
                 match choice {
                     Some(FailedChoice::Reconnect) => self.actions.push(Action::Reconnect(tab.id)),
                     Some(FailedChoice::Close) => self.actions.push(Action::ForceCloseTab(tab.id)),
+                    Some(FailedChoice::ReplaceKey) => {
+                        self.actions.push(Action::ReplaceHostKey(tab.id));
+                    }
                     None => {}
                 }
             }
@@ -7997,6 +8140,7 @@ impl App {
             self.open_workspace(ctx, &ws);
         }
         self.theme_dialogs(ctx);
+        self.replace_key_dialog(ctx);
         if let Some(name) = &mut self.save_theme {
             let exists = !name.trim().is_empty() && self.themes.custom_named(name.trim()).is_some();
             let problem = (!name.trim().is_empty())
@@ -8776,6 +8920,16 @@ impl App {
         for a in actions {
             match a {
                 Action::QuickConnect => self.quick = Some(QuickConnect::default()),
+                Action::OpenLocalShell => {
+                    // From a local shell, in the folder it reported last.
+                    let cwd = self
+                        .tabs
+                        .get(self.active)
+                        .filter(|t| t.profile.kind == fero_core::config::Kind::Local)
+                        .and_then(|t| t.session.cwd(None))
+                        .map(|c| c.path);
+                    self.open_tab_in(ctx, local_shell_profile(None), cwd);
+                }
                 Action::NewProfile => {
                     let p = Profile::new("", "", self.default_user.clone());
                     self.editor = Some(self.editor_for(p, true));
@@ -9025,6 +9179,34 @@ impl App {
                         self.tabs[i].no_broadcast = !self.tabs[i].no_broadcast;
                     }
                 }
+                Action::ReplaceHostKey(id) => {
+                    let changed =
+                        self.tab_index(id)
+                            .and_then(|i| match self.tabs[i].session.status() {
+                                Status::Failed(Failure::HostKeyChanged {
+                                    host,
+                                    presented,
+                                    expected,
+                                    known_hosts,
+                                    ..
+                                }) => Some(ReplaceKey {
+                                    tab: id,
+                                    host,
+                                    presented,
+                                    expected,
+                                    known_hosts,
+                                    sure: false,
+                                }),
+                                _ => None,
+                            });
+                    match changed {
+                        Some(r) => self.replace_key = Some(r),
+                        None => self.toast(
+                            "Replace host key… is for a tab whose login was blocked because \
+                             the server's host key changed",
+                        ),
+                    }
+                }
                 Action::Reconnect(id)
                     if self
                         .tab_index(id)
@@ -9051,11 +9233,13 @@ impl App {
                             profile = h.profile;
                             self.tabs[i].profile = profile.clone();
                         }
+                        let trust = self.trust_next.take_if(|(t, _)| *t == id).map(|(_, k)| k);
                         let session = self.start_session(
                             ctx,
                             profile.clone(),
                             Some(&self.tabs[i].session),
                             None,
+                            trust,
                         );
                         let desktop = profile.kind.is_desktop().then(|| {
                             Box::new(desktop_tab::saved_desktop(
@@ -10675,6 +10859,31 @@ pub fn resolve_destination(
     p
 }
 
+/// A local shell (`--local [command]`, File › Open local shell): the login
+/// shell, or `command` run by it.
+#[must_use]
+pub fn local_shell_profile(command: Option<&str>) -> Profile {
+    let command = command.map(str::trim).filter(|c| !c.is_empty());
+    let mut p = Profile::new("Local shell", command.unwrap_or_default(), "");
+    p.kind = fero_core::config::Kind::Local;
+    if let Some(c) = command {
+        p.name = format!("Local: {c}");
+    }
+    p
+}
+
+/// `feroshell -N`: an SSH connection made tunnels only (a desktop, serial
+/// or Telnet one stays as it is: it has no SSH forwards).
+pub fn tunnels_only_profile(p: &mut Profile) {
+    use fero_core::config::Kind;
+    if matches!(p.kind, Kind::Terminal | Kind::Sftp) {
+        p.kind = Kind::Tunnels;
+        if !p.name.ends_with(" (tunnels)") {
+            p.name.push_str(" (tunnels)");
+        }
+    }
+}
+
 /// An `sftp://[user@]host[:port][/folder]` address as a file-transfer-only
 /// profile: the host found as `ssh user@host` would (a saved session of
 /// that name, `~/.ssh/config`), named after the address, so that the
@@ -10838,5 +11047,26 @@ mod tests {
         assert_eq!((p.kind, p.host.as_str()), (Kind::Sftp, "box"));
         let p = resolve_destination("me@box", &store, &hosts, "me");
         assert_eq!(p.kind, Kind::Terminal);
+    }
+
+    #[test]
+    fn dash_n_makes_ssh_connections_tunnels_only() {
+        let mut p = Profile::new("web", "web.example", "me");
+        tunnels_only_profile(&mut p);
+        assert_eq!((p.kind, p.name.as_str()), (Kind::Tunnels, "web (tunnels)"));
+        tunnels_only_profile(&mut p);
+        assert_eq!(p.name, "web (tunnels)");
+        let l = local_shell_profile(Some("  htop "));
+        assert_eq!(
+            (l.kind, l.host.as_str(), l.name.as_str()),
+            (Kind::Local, "htop", "Local: htop")
+        );
+        assert_eq!(l.validate(), Ok(()));
+        let l = local_shell_profile(Some(""));
+        assert_eq!((l.host.as_str(), l.name.as_str()), ("", "Local shell"));
+        let mut d = Profile::new("desk", "desk.example", "me");
+        d.kind = Kind::Rdp;
+        tunnels_only_profile(&mut d);
+        assert_eq!(d.kind, Kind::Rdp);
     }
 }

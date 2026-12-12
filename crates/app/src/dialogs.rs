@@ -490,6 +490,8 @@ pub enum FailedChoice {
     Reconnect,
     /// Close the tab.
     Close,
+    /// Session › Replace host key… (a changed host key only).
+    ReplaceKey,
 }
 
 /// The panel shown in place of a terminal that ended badly. Changed and
@@ -529,7 +531,8 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                     ui.add_space(8.0);
                     ui.label(
                         "Only if you have confirmed the new key with the server's administrator: \
-                         remove the old entry, then reconnect to review and accept the new key.",
+                         Replace host key… (also in the Session menu) forgets the old key and \
+                         logs in with this one, or remove the old entry yourself:",
                     );
                     ui.add(
                         egui::Label::new(
@@ -569,6 +572,11 @@ pub fn failure_panel(ui: &mut egui::Ui, failure: &Failure) -> Option<FailedChoic
                 }
                 if ui.button("Close tab").clicked() {
                     choice = Some(FailedChoice::Close);
+                }
+                if matches!(failure, Failure::HostKeyChanged { .. })
+                    && ui.button("Replace host key…").clicked()
+                {
+                    choice = Some(FailedChoice::ReplaceKey);
                 }
             });
         });
@@ -740,6 +748,16 @@ impl Editor {
 
     fn collect(&mut self) -> Result<Profile, String> {
         let mut p = self.profile.clone();
+        if p.kind == fero_core::config::Kind::Local {
+            p.host = p.host.trim().to_owned();
+            p.group = p.group.trim().to_owned();
+            p.tags = crate::tags::parse(&self.tags)?;
+            if p.name.trim().is_empty() {
+                p.name = p.destination();
+            }
+            p.validate().map_err(|e| e.to_string())?;
+            return Ok(p);
+        }
         if p.kind == fero_core::config::Kind::Serial {
             p.serial.speed = self
                 .speed
@@ -990,7 +1008,10 @@ impl Editor {
                                      SFTP file transfer only: logs in without asking for a shell, \
                                      for accounts that can only move files (ForceCommand \
                                      internal-sftp, chrooted upload users). File transfer opens \
-                                     on the host. Serial console: a terminal on a COM port or \
+                                     on the host. SSH tunnels only: logs in and runs the \
+                                     forwards below, with no shell (ssh -N); Port forwards shows \
+                                     them. Local shell: a terminal on this computer, your login \
+                                     shell or a program you name. Serial console: a terminal on a COM port or \
                                      /dev/tty device of this computer. Telnet: for old network \
                                      gear and console servers; not encrypted. Remote desktop \
                                      (RDP) and VNC desktop: the desktop in a tab, directly or \
@@ -1004,8 +1025,10 @@ impl Editor {
                                     let before = self.profile.kind;
                                     for k in [
                                         Kind::Terminal,
+                                        Kind::Local,
                                         Kind::Mosh,
                                         Kind::Sftp,
+                                        Kind::Tunnels,
                                         Kind::Rdp,
                                         Kind::Vnc,
                                         Kind::Serial,
@@ -1017,7 +1040,7 @@ impl Editor {
                                     // another port was typed.
                                     let after = self.profile.kind;
                                     if before != after
-                                        && after != Kind::Serial
+                                        && !matches!(after, Kind::Serial | Kind::Local)
                                         && self.port.trim() == before.default_port().to_string()
                                     {
                                         self.port = after.default_port().to_string();
@@ -1028,6 +1051,15 @@ impl Editor {
                         ui.end_row();
                         if self.profile.kind == fero_core::config::Kind::Serial {
                             self.serial_rows(ui);
+                            return;
+                        }
+                        if self.profile.kind == fero_core::config::Kind::Local {
+                            ui.label("Program").on_hover_text(
+                                "A command line the shell runs (wsl -d Ubuntu, htop, python3); \
+                                 empty for your login shell",
+                            );
+                            ui.add(wide(&mut self.profile.host, "empty: your login shell"));
+                            ui.end_row();
                             return;
                         }
                         ui.label("Host");
@@ -1331,6 +1363,8 @@ impl QuickConnect {
 fn kind_label(kind: fero_core::config::Kind) -> &'static str {
     match kind {
         fero_core::config::Kind::Sftp => "SFTP file transfer only",
+        fero_core::config::Kind::Tunnels => "SSH tunnels only",
+        fero_core::config::Kind::Local => "Local shell (this computer)",
         fero_core::config::Kind::Serial => "Serial console",
         fero_core::config::Kind::Telnet => "Telnet (not encrypted)",
         fero_core::config::Kind::Mosh => "Mosh terminal (SSH, then UDP)",
@@ -1456,6 +1490,11 @@ impl Editor {
             ui.checkbox(
                 &mut self.profile.auto_reconnect,
                 "Reconnect automatically when the connection drops",
+            );
+        } else if self.profile.kind == fero_core::config::Kind::Local {
+            ui.weak(
+                "Runs on this computer as you, not in a sandbox: there is no connection. \
+                 No ~ escapes here.",
             );
         } else {
             ui.weak(
